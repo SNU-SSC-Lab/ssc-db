@@ -62,9 +62,11 @@ class ContractTest(unittest.TestCase):
         self.assertEqual((status, body["code"]), (403, "42501"))
 
     def test_tables_are_not_readable(self):                                  # 07
-        for bearer in (self.web, self.ax):
-            status, body = get(self.stack, "/members", bearer)
-            self.assertEqual((status, body["code"]), (403, "42501"))
+        for table in ("members", "sessions", "member_events"):
+            for bearer in (self.web, self.ax):
+                status, body = get(self.stack, f"/{table}", bearer)
+                self.assertEqual(status, 403, f"{table} answered {body}")
+                self.assertEqual(body["code"], "42501", table)
 
     def test_requests_without_a_valid_token_are_refused(self):               # 08, 09, 10, 11
         self.assertEqual(self.session(bearer=None)[0], 401)
@@ -96,8 +98,8 @@ class ContractTest(unittest.TestCase):
         self.register("U0SYNTH01", MAIL)
         self.register("U0SYNTH02", "second@example.com")
         self.make_operator("U0SYNTH01")
-        self.login(MAIL, seed="op", sub="sub-op")
-        self.login("second@example.com", seed="m2", sub="sub-m2")
+        self.assertEqual(self.login(MAIL, seed="op", sub="sub-op"), (200, "ok"))
+        self.assertEqual(self.login("second@example.com", seed="m2", sub="sub-m2"), (200, "ok"))
         status, rows = rpc(self.stack, "op_members", self.web, {"p_token_hash": digest("op")})
         ids = {row["slack_user_id"]: row["member_id"] for row in rows}
         self.assertEqual((status, set(ids)), (200, {"U0SYNTH01", "U0SYNTH02"}))
@@ -107,6 +109,7 @@ class ContractTest(unittest.TestCase):
                        {"p_token_hash": digest("op"), "p_member_id": member_id, "p_role": role,
                         "p_linux_account": "", "p_active": active})
 
+        self.assertEqual(len(self.session(seed="m2")[1]), 1)
         self.assertEqual(update(ids["U0SYNTH02"], "member", False), (200, "updated"))
         self.assertEqual(self.session(seed="m2"), (200, []))
         self.assertEqual(update(ids["U0SYNTH01"], "operator", False), (200, "last_operator"))
