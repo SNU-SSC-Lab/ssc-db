@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Install PostgreSQL 16 and PostgREST on the DB machine and apply this checkout's migrations.
+# Run as root from a checkout the postgres user can read:
+#   sudo bash /opt/ssc-db/deploy/install.sh
+# A second run leaves a finished install as it is. deploy/README.md lists what lands on the disk.
+set -euo pipefail
+umask 022
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+
+POSTGRES_MAJOR=16
+POSTGREST_VERSION=16.8
+POSTGREST_SHA256=b71a3d14938c9539d04080d14ecfb21bf2ee010feb8f20261abd38eabcaf2fac
+UV_VERSION=0.14.0
+UV_SHA256=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
+
+DATABASE=ssc
+# PostgREST logs in over the Unix socket with peer authentication, which needs the system user and
+# the database role to share one name. No database password exists.
+REST_ROLE=ssc_rest
+PGDATA=/var/lib/pgsql/data
+SOCKET=/run/postgresql
+SECRET_FILE=/etc/ssc-db/postgrest.env
+UNIT=ssc-postgrest.service
+PYTHON=/usr/bin/python3.12
+UV=/usr/local/bin/uv
+POSTGREST=/usr/local/bin/postgrest
+
+die() { printf 'install: %s\n' "$*" >&2; exit 1; }
+step() { printf '== %s\n' "$*"; }
+as_postgres() { runuser -u postgres -- "$@"; }
+sql() { as_postgres psql -X -q -At -v ON_ERROR_STOP=1 -d "$1" -c "$2"; }
+version_of() { "$1" --version 2>/dev/null | awk 'NR == 1 {print $2}'; }
+same_content() { [ -f "$2" ] && [ "$(sha256sum < "$1")" = "$(sha256sum < "$2")" ]; }
+fetch() { # fetch <url> <sha256> <file>
+  curl -fsSL --retry 3 -o "$3" "$1"
+  echo "$2  $3" | sha256sum -c --quiet - || die "$1 does not match its pinned checksum"
+}
+
+[ "$(id -u)" = 0 ] || die "run as root"
+[ "$(uname -m)" = x86_64 ] || die "the pinned PostgREST and uv builds are for x86_64"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+step "packages"
+packages=()
+if ! command -v postgresql-setup >/dev/null; then
+  # Rocky 8 and 9 offer PostgreSQL as module streams. Rocky 10 ships 16 as its only version.
+  if dnf -q module list postgresql >/dev/null 2>&1; then dnf -q -y module enable "postgresql:$POSTGRES_MAJOR"; fi
+  packages+=(postgresql-server)
+fi
+[ -x "$PYTHON" ] || packages+=("$PYTHON")
+for tool in curl tar xz; do command -v "$tool" >/dev/null || packages+=("$tool"); done
+[ "${#packages[@]}" -eq 0 ] || dnf -q -y install "${packages[@]}"
+installed=$(postgres --version | awk '{print $NF}')
+[ "${installed%%.*}" = "$POSTGRES_MAJOR" ] || die "PostgreSQL $installed is installed; the tests cover version $POSTGRES_MAJOR"
+
+step "PostgreSQL cluster"
+if [ ! -s "$PGDATA/PG_VERSION" ]; then
+  # initdb takes the encoding from the locale. A machine with no locale set would get SQL_ASCII.
+  PGSETUP_INITDB_OPTIONS="--encoding=UTF8 --locale=C.UTF-8" postgresql-setup --initdb >/dev/null
+fi
+[ "$(cat "$PGDATA/PG_VERSION")" = "$POSTGRES_MAJOR" ] || die "the cluster in $PGDATA is version $(cat "$PGDATA/PG_VERSION")"
+systemctl enable -q --now postgresql
+
+step "database $DATABASE"
+[ "$(sql postgres "select 1 from pg_database where datname = '$DATABASE'")" = 1 ] \
+  || as_postgres createdb --encoding=UTF8 --locale=C.UTF-8 --template=template0 "$DATABASE"
+[ "$(sql "$DATABASE" "show server_encoding")" = UTF8 ] || die "database $DATABASE is not UTF8"
+
+step "migrations"
+if [ "$(version_of "$UV")" != "$UV_VERSION" ]; then
+  fetch "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz" "$UV_SHA256" "$work/uv.tar.gz"
+  tar -xzf "$work/uv.tar.gz" -C "$work"
+  install -m 0755 "$work/uv-x86_64-unknown-linux-gnu/uv" "$UV"
+fi
+cd "$ROOT"
+UV_PYTHON=$PYTHON UV_PYTHON_DOWNLOADS=never "$UV" sync --frozen --no-dev --quiet
+as_postgres test -r migrations.lock || die "the postgres user cannot read $ROOT; put the checkout under /opt"
+# The owner connects as the postgres system user over the socket, so this address holds no secret.
+as_postgres env DATABASE_URL="postgresql:///$DATABASE?host=$SOCKET" .venv/bin/python -m ssc_db.migrate
+
+step "roles for PostgREST"
+id -u "$REST_ROLE" >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin "$REST_ROLE"
+as_postgres psql -X -q -v ON_ERROR_STOP=1 -d "$DATABASE" <<SQL
+set client_min_messages = warning;
+do \$\$ begin
+  if not exists (select from pg_roles where rolname = 'web_anon') then create role web_anon nologin; end if;
+  if not exists (select from pg_roles where rolname = '$REST_ROLE') then create role $REST_ROLE login noinherit; end if;
+end \$\$;
+-- PostgREST serves the site only. ax-server calls its functions over a PostgreSQL connection, so
+-- this login gets no membership in ssc_ax. deploy/verify.py checks that it stays that way.
+grant ssc_web, web_anon to $REST_ROLE;
+SQL
+
+step "PostgREST $POSTGREST_VERSION"
+restart=0
+if [ "$(version_of "$POSTGREST")" != "$POSTGREST_VERSION" ]; then
+  fetch "https://github.com/PostgREST/postgrest/releases/download/v$POSTGREST_VERSION/postgrest-v$POSTGREST_VERSION-linux-static-x86-64.tar.xz" \
+    "$POSTGREST_SHA256" "$work/postgrest.tar.xz"
+  tar -xJf "$work/postgrest.tar.xz" -C "$work"
+  install -m 0755 "$work/postgrest" "$POSTGREST"
+  restart=1
+fi
+
+step "JWT secret"
+install -d -m 0755 "$(dirname "$SECRET_FILE")"
+if [ ! -s "$SECRET_FILE" ]; then
+  # Made on this machine and never shown. The site needs the same value to sign its requests.
+  (umask 077; printf 'PGRST_JWT_SECRET=%s\n' "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$SECRET_FILE")
+fi
+
+step "service"
+was_active=0
+! systemctl is-active -q "$UNIT" || was_active=1
+if ! same_content "deploy/$UNIT" "/etc/systemd/system/$UNIT"; then
+  install -m 0644 "deploy/$UNIT" "/etc/systemd/system/$UNIT"
+  systemctl daemon-reload
+  restart=1
+fi
+systemctl enable -q "$UNIT"
+if [ "$was_active" = 0 ]; then
+  systemctl start "$UNIT"
+elif [ "$restart" = 1 ]; then
+  systemctl restart "$UNIT"
+else
+  # The migrations above may have added functions. A reload makes PostgREST read the schema again.
+  systemctl reload "$UNIT"
+fi
+
+step "checks"
+.venv/bin/python deploy/verify.py
+echo "installed: PostgreSQL $installed, PostgREST $POSTGREST_VERSION, database $DATABASE"

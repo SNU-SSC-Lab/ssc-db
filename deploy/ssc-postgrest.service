@@ -1,0 +1,26 @@
+[Unit]
+Description=PostgREST for the SSC club record database
+Documentation=https://github.com/SNU-SSC-Lab/ssc-db
+Wants=postgresql.service
+After=postgresql.service network.target
+
+[Service]
+User=ssc_rest
+Environment=PGRST_DB_URI=postgres:///ssc?host=/run/postgresql
+Environment=PGRST_DB_SCHEMAS=ssc
+Environment=PGRST_DB_ANON_ROLE=web_anon
+Environment=PGRST_SERVER_HOST=127.0.0.1
+Environment=PGRST_SERVER_PORT=3000
+EnvironmentFile=/etc/ssc-db/postgrest.env
+ExecStart=/usr/local/bin/postgrest
+ExecReload=/bin/kill -USR1 $MAINPID
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target
