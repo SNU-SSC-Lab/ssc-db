@@ -10,12 +10,21 @@ cd "$(dirname "$0")/.."
 HOST=$1
 COMMIT=$(git rev-parse --verify "${2:-HEAD}^{commit}")
 TARGET=/opt/ssc-db
+git cat-file -e "$COMMIT:deploy/install.sh" 2>/dev/null ||
+  { echo "push: commit ${COMMIT:0:7} has no deploy/install.sh" >&2; exit 2; }
 
-# Everything but the virtual environment is replaced, so a file that a later commit removed does
-# not stay behind. The archive carries the bytes Git stores, whatever this computer's line endings.
-git -c core.autocrlf=false archive --format=tar "$COMMIT" | ssh "$HOST" "sudo sh -c '
-  mkdir -p $TARGET &&
-  find $TARGET -mindepth 1 -maxdepth 1 ! -name .venv -exec rm -rf {} + &&
-  tar -x --no-same-owner -C $TARGET &&
-  echo $COMMIT > $TARGET/DEPLOYED_COMMIT'"
-ssh "$HOST" "sudo bash $TARGET/deploy/install.sh"
+# The new tree is unpacked beside the old one and takes its place only when all of it has arrived.
+# A gzip stream ends with a checksum, so tar fails on a transfer that was cut short. The whole tree
+# is replaced, so a file that a later commit removed does not stay behind. Only the virtual
+# environment moves over. The archive carries the bytes Git stores, whatever this computer's line
+# endings.
+git -c core.autocrlf=false archive --format=tar.gz "$COMMIT" | ssh "$HOST" "sudo sh -c '
+  set -e
+  rm -rf $TARGET.new
+  mkdir -p $TARGET.new
+  tar -xz --no-same-owner -C $TARGET.new
+  if [ -d $TARGET/.venv ]; then mv $TARGET/.venv $TARGET.new/.venv; fi
+  rm -rf $TARGET
+  mv $TARGET.new $TARGET'"
+# The commit is written down only after the installer and its checks have passed.
+ssh "$HOST" "sudo sh -c 'bash $TARGET/deploy/install.sh && echo $COMMIT > $TARGET/DEPLOYED_COMMIT'"

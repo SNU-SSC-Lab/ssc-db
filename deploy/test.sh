@@ -13,11 +13,12 @@ BOX=ssc-db-deploy-test
 SRC=/opt/ssc-db
 OPEN_PORT=8099
 
-if docker ps -a --format '{{.Names}}' | grep -qx "$BOX"; then
+if docker container inspect "$BOX" >/dev/null 2>&1; then
   echo "a container named ${BOX} already exists; not touching it" >&2
   exit 3
 fi
-trap 'docker rm -f -v "$BOX" >/dev/null 2>&1 || true' EXIT
+shim=$(mktemp -d)
+trap 'docker rm -f -v "$BOX" >/dev/null 2>&1 || true; rm -rf "$shim"' EXIT
 
 step() { printf '\n== %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
@@ -42,6 +43,23 @@ fingerprint() {
 reachable_from_another_machine() { # reachable_from_another_machine <port>
   docker run --rm "$IMAGE" bash -c "exec 3<>/dev/tcp/$address/$1" 2>/dev/null
 }
+# push.sh reaches the machine through ssh. This stand-in runs the remote command in the container
+# instead, and CUT_AT=<bytes> ends the transfer early. The container's user is root already, so its
+# sudo only runs the command.
+push() { PATH="$shim:$PATH" bash deploy/push.sh the-box "$@"; }
+tree_on_the_machine() {
+  in_box bash -c "cd $SRC && find . -path ./.venv -prune -o -type f -print | LC_ALL=C sort | sha256sum"
+}
+cat > "$shim/ssh" <<EOF
+#!/bin/sh
+shift
+if [ -n "\${CUT_AT:-}" ]; then
+  head -c "\$CUT_AT" | docker exec -i $BOX sh -c "\$1"
+else
+  exec docker exec -i $BOX sh -c "\$1"
+fi
+EOF
+chmod +x "$shim/ssh"
 
 docker run -d --name "$BOX" --privileged "$IMAGE" >/dev/null
 wait_for 60 booted
@@ -72,6 +90,46 @@ leftovers=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
 [ -z "$leftovers" ] || fail "the self-test left behind: $leftovers"
 ! in_box id ssc_selftest >/dev/null 2>&1 || fail "the self-test left its system user behind"
 [ "$before" = "$(fingerprint)" ] || fail "the self-test changed the installed machine"
+
+step "a run puts the secret file back to root-only"
+in_box chmod 0644 /etc/ssc-db/postgrest.env
+in_box bash "$SRC/deploy/install.sh" >/dev/null
+[ "$(in_box stat -c '%a %U:%G' /etc/ssc-db/postgrest.env)" = "600 root:root" ] || fail "others can read the secret file"
+
+step "a run that dies before it restarts PostgREST leaves the restart to the next run"
+# A new secret takes effect only after a restart. The stand-in systemctl makes that restart fail.
+docker exec -i "$BOX" bash -c 'mkdir -p /tmp/fault && cat > /tmp/fault/systemctl && chmod +x /tmp/fault/systemctl' <<'EOF'
+#!/bin/sh
+if [ "$1" = restart ]; then touch /tmp/fault/hit; exit 1; fi
+exec /usr/bin/systemctl "$@"
+EOF
+in_box rm /etc/ssc-db/postgrest.env
+! in_box env PATH=/tmp/fault:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin bash "$SRC/deploy/install.sh" >/dev/null 2>&1 \
+  || fail "the injected fault did not stop the installer"
+in_box test -e /tmp/fault/hit || fail "the installer did not try to restart PostgREST for a new secret"
+in_box bash "$SRC/deploy/install.sh" >/dev/null
+verify >/dev/null || fail "PostgREST still runs with the old secret"
+
+in_box bash -c 'command -v sudo >/dev/null || { printf "#!/bin/sh\nexec \"\$@\"\n" > /usr/local/bin/sudo; chmod +x /usr/local/bin/sudo; }'
+no_installer=$(GIT_AUTHOR_DATE=2000-01-01T00:00:00Z GIT_COMMITTER_DATE=2000-01-01T00:00:00Z \
+  git -c user.name=test -c user.email=test@example.invalid commit-tree "$(git mktree </dev/null)" -m "no installer" </dev/null)
+
+step "push.sh refuses a commit that has no installer and leaves the tree on the machine alone"
+tree_before=$(tree_on_the_machine)
+! push "$no_installer" >/dev/null 2>&1 || fail "push.sh sent a commit that has no installer"
+[ "$tree_before" = "$(tree_on_the_machine)" ] || fail "the refused push changed the tree on the machine"
+
+step "a transfer that is cut short does not replace the tree"
+! CUT_AT=2048 push >/dev/null 2>&1 || fail "push.sh reported success for a transfer that was cut short"
+[ "$tree_before" = "$(tree_on_the_machine)" ] || fail "the cut transfer changed the tree on the machine"
+
+step "push.sh replaces the tree with one commit, keeps the virtual environment and records the commit"
+in_box touch "$SRC/left-by-an-older-commit"
+venv_before=$(in_box stat -c %i "$SRC/.venv/pyvenv.cfg")
+push >/dev/null
+[ "$(in_box cat "$SRC/DEPLOYED_COMMIT")" = "$(git rev-parse HEAD)" ] || fail "DEPLOYED_COMMIT does not name the pushed commit"
+! in_box test -e "$SRC/left-by-an-older-commit" || fail "a file from the old tree stayed behind"
+[ "$venv_before" = "$(in_box stat -c %i "$SRC/.venv/pyvenv.cfg")" ] || fail "the virtual environment was built again"
 
 step "PostgREST answers again after PostgreSQL restarts"
 in_box systemctl restart postgresql

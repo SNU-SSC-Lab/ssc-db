@@ -11,11 +11,13 @@ bash deploy/push.sh <ssh host>            # HEAD를 보낸다
 bash deploy/push.sh <ssh host> <commit>   # 다른 커밋을 보낸다
 ```
 
-`push.sh`는 그 커밋의 파일을 `/opt/ssc-db`에 풀고, 커밋 ID를 `/opt/ssc-db/DEPLOYED_COMMIT`에 적고, 기계에서 `sudo bash /opt/ssc-db/deploy/install.sh`를 실행한다. 기계에는 git이 없어도 된다.
+`push.sh`는 그 커밋의 파일을 기계에 다 받은 뒤에 `/opt/ssc-db`와 바꾼다. 전송이 끊기면 예전 파일이 그대로 남는다. 그다음 기계에서 `sudo bash /opt/ssc-db/deploy/install.sh`를 실행한다. 설치와 확인이 끝나면 커밋 ID를 `/opt/ssc-db/DEPLOYED_COMMIT`에 적는다. 기계에는 git이 없어도 된다.
 
 끝에 확인 여섯 줄이 `ok`로 찍히고 `installed:`로 시작하는 줄이 나온다.
 
 같은 명령을 다시 실행해도 된다. 이미 맞는 것은 건드리지 않고 서비스를 다시 시작하지 않는다. 새 migration이 있으면 적용하고, PostgREST가 스키마를 다시 읽게 한다.
+
+설치가 중간에 끊겼으면 같은 명령을 다시 실행한다. PostgREST의 실행 파일, 서비스 정의, 비밀키 가운데 하나가 바뀌었는데 재시작하지 못하고 끝났다면 다음 실행이 재시작한다.
 
 ## 확인한다
 
@@ -37,7 +39,7 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 | DB `ssc` | migration은 `postgres` 시스템 사용자가 Unix 소켓으로 적용한다 |
 | PostgREST | `/usr/local/bin/postgrest`, 서비스 `ssc-postgrest`, `127.0.0.1:3000` |
 | 로그인 역할 `ssc_rest` | 같은 이름의 시스템 사용자가 Unix 소켓으로 접속한다. `ssc_web`과 `web_anon`만 될 수 있다 |
-| JWT 비밀키 | `/etc/ssc-db/postgrest.env`. root만 읽는다. 이 기계에서 만들고 화면에 찍지 않는다 |
+| JWT 비밀키 | `/etc/ssc-db/postgrest.env`. root만 읽는다. 실행할 때마다 권한을 다시 맞춘다. 이 기계에서 만들고 화면에 찍지 않는다 |
 | uv | `/usr/local/bin/uv`. 가상환경 `.venv`는 체크아웃 안에 생긴다 |
 
 PostgREST와 uv의 버전과 체크섬은 `install.sh` 맨 위에 있다. `tests/test_deploy_pins.py`가 개발 스택(`dev/run.sh`)과 같은 버전인지 확인한다.
@@ -61,4 +63,4 @@ bash deploy/test.sh                                    # Rocky 10
 bash deploy/test.sh rockylinux/rockylinux:9-ubi-init   # Rocky 9
 ```
 
-systemd가 도는 컨테이너에서 설치, 두 번째 실행, `selftest.sh`, 재부팅, 다른 기계에서의 포트 확인을 차례로 한다. 컨테이너 안에서는 SELinux가 꺼져 있다. 그래서 실제 기계에서는 위의 두 확인을 따로 돌린다.
+systemd가 도는 컨테이너에서 설치, 두 번째 실행, `selftest.sh`, 재시작 전에 끊긴 설치, `push.sh`(설치 스크립트가 없는 커밋, 끊긴 전송, 정상 전송), 재부팅, 다른 기계에서의 포트 확인을 차례로 한다. 컨테이너 안에서는 SELinux가 꺼져 있다. 그래서 실제 기계에서는 위의 두 확인을 따로 돌린다.

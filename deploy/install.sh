@@ -20,6 +20,9 @@ REST_ROLE=ssc_rest
 PGDATA=/var/lib/pgsql/data
 SOCKET=/run/postgresql
 SECRET_FILE=/etc/ssc-db/postgrest.env
+# This file exists while PostgREST still has to be restarted. It is written before a file that the
+# service uses changes, so a run that dies before the restart leaves the restart to the next run.
+RESTART_PENDING=/etc/ssc-db/restart-pending
 UNIT=ssc-postgrest.service
 PYTHON=/usr/bin/python3.12
 UV=/usr/local/bin/uv
@@ -93,39 +96,40 @@ grant ssc_web, web_anon to $REST_ROLE;
 SQL
 
 step "PostgREST $POSTGREST_VERSION"
-restart=0
+install -d -m 0755 "$(dirname "$SECRET_FILE")"
 if [ "$(version_of "$POSTGREST")" != "$POSTGREST_VERSION" ]; then
   fetch "https://github.com/PostgREST/postgrest/releases/download/v$POSTGREST_VERSION/postgrest-v$POSTGREST_VERSION-linux-static-x86-64.tar.xz" \
     "$POSTGREST_SHA256" "$work/postgrest.tar.xz"
   tar -xJf "$work/postgrest.tar.xz" -C "$work"
+  touch "$RESTART_PENDING"
   install -m 0755 "$work/postgrest" "$POSTGREST"
-  restart=1
 fi
 
 step "JWT secret"
-install -d -m 0755 "$(dirname "$SECRET_FILE")"
 if [ ! -s "$SECRET_FILE" ]; then
+  touch "$RESTART_PENDING"
   # Made on this machine and never shown. The site needs the same value to sign its requests.
   (umask 077; printf 'PGRST_JWT_SECRET=%s\n' "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$SECRET_FILE")
 fi
+chown root:root "$SECRET_FILE"
+chmod 0600 "$SECRET_FILE"
 
 step "service"
-was_active=0
-! systemctl is-active -q "$UNIT" || was_active=1
 if ! same_content "deploy/$UNIT" "/etc/systemd/system/$UNIT"; then
+  touch "$RESTART_PENDING"
   install -m 0644 "deploy/$UNIT" "/etc/systemd/system/$UNIT"
-  systemctl daemon-reload
-  restart=1
 fi
+[ ! -e "$RESTART_PENDING" ] || systemctl daemon-reload
 systemctl enable -q "$UNIT"
-if [ "$was_active" = 0 ]; then
+if ! systemctl is-active -q "$UNIT"; then
   systemctl start "$UNIT"
-elif [ "$restart" = 1 ]; then
+elif [ -e "$RESTART_PENDING" ]; then
   systemctl restart "$UNIT"
 else
   # The migrations above may have added functions. A reload makes PostgREST read the schema again.
   systemctl reload "$UNIT"
 fi
+rm -f "$RESTART_PENDING"
 
 step "checks"
 .venv/bin/python deploy/verify.py
