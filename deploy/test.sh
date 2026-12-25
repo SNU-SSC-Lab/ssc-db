@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Run the installer in a disposable Rocky Linux container that boots systemd, and check what it
+# leaves behind. Needs Docker. The container is the nearest thing to the DB machine that a laptop
+# or CI has, but SELinux is off inside it, so the real machine still needs its own run.
+#   bash deploy/test.sh                                    # Rocky 10
+#   bash deploy/test.sh rockylinux/rockylinux:9-ubi-init
+set -euo pipefail
+export MSYS_NO_PATHCONV=1
+cd "$(dirname "$0")/.."
+
+IMAGE=${1:-rockylinux/rockylinux:10-ubi-init}
+BOX=ssc-db-deploy-test
+SRC=/opt/ssc-db
+OPEN_PORT=8099
+
+if docker ps -a --format '{{.Names}}' | grep -qx "$BOX"; then
+  echo "a container named ${BOX} already exists; not touching it" >&2
+  exit 3
+fi
+trap 'docker rm -f -v "$BOX" >/dev/null 2>&1 || true' EXIT
+
+step() { printf '\n== %s\n' "$*"; }
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+in_box() { docker exec "$BOX" "$@"; }
+wait_for() { # wait_for <seconds> <command...>
+  local tries=$1; shift
+  for _ in $(seq 1 "$tries"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done
+  echo "timed out waiting for: $*" >&2
+  return 1
+}
+booted() { case "$(in_box systemctl is-system-running)" in running|degraded) return 0 ;; esac; return 1; }
+verify() { in_box "$SRC/.venv/bin/python" "$SRC/deploy/verify.py"; }
+# What a second install must leave alone: when each service last started, the files the installer
+# writes, and the list of applied migrations.
+fingerprint() {
+  in_box bash -c "
+    systemctl show -p ActiveEnterTimestampMonotonic postgresql ssc-postgrest
+    sha256sum /etc/ssc-db/postgrest.env /etc/systemd/system/ssc-postgrest.service /usr/local/bin/postgrest /usr/local/bin/uv
+    runuser -u postgres -- psql -X -At -d ssc -c 'select * from ssc.schema_migrations order by 1'
+  " | sha256sum
+}
+reachable_from_another_machine() { # reachable_from_another_machine <port>
+  docker run --rm "$IMAGE" bash -c "exec 3<>/dev/tcp/$address/$1" 2>/dev/null
+}
+
+docker run -d --name "$BOX" --privileged "$IMAGE" >/dev/null
+wait_for 60 booted
+# The working tree, not HEAD, so a change can be tried before it is committed.
+git ls-files -z --cached --others --exclude-standard \
+  | tar --create --null --files-from=- \
+  | docker exec -i "$BOX" bash -c "mkdir -p $SRC && tar --extract --no-same-owner --no-same-permissions -C $SRC"
+
+step "first install"
+in_box bash "$SRC/deploy/install.sh"
+
+step "both services run now and are enabled for the next boot"
+[ "$(in_box systemctl is-active postgresql ssc-postgrest | tr '\n' ' ')" = "active active " ] || fail "a service is not active"
+[ "$(in_box systemctl is-enabled postgresql ssc-postgrest | tr '\n' ' ')" = "enabled enabled " ] || fail "a service is not enabled"
+
+step "the database is UTF8 although this image sets no locale"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'show server_encoding')" = UTF8 ] || fail "the database is not UTF8"
+
+step "a second install changes nothing and restarts nothing"
+before=$(fingerprint)
+in_box bash "$SRC/deploy/install.sh"
+[ "$before" = "$(fingerprint)" ] || fail "the second run changed the machine"
+
+step "the whole test suite passes against this machine's PostgreSQL and PostgREST"
+in_box bash "$SRC/deploy/selftest.sh"
+leftovers=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
+  "select datname from pg_database where datname like 'ssc_test%' union all select rolname from pg_roles where rolname = 'ssc_selftest'")
+[ -z "$leftovers" ] || fail "the self-test left behind: $leftovers"
+! in_box id ssc_selftest >/dev/null 2>&1 || fail "the self-test left its system user behind"
+[ "$before" = "$(fingerprint)" ] || fail "the self-test changed the installed machine"
+
+step "PostgREST answers again after PostgreSQL restarts"
+in_box systemctl restart postgresql
+wait_for 30 verify
+
+step "both services come back after a reboot"
+docker restart "$BOX" >/dev/null
+wait_for 60 booted
+wait_for 30 verify
+verify
+
+step "neither port answers from another machine"
+address=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$BOX")
+docker exec -d "$BOX" python3 -m http.server "$OPEN_PORT" --bind 0.0.0.0
+wait_for 20 reachable_from_another_machine "$OPEN_PORT" || fail "the probe cannot reach an open port, so it proves nothing"
+for port in 3000 5432; do
+  ! reachable_from_another_machine "$port" || fail "port $port answers from another machine"
+done
+
+printf '\nok: %s\n' "$IMAGE"
