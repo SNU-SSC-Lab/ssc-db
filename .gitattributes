@@ -1,3 +1,4 @@
 *.sql text eol=lf
 *.sh text eol=lf
 *.lock text eol=lf
+*.service text eol=lf

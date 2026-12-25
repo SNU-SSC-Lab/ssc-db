@@ -1,10 +1,11 @@
 # ssc-db
 
-SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 세 가지가 있다.
+SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 네 가지가 있다.
 
 - `migrations/`: PostgreSQL 스키마 `ssc`를 만드는 SQL 파일 목록
 - `ssc_db/migrate.py`: 그 목록을 DB에 적용하는 실행기
 - `tests/`: 계약을 지키는 테스트
+- `deploy/`: DB 기계에 설치하는 스크립트
 
 결정의 배경은 [ADR-0001](ADR/0001-sql-functions-are-the-contract.md), 수락 기준은 [SPEC-0001](SPEC/0001-club-record-db.md)에 있다.
 
@@ -42,6 +43,10 @@ DB에 적용할 때는 소유자 연결을 `DATABASE_URL`로 준다. 값을 화�
 uv run --frozen python -m ssc_db.migrate --plan   # 적용할 파일만 본다. DB를 바꾸지 않는다
 uv run --frozen python -m ssc_db.migrate          # 파일마다 트랜잭션 하나로 적용한다
 ```
+
+## DB 기계에 설치
+
+`deploy/install.sh`가 PostgreSQL 16과 PostgREST를 설치하고 migration을 적용한다. 순서와 설치 뒤의 상태는 [deploy/README.md](deploy/README.md)에 있다.
 
 ## migration 규칙
 

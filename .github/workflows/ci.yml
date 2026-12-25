@@ -19,3 +19,16 @@ jobs:
           python-version: "3.12"
       - run: uv sync --frozen
       - run: bash dev/run.sh uv run --frozen python -m unittest discover -s tests -v
+
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - rockylinux/rockylinux:9-ubi-init
+          - rockylinux/rockylinux:10-ubi-init
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash deploy/test.sh ${{ matrix.image }}
