@@ -19,7 +19,7 @@ if docker ps -a --format '{{.Names}}' | grep -qxE "${PG}|${REST}"; then
   exit 3
 fi
 cleanup() {
-  docker rm -f "$REST" "$PG" >/dev/null 2>&1 || true
+  docker rm -f -v "$REST" "$PG" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
