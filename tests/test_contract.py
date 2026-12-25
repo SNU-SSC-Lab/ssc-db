@@ -1,0 +1,112 @@
+"""The contract as a caller sees it over PostgREST. Each test pins acceptance rows of SPEC-0001."""
+import hashlib
+import time
+import unittest
+
+import psycopg
+
+from stack import assert_test_database, get, rpc, stack, token
+
+MAIL = "synthetic.case@example.com"
+
+
+def digest(seed: str) -> str:
+    return "\\x" + hashlib.sha256(seed.encode()).hexdigest()
+
+
+class ContractTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.stack = stack()
+        cls.ax = token("ssc_ax", cls.stack.jwt_secret)
+        cls.web = token("ssc_web", cls.stack.jwt_secret)
+
+    def setUp(self):
+        with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+            assert_test_database(conn.execute("select current_database()").fetchone()[0])
+            conn.execute("truncate ssc.members restart identity cascade")
+
+    def register(self, slack_id: str = "U0SYNTH01", email: str = MAIL):
+        return rpc(self.stack, "ax_register_member", self.ax,
+                   {"p_slack_user_id": slack_id, "p_email": email, "p_display_name": "synthetic", "p_actor": "test"})
+
+    def login(self, email: str = MAIL, seed: str = "s1", ttl: str = "7 days", sub: str = "sub-1"):
+        return rpc(self.stack, "web_login", self.web,
+                   {"p_email": email, "p_google_sub": sub, "p_token_hash": digest(seed), "p_ttl": ttl})
+
+    def session(self, seed: str = "s1", bearer: str | None = "web"):
+        return rpc(self.stack, "web_session", self.web if bearer == "web" else bearer, {"p_token_hash": digest(seed)})
+
+    def make_operator(self, slack_id: str):
+        with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+            conn.execute("update ssc.members set role = 'operator' where slack_user_id = %s", (slack_id,))
+
+    def test_register_login_session(self):                                   # 01, 04
+        self.assertEqual(self.register(), (200, "created"))
+        self.assertEqual(self.login(), (200, "ok"))
+        status, rows = self.session()
+        self.assertEqual((status, len(rows), rows[0]["role"], rows[0]["email"]), (200, 1, "member", MAIL))
+
+    def test_register_twice_is_unchanged(self):                              # 02
+        self.register()
+        self.assertEqual(self.register(), (200, "unchanged"))
+
+    def test_email_is_normalised(self):                                      # 03
+        self.assertEqual(self.register(email="  Synthetic.Case@Example.com "), (200, "created"))
+        self.assertEqual(self.login(email=MAIL), (200, "ok"))
+
+    def test_roles_cannot_call_each_others_functions(self):                  # 05, 06
+        status, body = rpc(self.stack, "ax_members", self.web, {})
+        self.assertEqual((status, body["code"]), (403, "42501"))
+        status, body = rpc(self.stack, "op_members", self.ax, {"p_token_hash": digest("s1")})
+        self.assertEqual((status, body["code"]), (403, "42501"))
+
+    def test_tables_are_not_readable(self):                                  # 07
+        for bearer in (self.web, self.ax):
+            status, body = get(self.stack, "/members", bearer)
+            self.assertEqual((status, body["code"]), (403, "42501"))
+
+    def test_requests_without_a_valid_token_are_refused(self):               # 08, 09, 10, 11
+        self.assertEqual(self.session(bearer=None)[0], 401)
+        status, body = self.session(bearer=token("ssc_web", "x" * 48))
+        self.assertEqual((status, body["code"]), (401, "PGRST301"))
+        status, body = self.session(bearer=token("ssc_web", self.stack.jwt_secret, ttl=-60))
+        self.assertEqual((status, body["code"]), (401, "PGRST303"))
+        status, body = self.session(bearer=token("postgres", self.stack.jwt_secret))
+        self.assertEqual((status, body["code"]), (403, "42501"))
+
+    def test_expired_session_is_not_valid(self):                             # 12
+        self.register()
+        self.assertEqual(self.login(ttl="1 second"), (200, "ok"))
+        time.sleep(1.6)
+        self.assertEqual(self.session(), (200, []))
+
+    def test_malformed_login_is_rejected(self):                              # 13
+        self.register()
+        status, body = rpc(self.stack, "web_login", self.web,
+                           {"p_email": MAIL, "p_google_sub": "sub-1", "p_token_hash": "\\x00", "p_ttl": "7 days"})
+        self.assertEqual((status, body["code"]), (400, "22023"))
+        status, body = self.login(ttl="31 days")
+        self.assertEqual((status, body["code"]), (400, "22023"))
+
+    def test_unknown_email_cannot_log_in(self):                              # 14
+        self.assertEqual(self.login(email="nobody@example.com"), (200, "not_registered"))
+
+    def test_operator_deactivates_a_member(self):                            # 15, 16
+        self.register("U0SYNTH01", MAIL)
+        self.register("U0SYNTH02", "second@example.com")
+        self.make_operator("U0SYNTH01")
+        self.login(MAIL, seed="op", sub="sub-op")
+        self.login("second@example.com", seed="m2", sub="sub-m2")
+        status, rows = rpc(self.stack, "op_members", self.web, {"p_token_hash": digest("op")})
+        ids = {row["slack_user_id"]: row["member_id"] for row in rows}
+        self.assertEqual((status, set(ids)), (200, {"U0SYNTH01", "U0SYNTH02"}))
+
+        def update(member_id: int, role: str, active: bool):
+            return rpc(self.stack, "op_update_member", self.web,
+                       {"p_token_hash": digest("op"), "p_member_id": member_id, "p_role": role,
+                        "p_linux_account": "", "p_active": active})
+
+        self.assertEqual(update(ids["U0SYNTH02"], "member", False), (200, "updated"))
+        self.assertEqual(self.session(seed="m2"), (200, []))
+        self.assertEqual(update(ids["U0SYNTH01"], "operator", False), (200, "last_operator"))
