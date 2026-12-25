@@ -1,0 +1,6 @@
+[project]
+name = "ssc-db"
+version = "0.1.0"
+description = "SSC club record database: schema, migration runner, contract tests"
+requires-python = ">=3.11"
+dependencies = ["psycopg[binary]>=3.2,<4"]
