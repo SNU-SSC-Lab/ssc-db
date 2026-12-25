@@ -4,12 +4,14 @@
 
 ## 설치한다
 
-1. 체크아웃을 `/opt/ssc-db`에 둔다. `postgres` 사용자가 읽을 수 있는 경로여야 한다.
-2. root로 실행한다.
+이 저장소의 클론에서 실행한다. `<ssh host>`는 DB 기계에 들어가는 SSH 이름이고, 그 계정은 암호 없이 sudo를 쓸 수 있어야 한다.
 
 ```bash
-sudo bash /opt/ssc-db/deploy/install.sh
+bash deploy/push.sh <ssh host>            # HEAD를 보낸다
+bash deploy/push.sh <ssh host> <commit>   # 다른 커밋을 보낸다
 ```
+
+`push.sh`는 그 커밋의 파일을 `/opt/ssc-db`에 풀고, 커밋 ID를 `/opt/ssc-db/DEPLOYED_COMMIT`에 적고, 기계에서 `sudo bash /opt/ssc-db/deploy/install.sh`를 실행한다. 기계에는 git이 없어도 된다.
 
 끝에 확인 여섯 줄이 `ok`로 찍히고 `installed:`로 시작하는 줄이 나온다.
 
