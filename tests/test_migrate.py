@@ -1,0 +1,119 @@
+import contextlib
+import io
+import os
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import psycopg
+
+from ssc_db.migrate import main, migrate, pending
+from stack import assert_test_database, scratch_database, stack
+
+
+def quiet(_line: str) -> None:
+    pass
+
+
+class PendingTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        for name in ("0002_b.sql", "0001_a.sql", "notes.txt"):
+            (self.dir / name).write_text("select 1;", encoding="utf-8")
+
+    def test_orders_by_name_and_ignores_other_files(self):
+        self.assertEqual([p.name for p in pending(set(), self.dir)], ["0001_a.sql", "0002_b.sql"])
+
+    def test_skips_applied(self):
+        self.assertEqual([p.name for p in pending({"0001_a.sql"}, self.dir)], ["0002_b.sql"])
+
+    def test_an_applied_name_missing_from_the_directory_is_an_error(self):
+        with self.assertRaisesRegex(ValueError, "0000_gone.sql"):
+            pending({"0000_gone.sql"}, self.dir)
+
+
+class MigrateTest(unittest.TestCase):
+    def setUp(self):
+        self.url = scratch_database(stack())
+
+    def scalar(self, sql: str):
+        with psycopg.connect(self.url) as conn:
+            return conn.execute(sql).fetchone()[0]
+
+    def applied(self) -> list[str]:
+        with psycopg.connect(self.url) as conn:
+            return [r[0] for r in conn.execute("select name from ssc.schema_migrations order by name")]
+
+    def test_second_run_applies_nothing(self):
+        self.assertEqual(migrate(self.url, log=quiet), ["0001_members.sql"])
+        self.assertEqual(migrate(self.url, log=quiet), [])
+        self.assertEqual(self.applied(), ["0001_members.sql"])
+
+    def test_plan_reads_only(self):
+        self.assertEqual(migrate(self.url, plan=True, log=quiet), ["0001_members.sql"])
+        self.assertIsNone(self.scalar("select to_regnamespace('ssc')"))
+        migrate(self.url, log=quiet)
+        self.assertEqual(migrate(self.url, plan=True, log=quiet), [])
+
+    def test_plan_says_up_to_date_only_when_nothing_is_pending(self):
+        lines: list[str] = []
+        migrate(self.url, plan=True, log=lines.append)
+        self.assertEqual(lines, ["pending 0001_members.sql"])
+        migrate(self.url, log=quiet)
+        lines.clear()
+        migrate(self.url, plan=True, log=lines.append)
+        self.assertEqual(lines, ["migrations up to date"])
+
+    def test_a_failing_file_leaves_no_trace(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "0001_ok.sql").write_text("create table ssc.t1 (id int);", encoding="utf-8")
+        (d / "0002_bad.sql").write_text("create table ssc.t2 (id int); select 1/0;", encoding="utf-8")
+        with self.assertRaises(psycopg.Error):
+            migrate(self.url, d, log=quiet)
+        self.assertEqual(self.applied(), ["0001_ok.sql"])
+        self.assertIsNone(self.scalar("select to_regclass('ssc.t2')"))
+
+    def test_a_file_and_its_record_commit_together(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "0001_breaks_the_record.sql").write_text(
+            "create table ssc.t3 (id int); drop table ssc.schema_migrations;", encoding="utf-8")
+        with self.assertRaises(psycopg.Error):
+            migrate(self.url, d, log=quiet)
+        self.assertIsNone(self.scalar("select to_regclass('ssc.t3')"))
+        self.assertEqual(self.applied(), [])
+
+    def test_two_runners_apply_each_file_once(self):
+        results, errors = [], []
+
+        def run():
+            try:
+                results.append(migrate(self.url, log=quiet))
+            except Exception as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(results), [[], ["0001_members.sql"]])
+
+
+class GuardTest(unittest.TestCase):
+    def test_refuses_a_database_not_named_ssc_test(self):
+        with self.assertRaisesRegex(RuntimeError, "postgres"):
+            assert_test_database("postgres")
+        assert_test_database("ssc_test")
+        assert_test_database("ssc_test_scratch")
+
+
+class CommandLineTest(unittest.TestCase):
+    def test_without_database_url_it_exits_1_and_says_why(self):
+        environ = {k: v for k, v in os.environ.items() if k != "DATABASE_URL"}
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, environ, clear=True), contextlib.redirect_stderr(stderr):
+            self.assertEqual(main([]), 1)
+        self.assertIn("DATABASE_URL is not set", stderr.getvalue())

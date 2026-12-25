@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Start a disposable PostgreSQL 16 and PostgREST, apply the migrations to database ssc_test,
+# run the given command with the stack's addresses in its environment, then remove everything.
+#   bash dev/run.sh uv run --frozen python -m unittest discover -s tests
+set -euo pipefail
+export MSYS_NO_PATHCONV=1
+cd "$(dirname "$0")/.."
+
+UV=${UV:-uv}
+POSTGRES_IMAGE=postgres:16-alpine
+POSTGREST_IMAGE=postgrest/postgrest@sha256:ffef8afee67c1496cf617f21720073295ea5cf8809e8b9b9c1adbb58853f68fe # 16.8
+NET=ssc-db-dev-net
+PG=ssc-db-dev-pg
+REST=ssc-db-dev-rest
+
+[ "$#" -gt 0 ] || { echo "usage: bash dev/run.sh <command...>" >&2; exit 2; }
+if docker ps -a --format '{{.Names}}' | grep -qxE "${PG}|${REST}"; then
+  echo "a container named ${PG} or ${REST} already exists; not touching it" >&2
+  exit 3
+fi
+cleanup() {
+  docker rm -f "$REST" "$PG" >/dev/null 2>&1 || true
+  docker network rm "$NET" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+secret() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+wait_for() { # wait_for <tries> <command...>
+  local tries=$1; shift
+  for _ in $(seq 1 "$tries"); do "$@" && return 0; sleep 0.5; done
+  echo "timed out waiting for: $*" >&2
+  return 1
+}
+published_port() { docker port "$1" "$2" | head -1 | sed 's/.*://'; }
+postgrest_is_ready() { [ "$(curl -s -o /dev/null -w '%{http_code}' "$SSC_DB_TEST_REST/")" = 200 ]; }
+
+owner_password=$(secret)
+rest_password=$(secret)
+SSC_DB_TEST_JWT_SECRET=$(secret)
+
+docker network create "$NET" >/dev/null
+docker run -d --name "$PG" --network "$NET" -p 127.0.0.1::5432 \
+  -e POSTGRES_PASSWORD="$owner_password" -e POSTGRES_DB=ssc_test "$POSTGRES_IMAGE" >/dev/null
+# The image's first-boot server listens on the socket only, so a TCP answer means the real one is up.
+wait_for 120 docker exec "$PG" pg_isready -q -h 127.0.0.1 -U postgres -d ssc_test
+SSC_DB_TEST_URL="postgres://postgres:${owner_password}@127.0.0.1:$(published_port "$PG" 5432/tcp)/ssc_test"
+
+DATABASE_URL="$SSC_DB_TEST_URL" "$UV" run --frozen python -m ssc_db.migrate
+
+docker exec -i "$PG" psql -q -v ON_ERROR_STOP=1 -U postgres -d ssc_test <<SQL
+create role web_anon nologin;
+create role authenticator login noinherit password '${rest_password}';
+grant ssc_web, ssc_ax, web_anon to authenticator;
+SQL
+
+docker run -d --name "$REST" --network "$NET" -p 127.0.0.1::3000 \
+  -e PGRST_DB_URI="postgres://authenticator:${rest_password}@${PG}:5432/ssc_test" \
+  -e PGRST_DB_SCHEMAS=ssc -e PGRST_DB_ANON_ROLE=web_anon \
+  -e PGRST_JWT_SECRET="$SSC_DB_TEST_JWT_SECRET" "$POSTGREST_IMAGE" >/dev/null
+SSC_DB_TEST_REST="http://127.0.0.1:$(published_port "$REST" 3000/tcp)"
+wait_for 60 postgrest_is_ready
+
+export SSC_DB_TEST_URL SSC_DB_TEST_REST SSC_DB_TEST_JWT_SECRET SSC_DB_TEST_STRICT=1
+rc=0
+"$@" || rc=$?
+if [ "$rc" -ne 0 ]; then
+  echo "--- postgrest log, last 25 lines" >&2
+  docker logs --tail 25 "$REST" >&2 || true
+fi
+exit "$rc"
