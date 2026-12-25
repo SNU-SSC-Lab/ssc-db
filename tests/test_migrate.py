@@ -9,8 +9,11 @@ from unittest import mock
 
 import psycopg
 
-from ssc_db.migrate import main, migrate, pending
+from ssc_db.migrate import MIGRATIONS, main, migrate, pending, transaction_control
 from stack import assert_test_database, scratch_database, stack
+
+
+ALL = [path.name for path in pending(set(), MIGRATIONS)]
 
 
 def quiet(_line: str) -> None:
@@ -34,6 +37,27 @@ class PendingTest(unittest.TestCase):
             pending({"0000_gone.sql"}, self.dir)
 
 
+class TransactionControlTest(unittest.TestCase):
+    def test_names_a_statement_that_ends_the_transaction(self):
+        self.assertEqual(transaction_control("create table t (i int); commit; select 1/0;"), "commit")
+        self.assertEqual(transaction_control("BEGIN;\ncreate table t (i int);"), "begin")
+        self.assertEqual(transaction_control("select 1;\n  Rollback ;"), "rollback")
+        self.assertEqual(transaction_control("start  transaction; select 1;"), "start transaction")
+
+    def test_ignores_function_bodies_strings_and_comments(self):
+        sql = """
+            -- commit;
+            /* rollback; */
+            create function f() returns void language plpgsql as $$ begin perform 1; end; $$;
+            create procedure g() language plpgsql as $body$ begin commit; end; $body$;
+            select 'commit; begin', "end", E'it\\'s; commit;';
+        """
+        self.assertIsNone(transaction_control(sql))
+
+    def test_allows_savepoints(self):
+        self.assertIsNone(transaction_control("savepoint a; rollback to savepoint a; release a;"))
+
+
 class MigrateTest(unittest.TestCase):
     def setUp(self):
         self.url = scratch_database(stack())
@@ -47,12 +71,12 @@ class MigrateTest(unittest.TestCase):
             return [r[0] for r in conn.execute("select name from ssc.schema_migrations order by name")]
 
     def test_second_run_applies_nothing(self):
-        self.assertEqual(migrate(self.url, log=quiet), ["0001_members.sql"])
+        self.assertEqual(migrate(self.url, log=quiet), ALL)
         self.assertEqual(migrate(self.url, log=quiet), [])
-        self.assertEqual(self.applied(), ["0001_members.sql"])
+        self.assertEqual(self.applied(), ALL)
 
     def test_plan_reads_only(self):
-        self.assertEqual(migrate(self.url, plan=True, log=quiet), ["0001_members.sql"])
+        self.assertEqual(migrate(self.url, plan=True, log=quiet), ALL)
         self.assertIsNone(self.scalar("select to_regnamespace('ssc')"))
         migrate(self.url, log=quiet)
         self.assertEqual(migrate(self.url, plan=True, log=quiet), [])
@@ -60,7 +84,7 @@ class MigrateTest(unittest.TestCase):
     def test_plan_says_up_to_date_only_when_nothing_is_pending(self):
         lines: list[str] = []
         migrate(self.url, plan=True, log=lines.append)
-        self.assertEqual(lines, ["pending 0001_members.sql"])
+        self.assertEqual(lines, [f"pending {name}" for name in ALL])
         migrate(self.url, log=quiet)
         lines.clear()
         migrate(self.url, plan=True, log=lines.append)
@@ -84,6 +108,23 @@ class MigrateTest(unittest.TestCase):
         self.assertIsNone(self.scalar("select to_regclass('ssc.t3')"))
         self.assertEqual(self.applied(), [])
 
+    def commits_midway(self) -> Path:
+        d = Path(tempfile.mkdtemp())
+        (d / "0001_ok.sql").write_text("create table ssc.t4 (id int);", encoding="utf-8")
+        (d / "0002_commits.sql").write_text(
+            "create table ssc.t5 (id int); commit; select 1/0;", encoding="utf-8")
+        return d
+
+    def test_a_file_that_would_end_the_transaction_stops_the_run_before_any_file(self):
+        with self.assertRaisesRegex(ValueError, "0002_commits.sql.*commit"):
+            migrate(self.url, self.commits_midway(), log=quiet)
+        self.assertIsNone(self.scalar("select to_regclass('ssc.t5')"))
+        self.assertIsNone(self.scalar("select to_regclass('ssc.t4')"))
+
+    def test_plan_reports_such_a_file(self):
+        with self.assertRaisesRegex(ValueError, "0002_commits.sql.*commit"):
+            migrate(self.url, self.commits_midway(), plan=True, log=quiet)
+
     def test_two_runners_apply_each_file_once(self):
         results, errors = [], []
 
@@ -99,7 +140,7 @@ class MigrateTest(unittest.TestCase):
         for thread in threads:
             thread.join()
         self.assertEqual(errors, [])
-        self.assertEqual(sorted(results), [[], ["0001_members.sql"]])
+        self.assertEqual(sorted(results), [[], ALL])
 
 
 class GuardTest(unittest.TestCase):
@@ -117,3 +158,13 @@ class CommandLineTest(unittest.TestCase):
         with mock.patch.dict(os.environ, environ, clear=True), contextlib.redirect_stderr(stderr):
             self.assertEqual(main([]), 1)
         self.assertIn("DATABASE_URL is not set", stderr.getvalue())
+
+    def test_a_connection_error_does_not_quote_the_connection_string(self):
+        for url in ("postgresql://owner:SYNTH pw@127.0.0.1:1/db", "postgresql://owner:SYNTH@pw/x@127.0.0.1:1/db"):
+            stderr = io.StringIO()
+            with self.subTest(url=url), mock.patch.dict(os.environ, {"DATABASE_URL": url}), \
+                    contextlib.redirect_stderr(stderr):
+                self.assertEqual(main(["--plan"]), 1)
+                self.assertIn("could not connect", stderr.getvalue())
+                self.assertNotIn("SYNTH", stderr.getvalue())
+                self.assertNotIn("pw", stderr.getvalue())

@@ -14,6 +14,33 @@ import psycopg
 
 MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
 NAME = re.compile(r"^\d{4}_.+\.sql$")
+_NOT_STATEMENTS = re.compile(
+    r"--[^\n]*"                                      # line comment
+    r"|/\*.*?\*/"                                    # block comment
+    r"|[eE]'(?:[^'\\]|\\.|'')*'"                     # escape string
+    r"|'(?:[^']|'')*'"                               # string
+    r'|"(?:[^"]|"")*"'                               # quoted identifier
+    r"|(\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$).*?\1",      # dollar-quoted body
+    re.S,
+)
+_ENDS_THE_TRANSACTION = re.compile(
+    r"\s*(begin|start\s+transaction|commit|end|abort|rollback(?!\s+to\b)|prepare\s+transaction)\b", re.I)
+
+
+class CannotConnect(Exception):
+    """A failed connection, reported without the driver's message.
+
+    That message can quote parts of the connection string, the password included.
+    """
+
+
+def _connect(url: str) -> psycopg.Connection:
+    try:
+        return psycopg.connect(url, autocommit=True)
+    except psycopg.Error as error:
+        raise CannotConnect(
+            f"could not connect ({type(error).__name__}); check DATABASE_URL and percent-encode "
+            "special characters in the password") from None
 
 
 def pending(applied: set[str], directory: Path) -> list[Path]:
@@ -24,10 +51,33 @@ def pending(applied: set[str], directory: Path) -> list[Path]:
     return [p for p in files if p.name not in applied]
 
 
+def transaction_control(sql: str) -> str | None:
+    """Name the first top-level statement that starts or ends a transaction, or None.
+
+    A `begin atomic ... end` function body is reported too; write such a body dollar-quoted.
+    """
+    for statement in _NOT_STATEMENTS.sub(" ", sql).split(";"):
+        found = _ENDS_THE_TRANSACTION.match(statement)
+        if found:
+            return " ".join(found.group(1).lower().split())
+    return None
+
+
 def _applied(conn: psycopg.Connection) -> set[str]:
     if conn.execute("select to_regclass('ssc.schema_migrations')").fetchone()[0] is None:
         return set()
     return {row[0] for row in conn.execute("select name from ssc.schema_migrations")}
+
+
+def _todo(conn: psycopg.Connection, directory: Path) -> list[Path]:
+    todo = pending(_applied(conn), directory)
+    for path in todo:
+        found = transaction_control(path.read_text(encoding="utf-8"))
+        if found:
+            raise ValueError(
+                f"{path.name} has a top-level '{found}': the runner wraps each file in one transaction, "
+                "so a file must not start or end one")
+    return todo
 
 
 def _apply(conn: psycopg.Connection, directory: Path, log: Callable[[str], None]) -> list[Path]:
@@ -39,7 +89,7 @@ def _apply(conn: psycopg.Connection, directory: Path, log: Callable[[str], None]
         "(name text primary key, applied_at timestamptz not null default now())"
     )
     conn.execute("revoke all on ssc.schema_migrations from public")
-    todo = pending(_applied(conn), directory)
+    todo = _todo(conn, directory)
     for path in todo:
         with conn.transaction():
             conn.execute(path.read_bytes())
@@ -50,7 +100,7 @@ def _apply(conn: psycopg.Connection, directory: Path, log: Callable[[str], None]
 
 
 def _plan(conn: psycopg.Connection, directory: Path, log: Callable[[str], None]) -> list[Path]:
-    todo = pending(_applied(conn), directory)
+    todo = _todo(conn, directory)
     for path in todo:
         log(f"pending {path.name}")
     if not todo:
@@ -61,7 +111,7 @@ def _plan(conn: psycopg.Connection, directory: Path, log: Callable[[str], None])
 def migrate(url: str, directory: Path = MIGRATIONS, *, plan: bool = False,
             log: Callable[[str], None] = print) -> list[str]:
     """Return the names applied, or with plan=True the names that would be, changing nothing."""
-    with psycopg.connect(url, autocommit=True) as conn:
+    with _connect(url) as conn:
         todo = (_plan if plan else _apply)(conn, directory, log)
     return [path.name for path in todo]
 
@@ -74,7 +124,11 @@ def main(argv: list[str] | None = None) -> int:
     if not url:
         print("DATABASE_URL is not set (owner connection)", file=sys.stderr)
         return 1
-    migrate(url, plan=args.plan)
+    try:
+        migrate(url, plan=args.plan)
+    except CannotConnect as error:
+        print(error, file=sys.stderr)
+        return 1
     return 0
 
 

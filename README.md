@@ -47,6 +47,7 @@ uv run --frozen python -m ssc_db.migrate          # 파일마다 트랜잭션 �
 
 - 새 migration은 다음 번호의 새 파일이다. 이름은 `migrations/NNNN_이름.sql`이고 번호는 빈틈 없이 이어진다.
 - 적용한 파일은 고치지 않는다. `migrations.lock`이 파일마다 sha256을 적고 테스트가 비교한다.
+- 파일 안에 `begin`, `commit`, `rollback`을 쓰지 않는다. 실행기가 파일마다 트랜잭션을 열고 닫는다. 최상위에 있으면 실행기가 적용 전에 멈춘다.
 - 파일을 더하면 잠금 파일에 한 줄을 더한다.
 
 ```bash
