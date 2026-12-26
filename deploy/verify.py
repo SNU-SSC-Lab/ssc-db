@@ -8,8 +8,8 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
-from stack import Stack, get, rpc, token  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from ssc_db.rest import Rest, get, rpc, token  # noqa: E402
 
 REST = "http://127.0.0.1:3000"
 SECRET_FILE = Path("/etc/ssc-db/postgrest.env")
@@ -25,11 +25,11 @@ def jwt_secret() -> str:
     raise SystemExit(f"{SECRET_FILE} has no {SECRET_NAME}")
 
 
-def wait_until_ready(stack: Stack) -> None:
+def wait_until_ready(rest: Rest) -> None:
     deadline = time.monotonic() + READY_WITHIN_SECONDS
     while True:
         try:
-            if get(stack, "/", None)[0] == 200:
+            if get(rest, "/", None)[0] == 200:
                 return
         except OSError:
             pass
@@ -38,26 +38,26 @@ def wait_until_ready(stack: Stack) -> None:
         time.sleep(0.5)
 
 
-def checks(stack: Stack):
+def checks(rest: Rest):
     """Yield (what must hold, what PostgREST answered, the answer that passes)."""
     unknown_session = {"p_token_hash": "\\x" + secrets.token_hex(32)}
-    web = token("ssc_web", stack.jwt_secret)
-    yield "a call without a token is refused", rpc(stack, "web_session", None, unknown_session)[0], 401
+    web = token("ssc_web", rest.jwt_secret)
+    yield "a call without a token is refused", rpc(rest, "web_session", None, unknown_session)[0], 401
     yield ("a token signed with another key is refused",
-           rpc(stack, "web_session", token("ssc_web", "x" * 48), unknown_session)[0], 401)
+           rpc(rest, "web_session", token("ssc_web", "x" * 48), unknown_session)[0], 401)
     yield ("a token cannot claim the postgres role",
-           rpc(stack, "web_session", token("postgres", stack.jwt_secret), unknown_session)[0], 403)
+           rpc(rest, "web_session", token("postgres", rest.jwt_secret), unknown_session)[0], 403)
     # ssc_ax may call ax_members, so 403 here means PostgREST could not become ssc_ax at all.
-    yield "PostgREST cannot act as ssc_ax", rpc(stack, "ax_members", token("ssc_ax", stack.jwt_secret), {})[0], 403
-    yield "ssc_web cannot read a table", get(stack, "/members", web)[0], 403
-    yield "ssc_web can ask about a session", rpc(stack, "web_session", web, unknown_session), (200, [])
+    yield "PostgREST cannot act as ssc_ax", rpc(rest, "ax_members", token("ssc_ax", rest.jwt_secret), {})[0], 403
+    yield "ssc_web cannot read a table", get(rest, "/members", web)[0], 403
+    yield "ssc_web can ask about a session", rpc(rest, "web_session", web, unknown_session), (200, [])
 
 
 def main() -> int:
-    stack = Stack(owner_url="", rest_url=REST, jwt_secret=jwt_secret())
-    wait_until_ready(stack)
+    rest = Rest(rest_url=REST, jwt_secret=jwt_secret())
+    wait_until_ready(rest)
     failed = 0
-    for name, answer, passing in checks(stack):
+    for name, answer, passing in checks(rest):
         if answer == passing:
             print(f"ok    {name}")
         else:

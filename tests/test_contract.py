@@ -8,7 +8,8 @@ import unittest
 
 import psycopg
 
-from stack import assert_test_database, get, rpc, stack, token
+from ssc_db.rest import get, rpc, token
+from stack import assert_test_database, stack
 
 MAIL = "synthetic.case@example.com"
 
