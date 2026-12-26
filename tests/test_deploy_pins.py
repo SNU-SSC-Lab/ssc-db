@@ -22,7 +22,7 @@ class DeployPinsTest(unittest.TestCase):
 
     def test_postgresql_is_the_major_version_the_dev_stack_runs(self):
         self.assertEqual(one(r"^POSTGRES_MAJOR=(\d+)$", INSTALLER),
-                         one(r"^POSTGRES_IMAGE=postgres:(\d+)-", DEV_STACK))
+                         one(r"^POSTGRES_IMAGE=postgres@sha256:\S+ # (\d+)\.\S+$", DEV_STACK))
 
 
 if __name__ == "__main__":

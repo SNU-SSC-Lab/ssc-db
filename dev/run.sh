@@ -7,7 +7,7 @@ export MSYS_NO_PATHCONV=1
 cd "$(dirname "$0")/.."
 
 UV=${UV:-uv}
-POSTGRES_IMAGE=postgres:16-alpine
+POSTGRES_IMAGE=postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93 # 16.16-alpine3.25
 POSTGREST_IMAGE=postgrest/postgrest@sha256:ffef8afee67c1496cf617f21720073295ea5cf8809e8b9b9c1adbb58853f68fe # 16.8
 NET=ssc-db-dev-net
 PG=ssc-db-dev-pg
