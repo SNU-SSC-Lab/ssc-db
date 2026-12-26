@@ -13,10 +13,13 @@ def locked() -> dict[str, str]:
 
 
 def files() -> list[Path]:
-    return pending(set(), MIGRATIONS)
+    return sorted(MIGRATIONS.glob("*.sql"))
 
 
 class MigrationsLockTest(unittest.TestCase):
+    def test_the_runner_applies_every_sql_file(self):
+        self.assertEqual(files(), pending(set(), MIGRATIONS))
+
     def test_every_migration_is_locked(self):
         self.assertEqual({p.name for p in files()}, set(locked()))
 
