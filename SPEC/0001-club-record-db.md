@@ -20,6 +20,7 @@
 
 - 스키마는 `ssc` 하나다. 목록은 `migrations/NNNN_이름.sql` 하나다. 번호는 빈틈 없이 이어지고, 적용한 파일은 고치지 않는다.
 - 어떤 역할도 표 권한을 받지 않는다. 부원 자료가 든 표 세 개(`members`, `sessions`, `member_events`)에 RLS가 켜져 있고 정책은 없다. 실행기의 기록 표 `schema_migrations`에는 RLS가 없고, 권한을 주지 않는 것으로 막는다. 읽기와 쓰기는 `SECURITY DEFINER` 함수뿐이다.
+- 스키마 `ssc`의 함수는 `PUBLIC`에 실행 권한이 없다. migration을 적용하는 역할이 새로 만드는 함수도 처음에는 `PUBLIC`, `ssc_web`, `ssc_ax`가 부를 수 없다. 부를 역할에는 그 migration이 `grant execute`로 권한을 준다. 이 기본값은 그 역할이 이 DB의 어느 스키마에 만드는 함수에나 닿고, 나중에 설치하는 확장의 함수도 같다. 다른 역할이 만드는 함수에는 닿지 않는다.
 - 함수 이름의 접두사가 부르는 쪽을 말한다: `web_`(사이트), `op_`(사이트의 운영자 화면), `ax_`(ax-server).
 - 로그인 역할과 비밀번호는 Git 밖에서 만든다.
 - 세션 토큰은 DB에 SHA-256만 저장한다. 수명은 최대 30일이다.
@@ -61,7 +62,7 @@ DB 구조. 굵은 묶음만 지금 migration이 있다.
 
 ## 수락 기준
 
-01~16은 HTTP(PostgREST)로 확인한다. 증거는 `tests/test_contract.py`의 테스트 이름이다. 2026-12-25에 일회용 PostgreSQL 16에서 통과했다. 운영 DB에서 확인한 것은 아니다.
+01~16은 HTTP(PostgREST)로 확인한다. 증거는 `tests/test_contract.py`의 테스트 이름이다. 2026-12-25에 일회용 PostgreSQL 16에서 통과했다. 17과 18은 소유자의 SQL 연결로 확인한다. 2026-12-26에 같은 환경에서 통과했다. 운영 DB에서 확인한 것은 아니다.
 
 | ID | Given / When | Then | 검증 증거 |
 | --- | --- | --- | --- |
@@ -81,6 +82,8 @@ DB 구조. 굵은 묶음만 지금 migration이 있다.
 | 14 | 등록되지 않은 이메일로 로그인 | 200, `"not_registered"` | `test_unknown_email_cannot_log_in` |
 | 15 | 운영자가 부원을 비활성으로 바꾼다 | 200, `"updated"`. 그 부원의 `web_session`이 `[]` | `test_operator_deactivates_a_member` |
 | 16 | 하나뿐인 운영자를 비활성으로 바꾼다 | 200, `"last_operator"` | `test_operator_deactivates_a_member` |
+| 17 | 모든 migration을 적용한 뒤 스키마 `ssc`의 함수를 모두 본다 | `PUBLIC`이 실행할 수 있는 함수가 없다 | `test_public_can_execute_no_function` |
+| 18 | migration을 적용한 역할이 스키마 `ssc`에 함수를 새로 만든다 | `PUBLIC`, `ssc_web`, `ssc_ax` 모두 실행 권한이 없다 | `test_a_new_function_starts_with_no_caller` |
 
 ## rollout·rollback·관측
 

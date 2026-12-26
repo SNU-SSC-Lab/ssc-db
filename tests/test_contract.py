@@ -1,4 +1,7 @@
-"""The contract as a caller sees it over PostgREST. Each test pins acceptance rows of SPEC-0001."""
+"""The contract as a caller sees it over PostgREST, and the function privileges behind it.
+
+Each test pins acceptance rows of SPEC-0001.
+"""
 import hashlib
 import time
 import unittest
@@ -113,3 +116,18 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(update(ids["U0SYNTH02"], "member", False), (200, "updated"))
         self.assertEqual(self.session(seed="m2"), (200, []))
         self.assertEqual(update(ids["U0SYNTH01"], "operator", False), (200, "last_operator"))
+
+    def test_public_can_execute_no_function(self):                           # 17
+        with psycopg.connect(self.stack.owner_url) as conn:
+            open_to_all = conn.execute(
+                "select oid::regprocedure::text from pg_proc where pronamespace = 'ssc'::regnamespace"
+                " and has_function_privilege('public', oid, 'execute')").fetchall()
+        self.assertEqual(open_to_all, [])
+
+    def test_a_new_function_starts_with_no_caller(self):                     # 18
+        with psycopg.connect(self.stack.owner_url) as conn, conn.transaction(force_rollback=True):
+            conn.execute("create function ssc.probe() returns int language sql as 'select 1'")
+            callers = [row[0] for row in conn.execute(
+                "select caller from unnest(array['public', 'ssc_web', 'ssc_ax']) caller"
+                " where has_function_privilege(caller::name, 'ssc.probe()', 'execute')")]
+        self.assertEqual(callers, [])
