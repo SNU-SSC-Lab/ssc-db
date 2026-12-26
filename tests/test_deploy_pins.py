@@ -3,6 +3,10 @@ import re
 import unittest
 from pathlib import Path
 
+import psycopg
+
+from stack import stack
+
 ROOT = Path(__file__).resolve().parent.parent
 DEV_STACK = (ROOT / "dev" / "run.sh").read_text(encoding="utf-8")
 INSTALLER = (ROOT / "deploy" / "install.sh").read_text(encoding="utf-8")
@@ -20,9 +24,10 @@ class DeployPinsTest(unittest.TestCase):
         self.assertEqual(one(r"^POSTGREST_VERSION=(\S+)$", INSTALLER),
                          one(r"^POSTGREST_IMAGE=postgrest/postgrest@sha256:\S+ # (\S+)$", DEV_STACK))
 
-    def test_postgresql_is_the_major_version_the_dev_stack_runs(self):
-        self.assertEqual(one(r"^POSTGRES_MAJOR=(\d+)$", INSTALLER),
-                         one(r"^POSTGRES_IMAGE=postgres:(\d+)-", DEV_STACK))
+    def test_postgresql_is_the_major_version_the_tests_run_on(self):
+        with psycopg.connect(stack().owner_url) as conn:
+            running = conn.info.server_version // 10000
+        self.assertEqual(int(one(r"^POSTGRES_MAJOR=(\d+)$", INSTALLER)), running)
 
 
 if __name__ == "__main__":

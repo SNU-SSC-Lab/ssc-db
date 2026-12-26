@@ -125,6 +125,17 @@ class MigrateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "0002_commits.sql.*commit"):
             migrate(self.url, self.commits_midway(), plan=True, log=quiet)
 
+    def test_the_command_reports_a_refusal_in_one_line_and_exits_1(self):
+        migrate(self.url, log=quiet)
+        with psycopg.connect(self.url) as conn:
+            conn.execute("insert into ssc.schema_migrations (name) values ('0000_gone.sql')")
+        for argv in ([], ["--plan"]):
+            stderr = io.StringIO()
+            with self.subTest(argv=argv), mock.patch.dict(os.environ, {"DATABASE_URL": self.url}), \
+                    contextlib.redirect_stderr(stderr):
+                self.assertEqual(main(argv), 1)
+                self.assertRegex(stderr.getvalue(), r"\Aapplied but missing from .*: 0000_gone\.sql\n\Z")
+
     def test_two_runners_apply_each_file_once(self):
         results, errors = [], []
 

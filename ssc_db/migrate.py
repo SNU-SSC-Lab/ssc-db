@@ -34,6 +34,10 @@ class CannotConnect(Exception):
     """
 
 
+class Refused(ValueError):
+    """One of this runner's checks failed before any file was applied. main() prints the message."""
+
+
 def _connect(url: str) -> psycopg.Connection:
     try:
         return psycopg.connect(url, autocommit=True)
@@ -47,7 +51,7 @@ def pending(applied: set[str], directory: Path) -> list[Path]:
     files = sorted((p for p in directory.iterdir() if NAME.match(p.name)), key=lambda p: p.name)
     missing = applied - {p.name for p in files}
     if missing:
-        raise ValueError(f"applied but missing from {directory}: {', '.join(sorted(missing))}")
+        raise Refused(f"applied but missing from {directory}: {', '.join(sorted(missing))}")
     return [p for p in files if p.name not in applied]
 
 
@@ -74,7 +78,7 @@ def _todo(conn: psycopg.Connection, directory: Path) -> list[Path]:
     for path in todo:
         found = transaction_control(path.read_text(encoding="utf-8"))
         if found:
-            raise ValueError(
+            raise Refused(
                 f"{path.name} has a top-level '{found}': the runner wraps each file in one transaction, "
                 "so a file must not start or end one")
     return todo
@@ -126,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     try:
         migrate(url, plan=args.plan)
-    except CannotConnect as error:
+    except (CannotConnect, Refused) as error:
         print(error, file=sys.stderr)
         return 1
     return 0

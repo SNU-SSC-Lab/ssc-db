@@ -1,10 +1,10 @@
 import hashlib
-import re
 import unittest
 from pathlib import Path
 
+from ssc_db.migrate import MIGRATIONS, pending
+
 ROOT = Path(__file__).resolve().parent.parent
-NAME = re.compile(r"^\d{4}_.+\.sql$")
 
 
 def locked() -> dict[str, str]:
@@ -13,10 +13,13 @@ def locked() -> dict[str, str]:
 
 
 def files() -> list[Path]:
-    return sorted(p for p in (ROOT / "migrations").iterdir() if NAME.match(p.name))
+    return sorted(MIGRATIONS.glob("*.sql"))
 
 
 class MigrationsLockTest(unittest.TestCase):
+    def test_the_runner_applies_every_sql_file(self):
+        self.assertEqual(files(), pending(set(), MIGRATIONS))
+
     def test_every_migration_is_locked(self):
         self.assertEqual({p.name for p in files()}, set(locked()))
 
