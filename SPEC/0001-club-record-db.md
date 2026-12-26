@@ -62,7 +62,7 @@ DB 구조. 굵은 묶음만 지금 migration이 있다.
 
 ## 수락 기준
 
-01~16은 HTTP(PostgREST)로 확인한다. 증거는 `tests/test_contract.py`의 테스트 이름이다. 2026-12-25에 일회용 PostgreSQL 16에서 통과했다. 17과 18은 소유자의 SQL 연결로 확인한다. 2026-12-26에 같은 환경에서 통과했다. 운영 DB에서 확인한 것은 아니다.
+01~16은 HTTP(PostgREST)로 확인한다. 증거는 `tests/test_contract.py`의 테스트 이름이다. 2026-12-25에 일회용 PostgreSQL 16에서 통과했다. 17~20은 소유자의 SQL 연결로 확인한다. 2026-12-26에 같은 환경에서 통과했다. 운영 DB에서 확인한 것은 아니다.
 
 | ID | Given / When | Then | 검증 증거 |
 | --- | --- | --- | --- |
@@ -83,7 +83,9 @@ DB 구조. 굵은 묶음만 지금 migration이 있다.
 | 15 | 운영자가 부원을 비활성으로 바꾼다 | 200, `"updated"`. 그 부원의 `web_session`이 `[]` | `test_operator_deactivates_a_member` |
 | 16 | 하나뿐인 운영자를 비활성으로 바꾼다 | 200, `"last_operator"` | `test_operator_deactivates_a_member` |
 | 17 | 모든 migration을 적용한 뒤 스키마 `ssc`의 함수를 모두 본다 | `PUBLIC`이 실행할 수 있는 함수가 없다 | `test_public_can_execute_no_function` |
-| 18 | migration을 적용한 역할이 스키마 `ssc`에 함수를 새로 만든다 | `PUBLIC`, `ssc_web`, `ssc_ax` 모두 실행 권한이 없다 | `test_a_new_function_starts_with_no_caller` |
+| 18 | migration을 적용한 역할이 스키마 `ssc`에 함수를 새로 만든다 | `PUBLIC`과 슈퍼유저가 아닌 모든 역할에 실행 권한이 없다 | `test_a_new_function_starts_with_no_caller` |
+| 19 | 모든 migration을 적용한 뒤 스키마 `ssc`의 함수마다 실행할 수 있는 역할을 모두 본다. 슈퍼유저는 뺀다. 로그인 역할은 직접 받은 권한만 센다 | 접두사가 말하는 역할과 정확히 같다. `web_`과 `op_`는 `ssc_web`, `ax_`는 `ssc_ax`, `_`는 없음. 다른 접두사는 실패다 | `test_each_function_is_executable_by_its_prefix_role_only` |
+| 20 | 모든 migration을 적용한 뒤 `ssc` 밖의 스키마를 본다. `pg_catalog`, `information_schema`, 확장이 만든 함수는 뺀다 | 함수가 없다 | `test_no_function_is_outside_the_schema` |
 
 ## rollout·rollback·관측
 

@@ -13,6 +13,20 @@ from stack import assert_test_database, stack
 
 MAIL = "synthetic.case@example.com"
 
+# Who may execute a function of schema ssc, by the prefix of its name.
+CALLERS = {"web_": {"ssc_web"}, "op_": {"ssc_web"}, "ax_": {"ssc_ax"}, "_": set()}
+# A login role counts only for a direct grant: ax-server's login inherits ssc_ax, and that is no fault.
+EXECUTORS = """
+    select f.oid::regprocedure::text, substring(f.proname from '^[^_]*_'), array(
+             select 'public' where has_function_privilege('public', f.oid, 'execute')
+             union all
+             select r.rolname::text from pg_roles r
+              where not r.rolsuper
+                and (r.oid in (select grantee from aclexplode(f.proacl))
+                     or not r.rolcanlogin and has_function_privilege(r.oid, f.oid, 'execute')))
+      from pg_proc f where f.pronamespace = 'ssc'::regnamespace
+"""
+
 
 def digest(seed: str) -> str:
     return "\\x" + hashlib.sha256(seed.encode()).hexdigest()
@@ -128,7 +142,20 @@ class ContractTest(unittest.TestCase):
     def test_a_new_function_starts_with_no_caller(self):                     # 18
         with psycopg.connect(self.stack.owner_url) as conn, conn.transaction(force_rollback=True):
             conn.execute("create function ssc.probe() returns int language sql as 'select 1'")
-            callers = [row[0] for row in conn.execute(
-                "select caller from unnest(array['public', 'ssc_web', 'ssc_ax']) caller"
-                " where has_function_privilege(caller::name, 'ssc.probe()', 'execute')")]
-        self.assertEqual(callers, [])
+            executors = {function: roles for function, _, roles in conn.execute(EXECUTORS)}
+        self.assertEqual(executors["ssc.probe()"], [])
+
+    def test_each_function_is_executable_by_its_prefix_role_only(self):      # 19
+        with psycopg.connect(self.stack.owner_url) as conn:
+            wrong = {function: roles for function, prefix, roles in conn.execute(EXECUTORS)
+                     if set(roles) != CALLERS.get(prefix)}
+        self.assertEqual(wrong, {})
+
+    def test_no_function_is_outside_the_schema(self):                        # 20
+        with psycopg.connect(self.stack.owner_url) as conn:
+            outside = conn.execute(
+                "select oid::regprocedure::text from pg_proc f where pronamespace not in"
+                " ('ssc'::regnamespace, 'pg_catalog'::regnamespace, 'information_schema'::regnamespace)"
+                " and not exists (select from pg_depend where classid = 'pg_proc'::regclass"
+                " and objid = f.oid and deptype = 'e')").fetchall()
+        self.assertEqual(outside, [])
