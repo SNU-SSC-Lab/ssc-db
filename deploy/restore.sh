@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Restore a PostgreSQL custom-format dump into a staging database, verify migrations, counts, and
-# security invariants, then swap it into place while preserving the previous database as ssc_old_<ts>.
+# security invariants, truncate ssc.sessions on staging, then atomically swap it into place while
+# preserving the previous database as ssc_old_<ts>.
 # Run deploy/install.sh first on a fresh machine (this script does not define database roles).
 #   sudo bash /opt/ssc-db/deploy/restore.sh /var/backups/ssc-db/local/ssc-db-YYYYMMDDTHHMMSSZ.dump --replace
 set -euo pipefail
@@ -15,6 +16,7 @@ PORT=${SSC_DB_PORT:-5432}
 die() { printf 'restore: %s\n' "$*" >&2; exit 1; }
 as_postgres() { runuser -u postgres -- "$@"; }
 pg_sql() { as_postgres psql -X -q -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -d "$1" -c "$2"; }
+pg_query() { as_postgres psql -X -q -At -h "$SOCKET" -p "$PORT" -d postgres -c "$1" 2>/dev/null || true; }
 
 DUMP=""
 REPLACE=0
@@ -43,6 +45,13 @@ done
 [ -f "$DUMP" ] || die "dump file not found: $DUMP"
 [ -s "$DUMP" ] || die "dump file is empty: $DUMP"
 
+# Only manage the host's live PostgREST service and deploy/install.sh when targeting the default
+# cluster (/run/postgresql:5432). Non-default socket/port runs stay isolated from the live service.
+LIVE_SERVICE=0
+if [ "$SOCKET" = "/run/postgresql" ] && [ "$PORT" = "5432" ]; then
+  LIVE_SERVICE=1
+fi
+
 DUMP=$(realpath "$DUMP")
 DIR=$(dirname "$DUMP")
 BASE=$(basename "$DUMP")
@@ -63,19 +72,26 @@ else
   LOCK_FILE=/tmp/ssc-db-restore.lock
 fi
 exec 9>"$LOCK_FILE"
-flock 9
+flock -n 9 || die "another restore.sh run is already in progress"
 
 # 1. Roles must already exist (defined in migrations/0001_members.sql and deploy/install.sh).
 as_postgres "$PYTHON" "$ROOT/deploy/backup_lib.py" check-roles --socket "$SOCKET" --port "$PORT"
 
-# 2. Verify sibling SHA-256 before restoring when present.
+# 2. Verify sibling SHA-256 directly against $DUMP (never trusting a filename inside .sha256).
 if [ -n "$SHA" ]; then
-  (cd "$DIR" && sha256sum -c --quiet "$SHA") || die "checksum mismatch for $BASE"
+  expected_sha=$(awk 'NR == 1 {print $1}' "$SHA")
+  [[ "$expected_sha" =~ ^[0-9a-fA-F]{64}$ ]] || die "invalid SHA-256 format in $SHA"
+  actual_sha=$(sha256sum "$DUMP" | awk '{print $1}')
+  [ "${actual_sha,,}" = "${expected_sha,,}" ] || die "checksum mismatch for $BASE"
+else
+  printf 'note: no sibling .sha256 file for %s; skipping checksum verification\n' "$BASE"
+fi
+if [ -z "$COUNTS" ]; then
+  printf 'note: no sibling .counts file for %s; skipping manifest row-count verification\n' "$BASE"
 fi
 
 # 3. Refuse to replace an existing database unless --replace was explicitly passed.
-target_exists=$(as_postgres psql -X -q -At -h "$SOCKET" -p "$PORT" -d postgres \
-  -c "select 1 from pg_database where datname = '${DATABASE}'")
+target_exists=$(pg_query "select 1 from pg_database where datname = '${DATABASE}'")
 if [ "$target_exists" = 1 ] && [ "$REPLACE" != 1 ]; then
   die "database ${DATABASE} already exists; pass --replace to replace it after staging verification"
 fi
@@ -84,48 +100,100 @@ fi
 ts=$(date -u +%Y%m%dt%H%M%Sz)
 STAGE_DB="${DATABASE}_restore_${ts}_$$"
 OLD_DB="${DATABASE}_old_${ts}"
-if [ "$(as_postgres psql -X -q -At -h "$SOCKET" -p "$PORT" -d postgres \
-  -c "select 1 from pg_database where datname = '${OLD_DB}'")" = 1 ]; then
+if [ "$(pg_query "select 1 from pg_database where datname = '${OLD_DB}'")" = 1 ]; then
   OLD_DB="${DATABASE}_old_${ts}_$$"
 fi
 
-stage_created=0
-conn_blocked=0
-old_renamed=0
-swapped=0
-postgrest_stopped=0
+list_old_dbs() {
+  pg_query "select datname from pg_database where datname like '${DATABASE}_old_%' order by datname"
+}
+
+postgrest_was_active=0
+stop_attempted=0
+target_existed_before_swap=$target_exists
+swap_done=0
 
 cleanup() {
-  if [ "$swapped" = 0 ]; then
-    if [ "$old_renamed" = 1 ]; then
-      as_postgres psql -X -q -h "$SOCKET" -p "$PORT" -d postgres \
-        -c "alter database \"${OLD_DB}\" rename to \"${DATABASE}\"" >/dev/null 2>&1 || true
+  local exit_rc=$?
+  trap - EXIT TERM INT
+
+  # Inspect actual PostgreSQL state rather than trusting shell progress flags.
+  local has_target has_old has_stage target_conn old_conn did_swap
+  has_target=$(pg_query "select 1 from pg_database where datname = '${DATABASE}'")
+  has_old=$(pg_query "select 1 from pg_database where datname = '${OLD_DB}'")
+  has_stage=$(pg_query "select 1 from pg_database where datname = '${STAGE_DB}'")
+
+  if [ "$has_target" != 1 ] && [ "$has_old" = 1 ]; then
+    as_postgres psql -X -q -h "$SOCKET" -p "$PORT" -d postgres \
+      -c "alter database \"${OLD_DB}\" rename to \"${DATABASE}\"" >/dev/null 2>&1 || true
+    has_target=$(pg_query "select 1 from pg_database where datname = '${DATABASE}'")
+    has_old=$(pg_query "select 1 from pg_database where datname = '${OLD_DB}'")
+  fi
+
+  if [ "$has_target" = 1 ]; then
+    target_conn=$(pg_query "select datallowconn from pg_database where datname = '${DATABASE}'")
+    if [ "$target_conn" = "f" ]; then
       as_postgres psql -X -q -h "$SOCKET" -p "$PORT" -d postgres \
         -c "alter database \"${DATABASE}\" with allow_connections true" >/dev/null 2>&1 || true
-    elif [ "$conn_blocked" = 1 ]; then
+    fi
+  fi
+
+  if [ "$has_old" = 1 ]; then
+    old_conn=$(pg_query "select datallowconn from pg_database where datname = '${OLD_DB}'")
+    if [ "$old_conn" = "f" ]; then
       as_postgres psql -X -q -h "$SOCKET" -p "$PORT" -d postgres \
-        -c "alter database \"${DATABASE}\" with allow_connections true" >/dev/null 2>&1 || true
+        -c "alter database \"${OLD_DB}\" with allow_connections true" >/dev/null 2>&1 || true
     fi
-    if [ "$stage_created" = 1 ]; then
-      as_postgres psql -X -q -h "$SOCKET" -p "$PORT" -d postgres \
-        -c "drop database if exists \"${STAGE_DB}\" with (force)" >/dev/null 2>&1 || true
+  fi
+
+  did_swap=$swap_done
+  if [ "$target_existed_before_swap" = 1 ] && [ "$has_target" = 1 ] && [ "$has_old" = 1 ] && [ "$has_stage" != 1 ]; then
+    did_swap=1
+  elif [ "$target_existed_before_swap" != 1 ] && [ "$has_target" = 1 ] && [ "$has_stage" != 1 ]; then
+    did_swap=1
+  fi
+
+  if [ "$has_stage" = 1 ]; then
+    as_postgres psql -X -q -h "$SOCKET" -p "$PORT" -d postgres \
+      -c "drop database if exists \"${STAGE_DB}\" with (force)" >/dev/null 2>&1 || true
+  fi
+
+  # If the restore aborted BEFORE swapping and we attempted to stop PostgREST, bring it back up.
+  if [ "$exit_rc" -ne 0 ] && [ "$did_swap" = 0 ] && [ "$stop_attempted" = 1 ] && [ "$postgrest_was_active" = 1 ]; then
+    systemctl start ssc-postgrest.service >/dev/null 2>&1 || true
+  fi
+
+  # Report clear end state on every non-zero exit (including post-swap install.sh failures).
+  if [ "$exit_rc" -ne 0 ]; then
+    local pg_state svc_state old_list
+    has_target=$(pg_query "select 1 from pg_database where datname = '${DATABASE}'")
+    if [ "$has_target" = 1 ]; then
+      pg_state="present (allow_connections=$(pg_query "select datallowconn from pg_database where datname = '${DATABASE}'"))"
+    else
+      pg_state="MISSING"
     fi
-    if [ "$postgrest_stopped" = 1 ]; then
-      systemctl start ssc-postgrest.service >/dev/null 2>&1 || true
+    if [ "$LIVE_SERVICE" = 1 ]; then
+      svc_state=$(systemctl is-active ssc-postgrest.service 2>/dev/null || true)
+    else
+      svc_state="untouched (non-default socket/port)"
     fi
+    old_list=$(list_old_dbs | tr '\n' ' ' | sed 's/ $//')
+    printf 'restore: aborted (rc=%s, swapped=%s); database %s is %s; ssc-postgrest is %s; preserved old DBs: %s\n' \
+      "$exit_rc" "$did_swap" "$DATABASE" "$pg_state" "$svc_state" "${old_list:-none}" >&2
   fi
 }
 trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 # 4. Restore into a fresh staging DB without touching the live database or PostgREST.
 as_postgres createdb --host="$SOCKET" --port="$PORT" --encoding=UTF8 --locale=C.UTF-8 --template=template0 "$STAGE_DB"
-stage_created=1
 
 as_postgres pg_restore --host="$SOCKET" --port="$PORT" --exit-on-error --single-transaction \
   --dbname="$STAGE_DB" < "$DUMP"
 
 # 5. Verify migration compatibility + optional .counts, apply any pending migrations on staging,
-#    and verify all security invariants before touching the live database.
+#    verify all security invariants, and truncate ssc.sessions BEFORE touching the live database.
 if [ -n "$COUNTS" ]; then
   as_postgres "$PYTHON" "$ROOT/deploy/backup_lib.py" verify-staging \
     --database "$STAGE_DB" \
@@ -149,39 +217,48 @@ as_postgres "$PYTHON" "$ROOT/deploy/backup_lib.py" verify-privileges \
   --socket "$SOCKET" \
   --port "$PORT"
 
-# 6. Staging DB is fully verified. Stop PostgREST, swap databases preserving OLD_DB, truncate sessions.
-if systemctl is-active -q ssc-postgrest.service 2>/dev/null; then
+# Invalidate pre-restore sessions (up to 30d TTL) on staging BEFORE the swap so restored ssc can
+# never be served with old sessions even if interrupted right after the rename.
+pg_sql "$STAGE_DB" "truncate table ssc.sessions"
+
+# 6. Staging DB is fully verified and session-free. Stop PostgREST (live cluster only) and swap
+#    both databases atomically in a single transaction so partial rename cannot leave ssc missing.
+if [ "$LIVE_SERVICE" = 1 ] && systemctl is-active -q ssc-postgrest.service 2>/dev/null; then
+  postgrest_was_active=1
+  stop_attempted=1
   systemctl stop ssc-postgrest.service
-  postgrest_stopped=1
 fi
 
-target_exists=$(as_postgres psql -X -q -At -h "$SOCKET" -p "$PORT" -d postgres \
-  -c "select 1 from pg_database where datname = '${DATABASE}'")
+target_exists=$(pg_query "select 1 from pg_database where datname = '${DATABASE}'")
 if [ "$target_exists" = 1 ]; then
   [ "$REPLACE" = 1 ] || die "database ${DATABASE} appeared during restore; re-run with --replace"
-  conn_blocked=1
   pg_sql postgres "alter database \"${DATABASE}\" with allow_connections false"
   pg_sql postgres "select pg_terminate_backend(pid, 5000) from pg_stat_activity where datname = '${DATABASE}' and pid <> pg_backend_pid()"
-  pg_sql postgres "alter database \"${DATABASE}\" rename to \"${OLD_DB}\""
-  old_renamed=1
-fi
-
-pg_sql postgres "alter database \"${STAGE_DB}\" rename to \"${DATABASE}\""
-swapped=1
-
-if [ "$old_renamed" = 1 ]; then
+  as_postgres psql -X -q -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -d postgres <<SQL
+begin;
+alter database "${DATABASE}" rename to "${OLD_DB}";
+alter database "${STAGE_DB}" rename to "${DATABASE}";
+commit;
+SQL
+  swap_done=1
   pg_sql postgres "alter database \"${OLD_DB}\" with allow_connections true"
+  printf 'restore: swapped %s -> %s and %s -> %s\n' "$DATABASE" "$OLD_DB" "$STAGE_DB" "$DATABASE"
+else
+  pg_sql postgres "alter database \"${STAGE_DB}\" rename to \"${DATABASE}\""
+  swap_done=1
+  printf 'restore: installed %s as %s\n' "$STAGE_DB" "$DATABASE"
 fi
 
-# Invalidate pre-restore sessions (up to 30d TTL) so logged-out sessions cannot return.
-pg_sql "$DATABASE" "truncate table ssc.sessions"
-
-# 7. Finish with deploy/install.sh to confirm migrations, roles, PostgREST, and verify.py.
-bash "$ROOT/deploy/install.sh"
-
-if [ "$old_renamed" = 1 ]; then
-  printf 'note: previous database preserved as %s; inspect and drop manually once verified (DROP DATABASE %s;)\n' \
-    "$OLD_DB" "$OLD_DB"
+# 7. Finish with deploy/install.sh on the default cluster to confirm migrations, roles, PostgREST, and verify.py.
+if [ "$LIVE_SERVICE" = 1 ]; then
+  bash "$ROOT/deploy/install.sh"
+else
+  printf 'note: non-default socket/port (%s:%s); skipping ssc-postgrest and deploy/install.sh\n' "$SOCKET" "$PORT"
 fi
-printf 'note: ssc.sessions was truncated; re-apply any member deactivations or role changes made after the dump.\n'
+
+old_dbs=$(list_old_dbs | tr '\n' ' ' | sed 's/ $//')
+if [ -n "$old_dbs" ]; then
+  printf 'note: preserved previous database(s): %s (inspect and drop manually once verified)\n' "$old_dbs"
+fi
+printf 'note: ssc.sessions was truncated before swap; re-apply any member deactivations or role changes made after the dump.\n'
 printf 'ok: restored %s from %s\n' "$DATABASE" "$DUMP"

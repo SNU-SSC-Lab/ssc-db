@@ -560,9 +560,10 @@ def verify_staging_pre_migrate(
             checkout_commit = commit_file.read_text(encoding="utf-8").strip() if commit_file.is_file() else None
             if dump_commit:
                 if checkout_commit and dump_commit != checkout_commit:
+                    compat = "migrations are compatible" if not unknown else "migration check failed"
                     notes.append(
                         f"note: dump DEPLOYED_COMMIT ({dump_commit}) differs from checkout "
-                        f"DEPLOYED_COMMIT ({checkout_commit}); migrations are compatible"
+                        f"DEPLOYED_COMMIT ({checkout_commit}); {compat}"
                     )
                 else:
                     notes.append(f"dump DEPLOYED_COMMIT: {dump_commit}")

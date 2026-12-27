@@ -452,23 +452,143 @@ set -e
 in_box rm -f /root/future.dump
 [ "$future_rc" -ne 0 ] || fail "restore.sh accepted dump with future migration"
 printf '%s\n' "$future_out" | grep -q '0099_future.sql' || fail "future migration error did not name 0099_future.sql: $future_out"
+! printf '%s\n' "$future_out" | grep -q 'migrations are compatible' || fail "incompatible dump claimed migrations are compatible: $future_out"
 [ "$(in_box systemctl is-active ssc-postgrest)" = active ] || fail "ssc-postgrest stopped after future-migration refusal"
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 3 ] || fail "live ssc altered by future-migration refusal"
 leftover_stage=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
   "select datname from pg_database where datname like 'ssc_restore_%' and datname not like 'ssc_restore_check_%'")
 [ -z "$leftover_stage" ] || fail "future-migration refusal left staging DB: $leftover_stage"
 
-step "restore.sh --replace swaps via staging DB, preserves ssc_old_<ts>, truncates ssc.sessions, and upgrades older dumps"
-# Add a 4th member after the dump so ssc_old_<ts> (4 members) is distinguishable from restored ssc (3 members).
+# 5. Direct SHA-256 comparison rejects tampered dump even when original dump sits in the same folder;
+#    tampered .counts and broken privilege invariants in dump are refused before swap; flock -n rejects concurrent runs.
+restore_stem=${restore_dump%.dump}
+in_box bash -c "
+  set -euo pipefail
+  rm -rf /tmp/restore-neg && mkdir -m 0700 /tmp/restore-neg
+  cp '$restore_dump' /tmp/restore-neg/orig.dump
+  cp '${restore_stem}.sha256' /tmp/restore-neg/bad.sha256
+  cp '$restore_dump' /tmp/restore-neg/bad.dump
+  '$SRC/.venv/bin/python' -c 'p=\"/tmp/restore-neg/bad.dump\"; b=bytearray(open(p,\"rb\").read()); b[16]^=0xFF; open(p,\"wb\").write(b)'
+  cp '$restore_dump' /tmp/restore-neg/badcounts.dump
+  sed 's/^table\tssc\.members\t3$/table\tssc.members\t99/' '${restore_stem}.counts' > /tmp/restore-neg/badcounts.counts
+"
+set +e
+sha_neg_out=$(in_box bash "$SRC/deploy/restore.sh" /tmp/restore-neg/bad.dump --replace 2>&1)
+sha_neg_rc=$?
+counts_neg_out=$(in_box bash "$SRC/deploy/restore.sh" /tmp/restore-neg/badcounts.dump --replace 2>&1)
+counts_neg_rc=$?
+set -e
+in_box rm -rf /tmp/restore-neg
+[ "$sha_neg_rc" -ne 0 ] || fail "restore.sh accepted tampered dump via filename-only .sha256"
+printf '%s\n' "$sha_neg_out" | grep -q 'checksum mismatch' || fail "expected checksum mismatch: $sha_neg_out"
+[ "$counts_neg_rc" -ne 0 ] || fail "restore.sh accepted tampered .counts"
+printf '%s\n' "$counts_neg_out" | grep -q 'ssc.members: expected 99, got 3' || fail "expected count mismatch: $counts_neg_out"
+
+in_box runuser -u postgres -- bash -c "
+  set -euo pipefail
+  createdb --encoding=UTF8 --locale=C.UTF-8 --template=template0 ssc_badpriv_src
+  pg_restore --exit-on-error --single-transaction --dbname=ssc_badpriv_src '$restore_dump'
+  psql -X -q -v ON_ERROR_STOP=1 -d ssc_badpriv_src -c 'grant select on ssc.members to ssc_web'
+  pg_dump --format=custom --file=/tmp/badpriv.dump ssc_badpriv_src
+  dropdb --force ssc_badpriv_src
+"
+set +e
+badpriv_out=$(in_box bash "$SRC/deploy/restore.sh" /tmp/badpriv.dump --replace 2>&1)
+badpriv_rc=$?
+set -e
+in_box rm -f /tmp/badpriv.dump
+[ "$badpriv_rc" -ne 0 ] || fail "restore.sh accepted dump with table grant violation"
+printf '%s\n' "$badpriv_out" | grep -q 'unexpected table privilege SELECT for ssc_web' || fail "missing privilege failure: $badpriv_out"
+
+# Concurrent restore.sh fails immediately under flock -n.
+in_box bash -c '
+  set -euo pipefail
+  exec 9>/var/backups/ssc-db/local/.restore.lock
+  flock 9
+  set +e
+  out=$(bash /opt/ssc-db/deploy/restore.sh "'"$restore_dump"'" --replace 2>&1)
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ]
+  printf "%s\n" "$out" | grep -q "already in progress"
+' || fail "flock -n did not reject concurrent restore.sh"
+
+step "restore.sh rollback restores ssc and PostgREST on swap failure, and reports swap on post-swap install.sh failure"
+# Add a 4th member after the dump so pre-restore live DB (4 members) is distinguishable from restored ssc (3 members).
 in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc \
   -c "select ssc.ax_register_member('U0SYNTH04', 'four@example.com', 'Four', 'test')" >/dev/null
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.sessions')" = 1 ] || fail "expected 1 pre-restore session"
-restore_out=$(in_box bash "$SRC/deploy/restore.sh" "$restore_dump" --replace) || fail "restore.sh --replace failed"
-printf '%s\n' "$restore_out" | grep -q 'previous database preserved as ssc_old_' || fail "restore output missing ssc_old_ note: $restore_out"
+
+# Inject a failure during the atomic rename transaction (after PostgREST is stopped and connections are blocked).
+docker exec -i "$BOX" bash -c 'mkdir -p /tmp/fail-swap && cat > /tmp/fail-swap/runuser && chmod 0755 /tmp/fail-swap/runuser' <<'EOF'
+#!/bin/sh
+# Intercept the stdin-driven rename transaction (psql call with no -c flag); pass all other calls through.
+is_psql=0
+has_c=0
+for arg in "$@"; do
+  [ "$arg" = "psql" ] && is_psql=1
+  [ "$arg" = "-c" ] && has_c=1
+done
+if [ "$is_psql" = 1 ] && [ "$has_c" = 0 ]; then
+  echo "injected rename transaction failure" >&2
+  exit 1
+fi
+exec /usr/sbin/runuser "$@"
+EOF
+set +e
+swapfail_out=$(in_box env PATH=/tmp/fail-swap:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin bash "$SRC/deploy/restore.sh" "$restore_dump" --replace 2>&1)
+swapfail_rc=$?
+set -e
+in_box rm -rf /tmp/fail-swap
+[ "$swapfail_rc" -ne 0 ] || fail "injected swap failure did not fail restore.sh"
+printf '%s\n' "$swapfail_out" | grep -q 'swapped=0' || fail "swap failure did not report swapped=0: $swapfail_out"
+[ "$(in_box systemctl is-active ssc-postgrest)" = active ] || fail "cleanup did not restart ssc-postgrest after failed swap"
+[ "$(in_box runuser -u postgres -- psql -X -At -d postgres -c "select datallowconn from pg_database where datname = 'ssc'")" = t ] \
+  || fail "cleanup did not re-enable connections on ssc after failed swap"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 4 ] || fail "failed swap altered live ssc"
+[ -z "$(in_box runuser -u postgres -- psql -X -At -d postgres -c "select datname from pg_database where datname like 'ssc_old_%'")" ] \
+  || fail "failed swap left ssc_old_ behind"
+[ -z "$(in_box runuser -u postgres -- psql -X -At -d postgres -c "select datname from pg_database where datname like 'ssc_restore_%' and datname not like 'ssc_restore_check_%'")" ] \
+  || fail "failed swap left staging DB behind"
+
+# Inject an install.sh failure AFTER swap completes (fail systemctl start ssc-postgrest):
+# output must announce the swap and ssc_old_*, and restored ssc must already have 0 sessions.
+docker exec -i "$BOX" bash -c 'mkdir -p /tmp/fail-postswap && cat > /tmp/fail-postswap/systemctl && chmod 0755 /tmp/fail-postswap/systemctl' <<'EOF'
+#!/bin/sh
+if [ "$1" = "start" ] && [ "$2" = "ssc-postgrest.service" ]; then
+  echo "injected post-swap PostgREST start failure" >&2
+  exit 1
+fi
+exec /usr/bin/systemctl "$@"
+EOF
+set +e
+postfail_out=$(in_box env PATH=/tmp/fail-postswap:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin bash "$SRC/deploy/restore.sh" "$restore_dump" --replace 2>&1)
+postfail_rc=$?
+set -e
+in_box rm -rf /tmp/fail-postswap
+[ "$postfail_rc" -ne 0 ] || fail "injected post-swap install.sh failure did not fail restore.sh"
+printf '%s\n' "$postfail_out" | grep -q 'restore: swapped ssc -> ssc_old_' || fail "post-swap failure did not announce swap: $postfail_out"
+printf '%s\n' "$postfail_out" | grep -q 'swapped=1' || fail "post-swap abort summary did not report swapped=1: $postfail_out"
+printf '%s\n' "$postfail_out" | grep -q 'preserved old DBs: ssc_old_' || fail "post-swap abort summary did not list ssc_old_*: $postfail_out"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 3 ] || fail "post-swap ssc member count mismatch"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.sessions')" = 0 ] || fail "sessions were not truncated BEFORE swap"
 old_db=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
   "select datname from pg_database where datname like 'ssc_old_%' order by datname desc limit 1")
-[ -n "$old_db" ] || fail "restore.sh did not preserve previous DB as ssc_old_<ts>"
-[ "$(in_box runuser -u postgres -- psql -X -At -d "$old_db" -c 'select count(*) from ssc.members')" = 4 ] || fail "preserved $old_db does not hold pre-restore 4 members"
+[ -n "$old_db" ] || fail "post-swap did not preserve ssc_old_<ts>"
+[ "$(in_box runuser -u postgres -- psql -X -At -d postgres -c "select datallowconn from pg_database where datname = '$old_db'")" = t ] \
+  || fail "$old_db does not allow connections"
+[ "$(in_box runuser -u postgres -- psql -X -At -d "$old_db" -c 'select count(*) from ssc.members')" = 4 ] || fail "$old_db does not hold pre-restore 4 members"
+# Recover cleanly with install.sh and confirm PostgREST + verify.py pass.
+in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "install.sh recovery after post-swap failure failed"
+verify >/dev/null || fail "verify.py failed after post-swap install.sh recovery"
+
+step "restore.sh --replace swaps via staging DB, preserves ssc_old_<ts>, truncates ssc.sessions, and upgrades older dumps"
+# Normal --replace with an already-existing ssc_old_* must list all preserved ssc_old_* DBs.
+restore_out=$(in_box bash "$SRC/deploy/restore.sh" "$restore_dump" --replace) || fail "restore.sh --replace failed"
+printf '%s\n' "$restore_out" | grep -q 'restore: swapped ssc -> ssc_old_' || fail "restore output missing swap line: $restore_out"
+printf '%s\n' "$restore_out" | grep -q 'preserved previous database(s): ssc_old_' || fail "restore output missing ssc_old_* list: $restore_out"
+[ "$(in_box runuser -u postgres -- psql -X -At -d postgres -c "select count(*) from pg_database where datname like 'ssc_old_%'")" = 2 ] \
+  || fail "expected 2 preserved ssc_old_* DBs"
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 3 ] || fail "restored ssc does not hold dumped 3 members"
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.sessions')" = 0 ] || fail "restore.sh did not truncate ssc.sessions"
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'show server_encoding')" = UTF8 ] || fail "restored ssc is not UTF8"
@@ -480,7 +600,7 @@ in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py
 verify >/dev/null || fail "verify.py failed after restore.sh --replace"
 in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "follow-up install.sh failed after restore"
 
-# Older dump (0001-only, owned 0600 root:root in /root): staging upgrades to 0002 before swap and passes all checks.
+# Older dump (0001-only, owned 0600 root:root in /root, no sibling .sha256/.counts): announces skipped checks and upgrades to 0002 before swap.
 in_box runuser -u postgres -- bash -c "
   set -euo pipefail
   createdb --encoding=UTF8 --locale=C.UTF-8 --template=template0 ssc_older_src
@@ -492,7 +612,9 @@ in_box runuser -u postgres -- bash -c "
   dropdb --force ssc_older_src
 "
 in_box bash -c "mv /tmp/older-0001.dump /root/older-0001.dump && chown root:root /root/older-0001.dump && chmod 0600 /root/older-0001.dump"
-in_box bash "$SRC/deploy/restore.sh" /root/older-0001.dump --replace >/dev/null || fail "restore.sh failed on older 0001-only dump"
+older_out=$(in_box bash "$SRC/deploy/restore.sh" /root/older-0001.dump --replace) || fail "restore.sh failed on older 0001-only dump"
+printf '%s\n' "$older_out" | grep -q 'skipping checksum verification' || fail "missing skipped checksum note: $older_out"
+printf '%s\n' "$older_out" | grep -q 'skipping manifest row-count verification' || fail "missing skipped counts note: $older_out"
 in_box rm -f /root/older-0001.dump
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 1 ] || fail "older dump member count mismatch"
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.schema_migrations where name = '0002_no_default_function_execute.sql'")" = 1 ] \
