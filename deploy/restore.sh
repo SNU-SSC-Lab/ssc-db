@@ -4,6 +4,7 @@
 # preserving the previous database as ssc_old_<ts>.
 # Run deploy/install.sh first on a fresh machine (this script does not define database roles).
 #   sudo bash /opt/ssc-db/deploy/restore.sh /var/backups/ssc-db/local/ssc-db-YYYYMMDDTHHMMSSZ.dump --replace
+#   ssh <host> "sudo bash /opt/ssc-db/deploy/restore.sh - --sha256 <64-hex> --replace" < plain.dump
 set -euo pipefail
 umask 077
 
@@ -15,20 +16,34 @@ PORT=${SSC_DB_PORT:-5432}
 
 die() { printf 'restore: %s\n' "$*" >&2; exit 1; }
 as_postgres() { runuser -u postgres -- "$@"; }
-pg_sql() { as_postgres psql -X -q -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -d "$1" -c "$2"; }
-pg_query() { as_postgres psql -X -q -At -h "$SOCKET" -p "$PORT" -d postgres -c "$1" 2>/dev/null || true; }
+pg_sql() { as_postgres psql -X -q -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -d "$1" -c "$2" </dev/null; }
+pg_query() { as_postgres psql -X -q -At -h "$SOCKET" -p "$PORT" -d postgres -c "$1" </dev/null 2>/dev/null || true; }
 
+USAGE="usage: sudo bash deploy/restore.sh <dump-path|-> [--sha256 <64-hex>] [--replace]"
 DUMP=""
 REPLACE=0
+EXPECTED_SHA=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --replace) REPLACE=1 ;;
+    --sha256)
+      [ "$#" -ge 2 ] || die "--sha256 requires a 64-character hex digest ($USAGE)"
+      EXPECTED_SHA=$2
+      shift
+      ;;
+    --sha256=*)
+      EXPECTED_SHA=${1#--sha256=}
+      ;;
     -h|--help)
-      printf 'usage: sudo bash deploy/restore.sh <dump-path> [--replace]\n'
+      printf '%s\n' "$USAGE"
       exit 0
       ;;
+    -)
+      [ -z "$DUMP" ] || die "unexpected extra argument: $1"
+      DUMP="-"
+      ;;
     -*)
-      die "unknown option: $1 (usage: sudo bash deploy/restore.sh <dump-path> [--replace])"
+      die "unknown option: $1 ($USAGE)"
       ;;
     *)
       [ -z "$DUMP" ] || die "unexpected extra argument: $1"
@@ -38,12 +53,19 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-[ -n "$DUMP" ] || die "usage: sudo bash deploy/restore.sh <dump-path> [--replace]"
+[ -n "$DUMP" ] || die "$USAGE"
 [ "$(id -u)" = 0 ] || die "run as root"
 [[ "$PORT" =~ ^[1-9][0-9]*$ ]] || die "invalid SSC_DB_PORT: $PORT"
 [ -x "$PYTHON" ] || die "virtual environment missing; run deploy/install.sh first"
-[ -f "$DUMP" ] || die "dump file not found: $DUMP"
-[ -s "$DUMP" ] || die "dump file is empty: $DUMP"
+
+if [ -n "$EXPECTED_SHA" ]; then
+  [[ "$EXPECTED_SHA" =~ ^[0-9a-fA-F]{64}$ ]] || die "invalid --sha256 digest (expected 64 hex chars)"
+fi
+# Require --sha256 before reading a single byte of stdin so a tampered or truncated decryption
+# stream (e.g. OpenSSL < 3.5.7 outputting plaintext before GCM tag failure) can never reach pg_restore.
+if [ "$DUMP" = "-" ] && [ -z "$EXPECTED_SHA" ]; then
+  die "stdin restore ('-') requires --sha256 <64-hex-digest> computed after decryption succeeds"
+fi
 
 # Only manage the host's live PostgREST service and deploy/install.sh when targeting the default
 # cluster (/run/postgresql:5432). Non-default socket/port runs stay isolated from the live service.
@@ -52,45 +74,38 @@ if [ "$SOCKET" = "/run/postgresql" ] && [ "$PORT" = "5432" ]; then
   LIVE_SERVICE=1
 fi
 
-DUMP=$(realpath "$DUMP")
-DIR=$(dirname "$DUMP")
-BASE=$(basename "$DUMP")
+DIR=""
+BASE="stdin"
 SHA=""
 COUNTS=""
-if [[ "$BASE" == *.dump ]]; then
-  STEM=${BASE%.dump}
-  [ -f "$DIR/${STEM}.sha256" ] && SHA="$DIR/${STEM}.sha256"
-  [ -f "$DIR/${STEM}.counts" ] && COUNTS="$DIR/${STEM}.counts"
+DUMP_FILE=""
+if [ "$DUMP" != "-" ]; then
+  [ -f "$DUMP" ] || die "dump file not found: $DUMP"
+  [ -s "$DUMP" ] || die "dump file is empty: $DUMP"
+  DUMP=$(realpath "$DUMP")
+  DUMP_FILE="$DUMP"
+  DIR=$(dirname "$DUMP")
+  BASE=$(basename "$DUMP")
+  if [[ "$BASE" == *.dump ]]; then
+    STEM=${BASE%.dump}
+    [ -f "$DIR/${STEM}.sha256" ] && SHA="$DIR/${STEM}.sha256"
+    [ -f "$DIR/${STEM}.counts" ] && COUNTS="$DIR/${STEM}.counts"
+  fi
 fi
 
 # Run from ROOT so runuser -u postgres starts in a readable directory even if the caller is in /root.
 cd "$ROOT"
 
-if [ -d /var/backups/ssc-db/local ]; then
-  LOCK_FILE=/var/backups/ssc-db/local/.restore.lock
-else
-  LOCK_FILE=/tmp/ssc-db-restore.lock
-fi
+# Keep the root-owned lock file and any stdin buffer under /run/ssc-db (0700 root:root tmpfs).
+install -d -m 0700 -o root -g root /run/ssc-db </dev/null
+LOCK_FILE=/run/ssc-db/restore.lock
 exec 9>"$LOCK_FILE"
 flock -n 9 || die "another restore.sh run is already in progress"
 
 # 1. Roles must already exist (defined in migrations/0001_members.sql and deploy/install.sh).
-as_postgres "$PYTHON" "$ROOT/deploy/backup_lib.py" check-roles --socket "$SOCKET" --port "$PORT"
+as_postgres "$PYTHON" "$ROOT/deploy/backup_lib.py" check-roles --socket "$SOCKET" --port "$PORT" </dev/null
 
-# 2. Verify sibling SHA-256 directly against $DUMP (never trusting a filename inside .sha256).
-if [ -n "$SHA" ]; then
-  expected_sha=$(awk 'NR == 1 {print $1}' "$SHA")
-  [[ "$expected_sha" =~ ^[0-9a-fA-F]{64}$ ]] || die "invalid SHA-256 format in $SHA"
-  actual_sha=$(sha256sum "$DUMP" | awk '{print $1}')
-  [ "${actual_sha,,}" = "${expected_sha,,}" ] || die "checksum mismatch for $BASE"
-else
-  printf 'note: no sibling .sha256 file for %s; skipping checksum verification\n' "$BASE"
-fi
-if [ -z "$COUNTS" ]; then
-  printf 'note: no sibling .counts file for %s; skipping manifest row-count verification\n' "$BASE"
-fi
-
-# 3. Refuse to replace an existing database unless --replace was explicitly passed.
+# 2. Refuse to replace an existing database unless --replace was explicitly passed.
 target_exists=$(pg_query "select 1 from pg_database where datname = '${DATABASE}'")
 if [ "$target_exists" = 1 ] && [ "$REPLACE" != 1 ]; then
   die "database ${DATABASE} already exists; pass --replace to replace it after staging verification"
@@ -108,6 +123,7 @@ list_old_dbs() {
   pg_query "select datname from pg_database where datname like '${DATABASE}_old_%' order by datname"
 }
 
+stdin_tmp=""
 postgrest_was_active=0
 stop_attempted=0
 target_existed_before_swap=$target_exists
@@ -117,6 +133,10 @@ cleanup() {
   local exit_rc=$?
   trap - EXIT TERM INT
 
+  if [ -n "$stdin_tmp" ]; then
+    rm -f "$stdin_tmp"
+  fi
+
   # Inspect actual PostgreSQL state rather than trusting shell progress flags.
   local has_target has_old has_stage target_conn old_conn did_swap
   has_target=$(pg_query "select 1 from pg_database where datname = '${DATABASE}'")
@@ -125,7 +145,7 @@ cleanup() {
 
   if [ "$has_target" != 1 ] && [ "$has_old" = 1 ]; then
     as_postgres psql -X -q -h "$SOCKET" -p "$PORT" -d postgres \
-      -c "alter database \"${OLD_DB}\" rename to \"${DATABASE}\"" >/dev/null 2>&1 || true
+      -c "alter database \"${OLD_DB}\" rename to \"${DATABASE}\"" </dev/null >/dev/null 2>&1 || true
     has_target=$(pg_query "select 1 from pg_database where datname = '${DATABASE}'")
     has_old=$(pg_query "select 1 from pg_database where datname = '${OLD_DB}'")
   fi
@@ -134,7 +154,7 @@ cleanup() {
     target_conn=$(pg_query "select datallowconn from pg_database where datname = '${DATABASE}'")
     if [ "$target_conn" = "f" ]; then
       as_postgres psql -X -q -h "$SOCKET" -p "$PORT" -d postgres \
-        -c "alter database \"${DATABASE}\" with allow_connections true" >/dev/null 2>&1 || true
+        -c "alter database \"${DATABASE}\" with allow_connections true" </dev/null >/dev/null 2>&1 || true
     fi
   fi
 
@@ -142,7 +162,7 @@ cleanup() {
     old_conn=$(pg_query "select datallowconn from pg_database where datname = '${OLD_DB}'")
     if [ "$old_conn" = "f" ]; then
       as_postgres psql -X -q -h "$SOCKET" -p "$PORT" -d postgres \
-        -c "alter database \"${OLD_DB}\" with allow_connections true" >/dev/null 2>&1 || true
+        -c "alter database \"${OLD_DB}\" with allow_connections true" </dev/null >/dev/null 2>&1 || true
     fi
   fi
 
@@ -155,12 +175,12 @@ cleanup() {
 
   if [ "$has_stage" = 1 ]; then
     as_postgres psql -X -q -h "$SOCKET" -p "$PORT" -d postgres \
-      -c "drop database if exists \"${STAGE_DB}\" with (force)" >/dev/null 2>&1 || true
+      -c "drop database if exists \"${STAGE_DB}\" with (force)" </dev/null >/dev/null 2>&1 || true
   fi
 
   # If the restore aborted BEFORE swapping and we attempted to stop PostgREST, bring it back up.
   if [ "$exit_rc" -ne 0 ] && [ "$did_swap" = 0 ] && [ "$stop_attempted" = 1 ] && [ "$postgrest_was_active" = 1 ]; then
-    systemctl start ssc-postgrest.service >/dev/null 2>&1 || true
+    systemctl start ssc-postgrest.service </dev/null >/dev/null 2>&1 || true
   fi
 
   # Report clear end state on every non-zero exit (including post-swap install.sh failures).
@@ -173,7 +193,7 @@ cleanup() {
       pg_state="MISSING"
     fi
     if [ "$LIVE_SERVICE" = 1 ]; then
-      svc_state=$(systemctl is-active ssc-postgrest.service 2>/dev/null || true)
+      svc_state=$(systemctl is-active ssc-postgrest.service </dev/null 2>/dev/null || true)
     else
       svc_state="untouched (non-default socket/port)"
     fi
@@ -186,11 +206,37 @@ trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 
+# 3. Buffer stdin to a 0600 tmpfs file under /run/ssc-db/ and verify SHA-256 before restoring.
+if [ "$DUMP" = "-" ]; then
+  stdin_tmp=$(mktemp /run/ssc-db/stdin-restore.XXXXXX)
+  chmod 0600 "$stdin_tmp"
+  cat > "$stdin_tmp"
+  [ -s "$stdin_tmp" ] || die "stdin dump is empty"
+  DUMP_FILE="$stdin_tmp"
+fi
+
+if [ -n "$EXPECTED_SHA" ]; then
+  actual_sha=$(sha256sum "$DUMP_FILE" | awk '{print $1}')
+  [ "${actual_sha,,}" = "${EXPECTED_SHA,,}" ] || die "checksum mismatch for $BASE"
+  printf 'restore: %s SHA-256 verified (%s)\n' "$BASE" "$actual_sha"
+fi
+if [ -n "$SHA" ]; then
+  expected_file_sha=$(awk 'NR == 1 {print $1}' "$SHA")
+  [[ "$expected_file_sha" =~ ^[0-9a-fA-F]{64}$ ]] || die "invalid SHA-256 format in $SHA"
+  actual_sha=$(sha256sum "$DUMP_FILE" | awk '{print $1}')
+  [ "${actual_sha,,}" = "${expected_file_sha,,}" ] || die "checksum mismatch for $BASE"
+elif [ -z "$EXPECTED_SHA" ]; then
+  printf 'note: no sibling .sha256 file for %s; skipping checksum verification\n' "$BASE"
+fi
+if [ -z "$COUNTS" ]; then
+  printf 'note: no sibling .counts file for %s; skipping manifest row-count verification\n' "$BASE"
+fi
+
 # 4. Restore into a fresh staging DB without touching the live database or PostgREST.
-as_postgres createdb --host="$SOCKET" --port="$PORT" --encoding=UTF8 --locale=C.UTF-8 --template=template0 "$STAGE_DB"
+as_postgres createdb --host="$SOCKET" --port="$PORT" --encoding=UTF8 --locale=C.UTF-8 --template=template0 "$STAGE_DB" </dev/null
 
 as_postgres pg_restore --host="$SOCKET" --port="$PORT" --exit-on-error --single-transaction \
-  --dbname="$STAGE_DB" < "$DUMP"
+  --dbname="$STAGE_DB" < "$DUMP_FILE"
 
 # 5. Verify migration compatibility + optional .counts, apply any pending migrations on staging,
 #    verify all security invariants, and truncate ssc.sessions BEFORE touching the live database.
@@ -206,16 +252,16 @@ else
     --database "$STAGE_DB" \
     --socket "$SOCKET" \
     --port "$PORT" \
-    --migrations-dir "$ROOT/migrations"
+    --migrations-dir "$ROOT/migrations" </dev/null
 fi
 
 as_postgres env PYTHONPATH="$ROOT" DATABASE_URL="postgresql:///${STAGE_DB}?host=${SOCKET}&port=${PORT}" \
-  "$PYTHON" -m ssc_db.migrate
+  "$PYTHON" -m ssc_db.migrate </dev/null
 
 as_postgres "$PYTHON" "$ROOT/deploy/backup_lib.py" verify-privileges \
   --database "$STAGE_DB" \
   --socket "$SOCKET" \
-  --port "$PORT"
+  --port "$PORT" </dev/null
 
 # Invalidate pre-restore sessions (up to 30d TTL) on staging BEFORE the swap so restored ssc can
 # never be served with old sessions even if interrupted right after the rename.
@@ -223,10 +269,10 @@ pg_sql "$STAGE_DB" "truncate table ssc.sessions"
 
 # 6. Staging DB is fully verified and session-free. Stop PostgREST (live cluster only) and swap
 #    both databases atomically in a single transaction so partial rename cannot leave ssc missing.
-if [ "$LIVE_SERVICE" = 1 ] && systemctl is-active -q ssc-postgrest.service 2>/dev/null; then
+if [ "$LIVE_SERVICE" = 1 ] && systemctl is-active -q ssc-postgrest.service </dev/null 2>/dev/null; then
   postgrest_was_active=1
   stop_attempted=1
-  systemctl stop ssc-postgrest.service
+  systemctl stop ssc-postgrest.service </dev/null
 fi
 
 target_exists=$(pg_query "select 1 from pg_database where datname = '${DATABASE}'")
@@ -251,7 +297,7 @@ fi
 
 # 7. Finish with deploy/install.sh on the default cluster to confirm migrations, roles, PostgREST, and verify.py.
 if [ "$LIVE_SERVICE" = 1 ]; then
-  bash "$ROOT/deploy/install.sh"
+  bash "$ROOT/deploy/install.sh" </dev/null
 else
   printf 'note: non-default socket/port (%s:%s); skipping ssc-postgrest and deploy/install.sh\n' "$SOCKET" "$PORT"
 fi

@@ -264,5 +264,50 @@ class RoleValidationTest(unittest.TestCase):
         self.assertIn("ssc_ax", joined)
 
 
+class ExportRetentionTest(unittest.TestCase):
+    def test_parse_export_stem_accepts_cms_and_rejects_plaintext_or_tmp(self):
+        self.assertEqual(
+            backup_lib.parse_export_stem("ssc-db-20261227T030000Z.dump.cms"),
+            "ssc-db-20261227T030000Z",
+        )
+        bad = [
+            "ssc-db-20261227T030000Z.dump",
+            "ssc-db-20261227T030000Z.dump.cms.sha256",
+            ".ssc-db-20261227T030000Z.dump.cms.123.tmp",
+            "../ssc-db-20261227T030000Z.dump.cms",
+            "ssc-db-20261399T999999Z.dump.cms",
+            "",
+        ]
+        for name in bad:
+            with self.subTest(name=name):
+                self.assertIsNone(backup_lib.parse_export_stem(name))
+
+    def test_prune_export_dir_keeps_14_protects_stem_and_cleans_stale_tmp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for day in range(2, 16):
+                stem = f"ssc-db-202612{day:02d}T030000Z"
+                for ext in (".dump.cms", ".dump.cms.sha256"):
+                    (root / f"{stem}{ext}").write_bytes(b"enc")
+            # Clock-skewed just-written export must be protected from pruning.
+            just_written = "ssc-db-20261201T030000Z"
+            for ext in (".dump.cms", ".dump.cms.sha256"):
+                (root / f"{just_written}{ext}").write_bytes(b"enc-new")
+            stale_tmp = root / ".ssc-db-20261201T030000Z.dump.cms.1.tmp"
+            stale_tmp.write_bytes(b"old")
+            os.utime(stale_tmp, (1_000_000, 1_000_000))
+            fresh_tmp = root / ".ssc-db-20261216T030000Z.dump.cms.2.tmp"
+            fresh_tmp.write_bytes(b"active")
+
+            removed = backup_lib.prune_export_dir(root, keep=14, protect=just_written, now=2_000_000)
+            self.assertEqual(removed, ["ssc-db-20261202T030000Z"])
+            self.assertTrue((root / f"{just_written}.dump.cms").exists())
+            self.assertTrue((root / f"{just_written}.dump.cms.sha256").exists())
+            self.assertFalse((root / "ssc-db-20261202T030000Z.dump.cms").exists())
+            self.assertFalse((root / "ssc-db-20261202T030000Z.dump.cms.sha256").exists())
+            self.assertFalse(stale_tmp.exists())
+            self.assertTrue(fresh_tmp.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -41,7 +41,9 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 | 로그인 역할 `ssc_rest` | 같은 이름의 시스템 사용자가 Unix 소켓으로 접속한다. `ssc_web`과 `web_anon`만 될 수 있다 |
 | JWT 비밀키 | `/etc/ssc-db/postgrest.env`. root만 읽는다. 실행할 때마다 권한을 다시 맞춘다. 이 기계에서 만들고 화면에 찍지 않는다 |
 | uv | `/usr/local/bin/uv`. 가상환경 `.venv`는 체크아웃 안에 생긴다 |
-| 로컬 백업 | `/var/backups/ssc-db/local` (`0700 postgres:postgres`). 매일 03:00(`ssc-db-backup.timer`)에 덤프·행 수·권한 복구 대조 후 최근 14개 유지 |
+| 로컬 백업 | `/var/backups/ssc-db/local` (`0700 postgres:postgres`). 매일 03:00 KST(`ssc-db-backup.timer`)에 덤프·행 수·권한 복구 대조 후 최근 14개 유지 |
+| 암호화 반출 | `/var/backups/ssc-db/export` (`2750 postgres:ssc-backup` setgid, 파일 `0640`). `/etc/ssc-db/backup-recipient.crt`가 있으면 인증 암호문(`.dump.cms`)과 `.sha256`을 14개 유지 |
+| 반출 전용 계정 | 시스템 사용자 `ssc-backup` (`/sbin/nologin`)과 `/etc/ssh/sshd_config.d/50-ssc-backup.conf` (`ChrootDirectory /var/backups/ssc-db`, `ForceCommand internal-sftp -R`, 공개키 `/etc/ssh/authorized_keys/ssc-backup`) |
 
 PostgREST와 uv의 버전과 체크섬은 `install.sh` 맨 위에 있다. `tests/test_deploy_pins.py`가 개발 스택(`dev/run.sh`)과 같은 버전인지 확인한다.
 
@@ -69,6 +71,13 @@ sudo /opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy/verify.py --require-backup
 sudo -u postgres bash /opt/ssc-db/deploy/restore-check.sh /var/backups/ssc-db/local/ssc-db-YYYYMMDDTHHMMSSZ.dump
 ```
 
+## 암호화 반출과 읽기 전용 SFTP 경계
+
+`/etc/ssc-db/backup-recipient.crt` (`0644 root:root`, 공개 인증서만 배치, 개인키는 이 기계에 두지 않음)가 있으면 `deploy/backup.sh`는 내용 검사를 통과한 덤프를 `/var/backups/ssc-db/export/` 안에서 직접 임시 파일로 인증 암호화(`openssl cms -encrypt -binary -aes-256-gcm -outform DER`)하고 `0640` 권한으로 `ssc-db-YYYYMMDDTHHMMSSZ.dump.cms`와 `.dump.cms.sha256`(마지막)을 원자적으로 배치한다. 공개 인증서가 없으면 `export/`를 비워 평문 반출을 막는다.
+
+- `export/`는 `2750 postgres:ssc-backup` setgid이므로 `postgres`가 `ssc-backup` 그룹에 들지 않아도 새 파일이 그룹 `ssc-backup`을 물려받는다.
+- `50-ssc-backup.conf`는 `ssc-backup` 계정을 `/var/backups/ssc-db` chroot 안의 `internal-sftp -R`(읽기 전용, `DisableForwarding yes`)로 제한해 `/export/` 조회·다운로드만 허용하고 `/local/`, 쓰기, 삭제, 셸, 모든 포트·소켓 포워딩을 거절한다.
+
 ## 재해 복구 (`deploy/restore.sh`)
 
 새 기계에서는 먼저 `deploy/install.sh`로 PostgreSQL, PostgREST, 역할(`ssc_web`, `ssc_ax`, `web_anon`, `ssc_rest`)을 세운 뒤 `deploy/restore.sh`를 실행한다(`restore.sh`는 역할을 새로 정의하지 않고 없으면 `install.sh`를 먼저 실행하라고 알린 뒤 멈춘다).
@@ -79,8 +88,18 @@ sudo -u postgres bash /opt/ssc-db/deploy/restore-check.sh /var/backups/ssc-db/lo
 4. 덤프에는 `/etc/ssc-db/postgrest.env`의 JWT 비밀키가 들어 있지 않으므로 새 기계에서 `install.sh`가 새로 만든 비밀키를 시크릿 저장소와 사이트에 맞춘다. 덤프 시점 이후의 부원 비활성화·역할 변경은 운영진이 다시 적용하고, 확인이 끝나면 보존된 `ssc_old_<시각>`을 수동으로 `DROP DATABASE`한다.
 
 ```bash
-# 새 기계 또는 기존 DB 교체 복구
+# 로컬 평문 덤프로 복구
 sudo bash /opt/ssc-db/deploy/restore.sh /var/backups/ssc-db/local/ssc-db-YYYYMMDDTHHMMSSZ.dump --replace
+
+# 오프라인 개인키·인증서가 있는 관리자 기계에서 복호화(OpenSSL 3.5.7 이상 필수, CVE-2026-34182 수정 포함)
+# 복호화가 성공으로 끝난 뒤 평문 SHA-256을 계산해 SSH 표준 입력으로 DB 기계에 보낸다(개인키는 DB 기계에 두지 않음).
+# restore.sh - 는 --sha256 없이는 실행을 거절하며, /run/ssc-db/ 아래 0600 tmpfs 임시 파일로 받아 해시를 대조한 뒤 지운다.
+umask 077
+openssl cms -decrypt -binary -inform DER -recip backup-recipient.crt -inkey backup-recipient.key \
+  -in ssc-db-YYYYMMDDTHHMMSSZ.dump.cms -out plain.dump \
+  && sha=$(sha256sum plain.dump | awk '{print $1}') \
+  && ssh <ssh host> "sudo bash /opt/ssc-db/deploy/restore.sh - --sha256 $sha --replace" < plain.dump
+rm -f plain.dump
 
 # 교체 뒤 보존된 ssc_old_<시각>으로 되돌리기 (예: ssc_old_20261227t030000z)
 sudo systemctl stop ssc-postgrest
@@ -97,8 +116,8 @@ sudo systemctl start ssc-postgrest
 
 ## 이 스크립트가 하지 않는 것
 
-- 가상머신 밖 보관처로의 인증 암호화 반출과 읽기 전용 반출 계정은 후속 단계에서 더한다.
-- 사이트가 PostgREST에 닿는 길을 열지 않는다. 방화벽과 SSH 설정을 바꾸지 않는다.
+- 가상머신 밖 보관처(외장 디스크 등)의 자동 수집 타이머는 이 저장소 밖에서 운영한다.
+- 사이트가 PostgREST에 닿는 길을 열지 않는다. 방화벽과 SSH 방화벽 포트를 열지 않는다.
 - JWT 비밀키를 사이트로 옮기지 않는다.
 
 ## 설치 스크립트를 시험한다

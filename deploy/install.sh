@@ -23,9 +23,14 @@ SECRET_FILE=/etc/ssc-db/postgrest.env
 # This file exists while PostgREST still has to be restarted. It is written before a file that the
 # service uses changes, so a run that dies before the restart leaves the restart to the next run.
 RESTART_PENDING=/etc/ssc-db/restart-pending
+SSHD_RELOAD_PENDING=/etc/ssc-db/sshd-reload-pending
 UNIT=ssc-postgrest.service
 BACKUP_ROOT=/var/backups/ssc-db
 BACKUP_LOCAL=$BACKUP_ROOT/local
+BACKUP_EXPORT=$BACKUP_ROOT/export
+BACKUP_USER=ssc-backup
+BACKUP_SSHD_CONF=/etc/ssh/sshd_config.d/50-ssc-backup.conf
+AUTH_KEYS_DIR=/etc/ssh/authorized_keys
 BACKUP_SERVICE=ssc-db-backup.service
 BACKUP_TIMER=ssc-db-backup.timer
 PYTHON=/usr/bin/python3.12
@@ -56,7 +61,7 @@ if ! command -v postgresql-setup >/dev/null; then
   packages+=(postgresql-server)
 fi
 [ -x "$PYTHON" ] || packages+=("$PYTHON")
-for tool in curl tar xz; do command -v "$tool" >/dev/null || packages+=("$tool"); done
+for tool in curl tar xz openssl; do command -v "$tool" >/dev/null || packages+=("$tool"); done
 [ "${#packages[@]}" -eq 0 ] || dnf -q -y install "${packages[@]}"
 installed=$(postgres --version | awk '{print $NF}')
 [ "${installed%%.*}" = "$POSTGRES_MAJOR" ] || die "PostgreSQL $installed is installed; the tests cover version $POSTGRES_MAJOR"
@@ -136,8 +141,52 @@ fi
 rm -f "$RESTART_PENDING"
 
 step "backup"
+id -u "$BACKUP_USER" >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin "$BACKUP_USER"
 install -d -m 0755 -o root -g root "$BACKUP_ROOT"
 install -d -m 0700 -o postgres -g postgres "$BACKUP_LOCAL" "$BACKUP_LOCAL/failed"
+# Chown before chmod 2750 so the setgid bit stays set (postgres is not in group ssc-backup).
+install -d -m 0750 -o postgres -g "$BACKUP_USER" "$BACKUP_EXPORT"
+chown "postgres:$BACKUP_USER" "$BACKUP_EXPORT"
+chmod 2750 "$BACKUP_EXPORT"
+install -d -m 0755 -o root -g root "$AUTH_KEYS_DIR"
+[ -d /etc/ssh/sshd_config.d ] || install -d -m 0700 -o root -g root /etc/ssh/sshd_config.d
+sshd_prev=""
+sshd_updated=0
+sshd_reload_was_pending=0
+[ -e "$SSHD_RELOAD_PENDING" ] && sshd_reload_was_pending=1
+if ! same_content "deploy/50-ssc-backup.conf" "$BACKUP_SSHD_CONF"; then
+  if [ -f "$BACKUP_SSHD_CONF" ]; then
+    sshd_prev="$work/50-ssc-backup.conf.prev"
+    cp -p "$BACKUP_SSHD_CONF" "$sshd_prev"
+  fi
+  touch "$SSHD_RELOAD_PENDING"
+  install -m 0644 -o root -g root "deploy/50-ssc-backup.conf" "$BACKUP_SSHD_CONF"
+  sshd_updated=1
+fi
+if command -v sshd >/dev/null 2>&1; then
+  sshd_can_test=0
+  if systemctl is-active -q sshd 2>/dev/null || compgen -G '/etc/ssh/ssh_host_*_key' >/dev/null; then
+    sshd_can_test=1
+  fi
+  if [ "$sshd_can_test" = 1 ]; then
+    if ! sshd -t; then
+      if [ "$sshd_updated" = 1 ]; then
+        if [ -n "$sshd_prev" ]; then
+          cp -p "$sshd_prev" "$BACKUP_SSHD_CONF"
+        else
+          rm -f "$BACKUP_SSHD_CONF"
+        fi
+        [ "$sshd_reload_was_pending" = 1 ] || rm -f "$SSHD_RELOAD_PENDING"
+        die "sshd -t failed after installing $BACKUP_SSHD_CONF; reverted config"
+      fi
+      die "sshd -t failed (existing sshd config invalid; $BACKUP_SSHD_CONF was not changed)"
+    fi
+  fi
+  if systemctl is-active -q sshd 2>/dev/null && [ -e "$SSHD_RELOAD_PENDING" ]; then
+    systemctl reload sshd
+    rm -f "$SSHD_RELOAD_PENDING"
+  fi
+fi
 backup_reload=0
 for unit in "$BACKUP_SERVICE" "$BACKUP_TIMER"; do
   if ! same_content "deploy/$unit" "/etc/systemd/system/$unit"; then

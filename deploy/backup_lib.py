@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 DUMP_RE = re.compile(r"^(ssc-db-(\d{8}T\d{6}Z))\.dump$")
+EXPORT_CMS_RE = re.compile(r"^(ssc-db-(\d{8}T\d{6}Z))\.dump\.cms$")
 MIGRATION_NAME_RE = re.compile(r"^\d{4}_.+\.sql$")
 REQUIRED_ROLES = ("ssc_web", "ssc_ax", "web_anon", "ssc_rest")
 PRIVILEGE_EXIT_CODE = 20
@@ -67,11 +68,10 @@ TABLE_OWNER_SQL = """
 """
 
 
-def parse_backup_stem(filename: str) -> str | None:
-    """Return the validated backup stem for a .dump filename, or None."""
+def _parse_stem(filename: str, pattern: re.Pattern[str]) -> str | None:
     if not filename or "/" in filename or "\\" in filename or filename.startswith("."):
         return None
-    match = DUMP_RE.match(filename)
+    match = pattern.match(filename)
     if not match:
         return None
     stem, stamp = match.group(1), match.group(2)
@@ -80,6 +80,16 @@ def parse_backup_stem(filename: str) -> str | None:
     except ValueError:
         return None
     return stem
+
+
+def parse_backup_stem(filename: str) -> str | None:
+    """Return the validated backup stem for a .dump filename, or None."""
+    return _parse_stem(filename, DUMP_RE)
+
+
+def parse_export_stem(filename: str) -> str | None:
+    """Return the validated export stem for a .dump.cms filename, or None."""
+    return _parse_stem(filename, EXPORT_CMS_RE)
 
 
 def format_manifest(
@@ -213,6 +223,23 @@ def validate_role_state(present_roles: set[str], rest_memberships: set[str]) -> 
     return errors
 
 
+def _select_expired(
+    filenames: list[str],
+    parser_fn: Callable[[str], str | None],
+    *,
+    keep: int = 14,
+    protect: str | None = None,
+) -> list[str]:
+    if type(keep) is not int or keep < 1:
+        raise ValueError(f"keep must be a positive integer, got {keep!r}")
+    stems = sorted({stem for name in filenames if (stem := parser_fn(name)) is not None})
+    if len(stems) <= keep:
+        return []
+    candidates = [s for s in stems if s != protect]
+    to_remove = len(stems) - keep
+    return candidates[:to_remove]
+
+
 def select_expired_stems(
     filenames: list[str],
     *,
@@ -220,14 +247,45 @@ def select_expired_stems(
     protect: str | None = None,
 ) -> list[str]:
     """Return oldest validated backup stems beyond `keep`, never returning `protect`."""
-    if type(keep) is not int or keep < 1:
-        raise ValueError(f"keep must be a positive integer, got {keep!r}")
-    stems = sorted({stem for name in filenames if (stem := parse_backup_stem(name)) is not None})
-    if len(stems) <= keep:
-        return []
-    candidates = [s for s in stems if s != protect]
-    to_remove = len(stems) - keep
-    return candidates[:to_remove]
+    return _select_expired(filenames, parse_backup_stem, keep=keep, protect=protect)
+
+
+def select_expired_export_stems(
+    filenames: list[str],
+    *,
+    keep: int = 14,
+    protect: str | None = None,
+) -> list[str]:
+    """Return oldest validated encrypted export stems beyond `keep`, never returning `protect`."""
+    return _select_expired(filenames, parse_export_stem, keep=keep, protect=protect)
+
+
+def prune_export_dir(
+    directory: Path,
+    *,
+    keep: int = 14,
+    protect: str | None = None,
+    max_tmp_age: int = 86400,
+    now: float | None = None,
+) -> list[str]:
+    """Remove expired encrypted export pairs and stale dotfiles (.tmp) from `directory`."""
+    entries = [p.name for p in directory.iterdir() if p.is_file()]
+    expired = select_expired_export_stems(entries, keep=keep, protect=protect)
+    for stem in expired:
+        for ext in (".dump.cms", ".dump.cms.sha256"):
+            target = directory / f"{stem}{ext}"
+            if target.exists():
+                target.unlink()
+
+    cutoff = (time.time() if now is None else now) - max_tmp_age
+    for path in directory.iterdir():
+        if path.is_file() and path.name.startswith(".") and path.name.endswith(".tmp"):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+    return expired
 
 
 def prune_backup_dir(
@@ -623,6 +681,11 @@ def main(argv: list[str] | None = None) -> int:
     p_prune.add_argument("--keep", type=int, default=14)
     p_prune.add_argument("--protect", default=None)
 
+    p_prune_exp = sub.add_parser("prune-export")
+    p_prune_exp.add_argument("--dir", required=True, type=Path)
+    p_prune_exp.add_argument("--keep", type=int, default=14)
+    p_prune_exp.add_argument("--protect", default=None)
+
     p_clean = sub.add_parser("cleanup-stale-check-dbs")
     p_clean.add_argument("--socket", default="/run/postgresql")
 
@@ -692,6 +755,11 @@ def main(argv: list[str] | None = None) -> int:
         removed = prune_backup_dir(args.dir, keep=args.keep, protect=args.protect)
         if removed:
             print(f"pruned: {', '.join(removed)}")
+        return 0
+    if args.cmd == "prune-export":
+        removed = prune_export_dir(args.dir, keep=args.keep, protect=args.protect)
+        if removed:
+            print(f"pruned exports: {', '.join(removed)}")
         return 0
     if args.cmd == "cleanup-stale-check-dbs":
         dropped = cleanup_stale_check_dbs(args.socket)
