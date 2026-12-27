@@ -52,7 +52,9 @@ fingerprint() {
     systemctl show -p ActiveEnterTimestampMonotonic postgresql ssc-postgrest ssc-db-backup.timer
     sha256sum /etc/ssc-db/postgrest.env /etc/systemd/system/ssc-postgrest.service \
       /etc/systemd/system/ssc-db-backup.service /etc/systemd/system/ssc-db-backup.timer \
+      /etc/ssh/sshd_config.d/50-ssc-backup.conf \
       /usr/local/bin/postgrest /usr/local/bin/uv
+    stat -c '%a %U:%G' /var/backups/ssc-db /var/backups/ssc-db/local /var/backups/ssc-db/export
     runuser -u postgres -- psql -X -At -d ssc -c 'select * from ssc.schema_migrations order by 1'
   " | sha256sum
 }
@@ -500,10 +502,11 @@ in_box rm -f /tmp/badpriv.dump
 [ "$badpriv_rc" -ne 0 ] || fail "restore.sh accepted dump with table grant violation"
 printf '%s\n' "$badpriv_out" | grep -q 'unexpected table privilege SELECT for ssc_web' || fail "missing privilege failure: $badpriv_out"
 
-# Concurrent restore.sh fails immediately under flock -n.
+# Concurrent restore.sh fails immediately under flock -n (root-owned lock under /run/ssc-db).
 in_box bash -c '
   set -euo pipefail
-  exec 9>/var/backups/ssc-db/local/.restore.lock
+  install -d -m 0700 -o root -g root /run/ssc-db
+  exec 9>/run/ssc-db/restore.lock
   flock 9
   set +e
   out=$(bash /opt/ssc-db/deploy/restore.sh "'"$restore_dump"'" --replace 2>&1)
@@ -520,6 +523,8 @@ in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc \
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.sessions')" = 1 ] || fail "expected 1 pre-restore session"
 
 # Inject a failure during the atomic rename transaction (after PostgREST is stopped and connections are blocked).
+# Also record ssc.sessions row count inside the staging DB right before the rename so moving TRUNCATE
+# after the swap causes this test to fail deterministically.
 docker exec -i "$BOX" bash -c 'mkdir -p /tmp/fail-swap && cat > /tmp/fail-swap/runuser && chmod 0755 /tmp/fail-swap/runuser' <<'EOF'
 #!/bin/sh
 # Intercept the stdin-driven rename transaction (psql call with no -c flag); pass all other calls through.
@@ -530,6 +535,10 @@ for arg in "$@"; do
   [ "$arg" = "-c" ] && has_c=1
 done
 if [ "$is_psql" = 1 ] && [ "$has_c" = 0 ]; then
+  stage_db=$(/usr/sbin/runuser -u postgres -- /usr/bin/psql -X -q -At -d postgres \
+    -c "select datname from pg_database where datname like 'ssc_restore_%' and datname not like 'ssc_restore_check_%' limit 1")
+  /usr/sbin/runuser -u postgres -- /usr/bin/psql -X -q -At -d "$stage_db" \
+    -c "select count(*) from ssc.sessions" > /tmp/fail-swap/stage_sessions
   echo "injected rename transaction failure" >&2
   exit 1
 fi
@@ -539,8 +548,10 @@ set +e
 swapfail_out=$(in_box env PATH=/tmp/fail-swap:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin bash "$SRC/deploy/restore.sh" "$restore_dump" --replace 2>&1)
 swapfail_rc=$?
 set -e
+stage_sessions_before_swap=$(in_box cat /tmp/fail-swap/stage_sessions 2>/dev/null || echo missing)
 in_box rm -rf /tmp/fail-swap
 [ "$swapfail_rc" -ne 0 ] || fail "injected swap failure did not fail restore.sh"
+[ "$stage_sessions_before_swap" = 0 ] || fail "ssc.sessions was not truncated on staging BEFORE swap (got $stage_sessions_before_swap)"
 printf '%s\n' "$swapfail_out" | grep -q 'swapped=0' || fail "swap failure did not report swapped=0: $swapfail_out"
 [ "$(in_box systemctl is-active ssc-postgrest)" = active ] || fail "cleanup did not restart ssc-postgrest after failed swap"
 [ "$(in_box runuser -u postgres -- psql -X -At -d postgres -c "select datallowconn from pg_database where datname = 'ssc'")" = t ] \
@@ -624,6 +635,176 @@ in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py
 leftover_stage=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
   "select datname from pg_database where datname like 'ssc_restore_%' and datname not like 'ssc_restore_check_%'")
 [ -z "$leftover_stage" ] || fail "restore left staging DBs: $leftover_stage"
+in_box runuser -u postgres -- bash -c "
+  set -euo pipefail
+  for db in \$(psql -X -At -d postgres -c \"select datname from pg_database where datname like 'ssc_old_%'\"); do
+    dropdb --force \"\$db\"
+  done
+"
+
+step "encrypted export skips when no cert is installed and rejects a broken cert without leaving .tmp files"
+[ "$(in_box stat -c '%a %U:%G' /var/backups/ssc-db)" = "755 root:root" ] || fail "bad mode/owner on /var/backups/ssc-db"
+[ "$(in_box stat -c '%a %U:%G' /var/backups/ssc-db/export)" = "2750 postgres:ssc-backup" ] || fail "bad mode/owner on /var/backups/ssc-db/export"
+! in_box bash -c 'id -nG postgres | tr " " "\n" | grep -qx ssc-backup' || fail "postgres must not be in group ssc-backup"
+[ -z "$(in_box ls -A /var/backups/ssc-db/export)" ] || fail "export/ is not empty without recipient cert"
+in_box bash -c 'printf "not-a-cert\n" > /etc/ssc-db/backup-recipient.crt && chmod 0644 /etc/ssc-db/backup-recipient.crt'
+! in_box bash "$SRC/deploy/backup.sh" >/dev/null 2>&1 || fail "backup.sh accepted a broken recipient cert"
+[ -z "$(in_box ls -A /var/backups/ssc-db/export)" ] || fail "broken cert left files or .tmp in export/"
+in_box rm -f /etc/ssc-db/backup-recipient.crt
+
+step "GCM DER encrypted export, 0640 setgid permissions, SFTP chroot boundary, streaming restore, and tamper/wrong-key rejection"
+# Seed clean synthetic members + session so we verify no plaintext email leaks and streaming restore truncates sessions.
+docker exec -i "$BOX" runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc <<'SQL'
+select ssc.ax_register_member('U0EXP01', 'export.one@example.com', 'Export One', 'test');
+select ssc.ax_register_member('U0EXP02', 'export.two@example.com', 'Export Two', 'test');
+select ssc.web_login('export.one@example.com', 'sub-exp-1', decode(repeat('22', 32), 'hex'), '7 days');
+SQL
+# Generate synthetic RSA-3072 recipient cert + a second wrong keypair; install ONLY public cert on the machine.
+in_box bash -c '
+  set -euo pipefail
+  rm -rf /tmp/cms-keys && mkdir -m 0700 /tmp/cms-keys
+  openssl req -x509 -newkey rsa:3072 -nodes -days 7 -subj "/CN=ssc-backup-test" \
+    -keyout /tmp/cms-keys/backup.key -out /tmp/cms-keys/backup.crt >/dev/null 2>&1
+  openssl req -x509 -newkey rsa:3072 -nodes -days 7 -subj "/CN=ssc-backup-wrong" \
+    -keyout /tmp/cms-keys/wrong.key -out /tmp/cms-keys/wrong.crt >/dev/null 2>&1
+  install -m 0644 -o root -g root /tmp/cms-keys/backup.crt /etc/ssc-db/backup-recipient.crt
+'
+run_backup_service
+latest_local=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | sort | tail -n 1')
+latest_cms=$(in_box bash -c 'ls -1 /var/backups/ssc-db/export/ssc-db-*.dump.cms | sort | tail -n 1')
+[ -n "$latest_cms" ] || fail "backup service produced no encrypted export"
+for f in "$latest_cms" "${latest_cms}.sha256"; do
+  [ "$(in_box stat -c '%a %U:%G' "$f")" = "640 postgres:ssc-backup" ] || fail "bad mode/owner on $f"
+done
+in_box bash -c "cd /var/backups/ssc-db/export && sha256sum -c --quiet '$(basename "${latest_cms}.sha256")'" \
+  || fail "export .sha256 check failed"
+! in_box grep -a -q 'export.one@example.com' "$latest_cms" || fail "plaintext email found in encrypted export!"
+
+# Privilege-only failure (exit 20) still writes encrypted export without pruning existing exports.
+in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc -c "grant execute on function ssc.web_logout(bytea) to public"
+exp_before=$(in_box bash -c 'ls -1 /var/backups/ssc-db/export/ssc-db-*.dump.cms | wc -l')
+set +e
+in_box bash "$SRC/deploy/backup.sh" >/dev/null 2>&1
+exp_priv_rc=$?
+set -e
+in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc -c "revoke execute on function ssc.web_logout(bytea) from public"
+[ "$exp_priv_rc" -eq 20 ] || fail "expected exit 20 for privilege drift with export cert, got $exp_priv_rc"
+exp_after=$(in_box bash -c 'ls -1 /var/backups/ssc-db/export/ssc-db-*.dump.cms | wc -l')
+[ "$exp_after" -eq $((exp_before + 1)) ] || fail "exit 20 did not preserve encrypted export copy"
+
+# Export retention keeps 14 encrypted exports.
+in_box runuser -u postgres -- bash -c "
+  set -euo pipefail
+  rm -f /var/backups/ssc-db/export/ssc-db-*.dump.cms /var/backups/ssc-db/export/ssc-db-*.dump.cms.sha256
+  for day in \$(seq -w 1 14); do
+    s=ssc-db-202601\${day}T030000Z
+    cp '$latest_local' /var/backups/ssc-db/export/\${s}.dump.cms
+    chmod 0640 /var/backups/ssc-db/export/\${s}.dump.cms
+    printf '00  %s.dump.cms\n' \"\$s\" > /var/backups/ssc-db/export/\${s}.dump.cms.sha256
+    chmod 0640 /var/backups/ssc-db/export/\${s}.dump.cms.sha256
+  done
+"
+run_backup_service
+[ "$(in_box bash -c 'ls -1 /var/backups/ssc-db/export/ssc-db-*.dump.cms | wc -l')" = 14 ] || fail "export retention did not keep 14"
+! in_box test -e /var/backups/ssc-db/export/ssc-db-20260101T030000Z.dump.cms || fail "oldest export was not pruned"
+latest_local=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | sort | tail -n 1')
+latest_cms=$(in_box bash -c 'ls -1 /var/backups/ssc-db/export/ssc-db-*.dump.cms | sort | tail -n 1')
+
+# Live sshd SFTP chroot test (positive /export get + 8 negative checks).
+in_box bash -c '
+  set -euo pipefail
+  dnf -q -y install openssh-server openssh-clients >/dev/null
+  ssh-keygen -A >/dev/null 2>&1
+  systemctl start sshd
+'
+in_box bash "$SRC/deploy/install.sh" >/dev/null
+docker exec -i "$BOX" bash -s -- "$(basename "$latest_cms")" "$(basename "$latest_local")" <<'EOF'
+set -euo pipefail
+cms_base=$1
+local_base=$2
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+ssh-keygen -q -t ed25519 -N "" -f "$work/pull_key"
+install -m 0644 -o root -g root "$work/pull_key.pub" /etc/ssh/authorized_keys/ssc-backup
+SSH_OPTS="-i $work/pull_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o IdentitiesOnly=yes"
+
+printf 'ls /export\n' | sftp $SSH_OPTS -b - ssc-backup@127.0.0.1 2>/dev/null | grep -q "$cms_base"
+printf 'get /export/%s %s/got.cms\nget /export/%s.sha256 %s/got.sha256\n' "$cms_base" "$work" "$cms_base" "$work" \
+  | sftp $SSH_OPTS -b - ssc-backup@127.0.0.1 >/dev/null 2>&1
+[ "$(sha256sum "$work/got.cms" | awk '{print $1}')" = "$(sha256sum "/var/backups/ssc-db/export/$cms_base" | awk '{print $1}')" ]
+[ "$(sha256sum "$work/got.sha256" | awk '{print $1}')" = "$(sha256sum "/var/backups/ssc-db/export/${cms_base}.sha256" | awk '{print $1}')" ]
+
+! printf 'ls /local\n' | sftp $SSH_OPTS -b - ssc-backup@127.0.0.1 >/dev/null 2>&1
+! printf 'get /local/%s %s/stolen.dump\n' "$local_base" "$work" | sftp $SSH_OPTS -b - ssc-backup@127.0.0.1 >/dev/null 2>&1
+printf 'bad\n' > "$work/up.txt"
+! printf 'put %s/up.txt /export/up.txt\n' "$work" | sftp $SSH_OPTS -b - ssc-backup@127.0.0.1 >/dev/null 2>&1
+! printf 'rm /export/%s\n' "$cms_base" | sftp $SSH_OPTS -b - ssc-backup@127.0.0.1 >/dev/null 2>&1
+! printf 'get /etc/passwd %s/passwd\n' "$work" | sftp $SSH_OPTS -b - ssc-backup@127.0.0.1 >/dev/null 2>&1
+! ssh $SSH_OPTS ssc-backup@127.0.0.1 "id" >/dev/null 2>&1
+
+ssh $SSH_OPTS -N -L 127.0.0.1:13000:127.0.0.1:22 ssc-backup@127.0.0.1 2>"$work/fwd.err" &
+fwd_pid=$!
+sleep 1
+banner=$(timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/13000 && head -c 20 <&3' 2>/dev/null || true)
+kill "$fwd_pid" 2>/dev/null || true
+wait "$fwd_pid" 2>/dev/null || true
+[ -z "$banner" ]
+grep -qi 'administratively prohibited' "$work/fwd.err" || journalctl -u sshd --no-pager -n 20 | grep -qi 'refused local port forward'
+! ssh $SSH_OPTS -N -R 127.0.0.1:13001:127.0.0.1:22 -o ExitOnForwardFailure=yes ssc-backup@127.0.0.1 >/dev/null 2>&1
+EOF
+
+# Decrypt with -recip + -inkey: SHA-256 matches local/ dump, wrong key and 1-bit tamper fail, streaming restore succeeds.
+docker exec -i "$BOX" bash -s -- "$latest_cms" "$latest_local" "$SRC" <<'EOF'
+set -euo pipefail
+cms=$1
+local_dump=$2
+src=$3
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+openssl cms -decrypt -binary -inform DER \
+  -recip /tmp/cms-keys/backup.crt -inkey /tmp/cms-keys/backup.key \
+  -in "$cms" -out "$work/plain.dump"
+[ "$(sha256sum "$work/plain.dump" | awk '{print $1}')" = "$(sha256sum "$local_dump" | awk '{print $1}')" ]
+
+# Wrong key (both wrong cert and right cert + wrong key) must fail.
+! openssl cms -decrypt -binary -inform DER \
+  -recip /tmp/cms-keys/wrong.crt -inkey /tmp/cms-keys/wrong.key \
+  -in "$cms" -out "$work/bad1.dump" >/dev/null 2>&1
+! openssl cms -decrypt -binary -inform DER \
+  -recip /tmp/cms-keys/backup.crt -inkey /tmp/cms-keys/wrong.key \
+  -in "$cms" -out "$work/bad2.dump" >/dev/null 2>&1
+
+# 1-bit tamper in ciphertext must fail GCM auth tag check and must not disturb live ssc if piped to restore.sh -.
+"$src/.venv/bin/python" -c 'import sys; b = bytearray(open(sys.argv[1], "rb").read()); b[-64] ^= 0x01; open(sys.argv[2], "wb").write(b)' "$cms" "$work/tampered.cms"
+! openssl cms -decrypt -binary -inform DER \
+  -recip /tmp/cms-keys/backup.crt -inkey /tmp/cms-keys/backup.key \
+  -in "$work/tampered.cms" -out "$work/bad3.dump" >/dev/null 2>&1
+! ( set -o pipefail; openssl cms -decrypt -binary -inform DER \
+  -recip /tmp/cms-keys/backup.crt -inkey /tmp/cms-keys/backup.key \
+  -in "$work/tampered.cms" 2>/dev/null \
+  | bash "$src/deploy/restore.sh" - --replace >/dev/null 2>&1 )
+
+# Streaming decrypt -> restore.sh - --replace succeeds, announces skipped .sha256/.counts, preserves ssc_old_, truncates ssc.sessions.
+stream_out=$( set -o pipefail; openssl cms -decrypt -binary -inform DER \
+  -recip /tmp/cms-keys/backup.crt -inkey /tmp/cms-keys/backup.key \
+  -in "$cms" \
+  | bash "$src/deploy/restore.sh" - --replace )
+printf '%s\n' "$stream_out" | grep -q 'skipping checksum verification'
+printf '%s\n' "$stream_out" | grep -q 'skipping manifest row-count verification'
+printf '%s\n' "$stream_out" | grep -q 'restore: swapped ssc -> ssc_old_'
+EOF
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 3 ] || fail "streaming restore member count mismatch"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.sessions')" = 0 ] || fail "streaming restore did not truncate ssc.sessions"
+[ -n "$(in_box runuser -u postgres -- psql -X -At -d postgres -c "select datname from pg_database where datname like 'ssc_old_%' limit 1")" ] \
+  || fail "streaming restore did not preserve ssc_old_<ts>"
+verify >/dev/null || fail "verify.py failed after streaming restore"
+
+# Clean up test keys, sshd, and ssc_old_* before push.sh/reboot steps.
+in_box bash -c '
+  systemctl stop sshd >/dev/null 2>&1 || true
+  rm -rf /tmp/cms-keys /etc/ssc-db/backup-recipient.crt /etc/ssh/authorized_keys/ssc-backup
+'
 in_box runuser -u postgres -- bash -c "
   set -euo pipefail
   for db in \$(psql -X -At -d postgres -c \"select datname from pg_database where datname like 'ssc_old_%'\"); do

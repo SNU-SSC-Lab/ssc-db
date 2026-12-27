@@ -10,6 +10,8 @@ PYTHON="$ROOT/.venv/bin/python"
 DATABASE=${SSC_DB_NAME:-ssc}
 SOCKET=${SSC_DB_SOCKET:-/run/postgresql}
 LOCAL_DIR=${SSC_DB_BACKUP_LOCAL_DIR:-/var/backups/ssc-db/local}
+EXPORT_DIR=${SSC_DB_BACKUP_EXPORT_DIR:-/var/backups/ssc-db/export}
+RECIPIENT_CERT=${SSC_DB_BACKUP_RECIPIENT_CERT:-/etc/ssc-db/backup-recipient.crt}
 KEEP=${SSC_DB_BACKUP_KEEP:-14}
 PRIV_EXIT=20
 
@@ -20,6 +22,8 @@ if [ "$(id -u)" = 0 ]; then
     SSC_DB_NAME="$DATABASE" \
     SSC_DB_SOCKET="$SOCKET" \
     SSC_DB_BACKUP_LOCAL_DIR="$LOCAL_DIR" \
+    SSC_DB_BACKUP_EXPORT_DIR="$EXPORT_DIR" \
+    SSC_DB_BACKUP_RECIPIENT_CERT="$RECIPIENT_CERT" \
     SSC_DB_BACKUP_KEEP="$KEEP" \
     bash "$0" "$@"
 fi
@@ -39,10 +43,43 @@ stem="ssc-db-${ts}"
 # under a final filename in LOCAL_DIR.
 stage="$LOCAL_DIR/.staging-${stem}.$$"
 mkdir -m 0700 "$stage"
+exp_tmp_cms=""
+exp_tmp_sha=""
 cleanup() {
   rm -rf "$stage"
+  if [ -n "$exp_tmp_cms" ]; then rm -f "$exp_tmp_cms"; fi
+  if [ -n "$exp_tmp_sha" ]; then rm -f "$exp_tmp_sha"; fi
 }
 trap cleanup EXIT
+
+export_encrypted_copy() {
+  # Without a recipient certificate, leave export/ empty (never place plaintext in export/).
+  [ -e "$RECIPIENT_CERT" ] || return 0
+  [ -r "$RECIPIENT_CERT" ] && [ -s "$RECIPIENT_CERT" ] \
+    || die "backup recipient certificate unreadable or empty: $RECIPIENT_CERT"
+  openssl x509 -in "$RECIPIENT_CERT" -noout >/dev/null 2>&1 \
+    || die "invalid backup recipient certificate: $RECIPIENT_CERT"
+  [ -d "$EXPORT_DIR" ] || die "export directory missing: $EXPORT_DIR"
+
+  # Create temporary files directly inside EXPORT_DIR so setgid (2750) sets group ssc-backup.
+  exp_tmp_cms="$EXPORT_DIR/.${stem}.dump.cms.$$.tmp"
+  exp_tmp_sha="$EXPORT_DIR/.${stem}.dump.cms.sha256.$$.tmp"
+
+  openssl cms -encrypt -binary -aes-256-gcm -outform DER \
+    -in "$LOCAL_DIR/${stem}.dump" \
+    -out "$exp_tmp_cms" \
+    "$RECIPIENT_CERT"
+  chmod 0640 "$exp_tmp_cms"
+
+  exp_digest=$(sha256sum "$exp_tmp_cms" | awk '{print $1}')
+  printf '%s  %s.dump.cms\n' "$exp_digest" "$stem" > "$exp_tmp_sha"
+  chmod 0640 "$exp_tmp_sha"
+
+  mv "$exp_tmp_cms" "$EXPORT_DIR/${stem}.dump.cms"
+  exp_tmp_cms=""
+  mv "$exp_tmp_sha" "$EXPORT_DIR/${stem}.dump.cms.sha256"
+  exp_tmp_sha=""
+}
 
 stage_dump="$stage/${stem}.dump"
 stage_counts="$stage/${stem}.counts"
@@ -66,6 +103,7 @@ if [ "$check_rc" -eq "$PRIV_EXIT" ]; then
   mv "$stage_dump" "$LOCAL_DIR/${stem}.dump"
   mv "$stage_counts" "$LOCAL_DIR/${stem}.counts"
   mv "$stage_sha" "$LOCAL_DIR/${stem}.sha256"
+  export_encrypted_copy
   printf 'backup: privilege invariant check failed for %s; dump preserved in %s and prior dumps untouched\n' \
     "$stem" "$LOCAL_DIR" >&2
   exit "$PRIV_EXIT"
@@ -80,5 +118,10 @@ mv "$stage_dump" "$LOCAL_DIR/${stem}.dump"
 mv "$stage_counts" "$LOCAL_DIR/${stem}.counts"
 mv "$stage_sha" "$LOCAL_DIR/${stem}.sha256"
 
+export_encrypted_copy
+
 "$PYTHON" "$ROOT/deploy/backup_lib.py" prune --dir "$LOCAL_DIR" --keep "$KEEP" --protect "$stem"
+if [ -e "$RECIPIENT_CERT" ] && [ -d "$EXPORT_DIR" ]; then
+  "$PYTHON" "$ROOT/deploy/backup_lib.py" prune-export --dir "$EXPORT_DIR" --keep "$KEEP" --protect "$stem"
+fi
 printf 'ok: backup %s\n' "$LOCAL_DIR/${stem}.dump"

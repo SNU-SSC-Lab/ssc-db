@@ -26,6 +26,10 @@ RESTART_PENDING=/etc/ssc-db/restart-pending
 UNIT=ssc-postgrest.service
 BACKUP_ROOT=/var/backups/ssc-db
 BACKUP_LOCAL=$BACKUP_ROOT/local
+BACKUP_EXPORT=$BACKUP_ROOT/export
+BACKUP_USER=ssc-backup
+BACKUP_SSHD_CONF=/etc/ssh/sshd_config.d/50-ssc-backup.conf
+AUTH_KEYS_DIR=/etc/ssh/authorized_keys
 BACKUP_SERVICE=ssc-db-backup.service
 BACKUP_TIMER=ssc-db-backup.timer
 PYTHON=/usr/bin/python3.12
@@ -56,7 +60,7 @@ if ! command -v postgresql-setup >/dev/null; then
   packages+=(postgresql-server)
 fi
 [ -x "$PYTHON" ] || packages+=("$PYTHON")
-for tool in curl tar xz; do command -v "$tool" >/dev/null || packages+=("$tool"); done
+for tool in curl tar xz openssl; do command -v "$tool" >/dev/null || packages+=("$tool"); done
 [ "${#packages[@]}" -eq 0 ] || dnf -q -y install "${packages[@]}"
 installed=$(postgres --version | awk '{print $NF}')
 [ "${installed%%.*}" = "$POSTGRES_MAJOR" ] || die "PostgreSQL $installed is installed; the tests cover version $POSTGRES_MAJOR"
@@ -136,8 +140,27 @@ fi
 rm -f "$RESTART_PENDING"
 
 step "backup"
+id -u "$BACKUP_USER" >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin "$BACKUP_USER"
 install -d -m 0755 -o root -g root "$BACKUP_ROOT"
 install -d -m 0700 -o postgres -g postgres "$BACKUP_LOCAL" "$BACKUP_LOCAL/failed"
+# Chown before chmod 2750 so the setgid bit stays set (postgres is not in group ssc-backup).
+install -d -m 0750 -o postgres -g "$BACKUP_USER" "$BACKUP_EXPORT"
+chown "postgres:$BACKUP_USER" "$BACKUP_EXPORT"
+chmod 2750 "$BACKUP_EXPORT"
+install -d -m 0755 -o root -g root "$AUTH_KEYS_DIR" /etc/ssh/sshd_config.d
+sshd_changed=0
+if ! same_content "deploy/50-ssc-backup.conf" "$BACKUP_SSHD_CONF"; then
+  install -m 0644 -o root -g root "deploy/50-ssc-backup.conf" "$BACKUP_SSHD_CONF"
+  sshd_changed=1
+fi
+if command -v sshd >/dev/null 2>&1; then
+  if systemctl is-active -q sshd 2>/dev/null; then
+    sshd -t || die "sshd -t failed after installing $BACKUP_SSHD_CONF"
+    [ "$sshd_changed" = 0 ] || systemctl reload sshd
+  elif compgen -G '/etc/ssh/ssh_host_*_key' >/dev/null; then
+    sshd -t || die "sshd -t failed after installing $BACKUP_SSHD_CONF"
+  fi
+fi
 backup_reload=0
 for unit in "$BACKUP_SERVICE" "$BACKUP_TIMER"; do
   if ! same_content "deploy/$unit" "/etc/systemd/system/$unit"; then
