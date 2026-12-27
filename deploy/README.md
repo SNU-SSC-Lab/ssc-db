@@ -69,9 +69,24 @@ sudo /opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy/verify.py --require-backup
 sudo -u postgres bash /opt/ssc-db/deploy/restore-check.sh /var/backups/ssc-db/local/ssc-db-YYYYMMDDTHHMMSSZ.dump
 ```
 
+## 재해 복구 (`deploy/restore.sh`)
+
+새 기계에서는 먼저 `deploy/install.sh`로 PostgreSQL, PostgREST, 역할(`ssc_web`, `ssc_ax`, `web_anon`, `ssc_rest`)을 세운 뒤 `deploy/restore.sh`를 실행한다(`restore.sh`는 역할을 새로 정의하지 않고 없으면 `install.sh`를 먼저 실행하라고 알린 뒤 멈춘다).
+
+1. 운영 DB `ssc`를 먼저 지우지 않는다. 새 스테이징 DB `ssc_restore_<시각>_<pid>` (`UTF8`, `C.UTF-8`, `template0`)에 `pg_restore --exit-on-error --single-transaction`으로 복구한다. 덤프 손상이나 오류 시 운영 `ssc`와 `ssc-postgrest`는 그대로 남고 임시 스테이징 DB만 삭제된다.
+2. 스테이징 DB에서 체크아웃의 `migrations/`와 스키마 버전을 대조한다. 체크아웃에 없는 **더 새 migration**이 든 덤프는 교체 전에 거절한다. 형제 `.sha256`과 `.counts`가 있으면 체크섬·행 수·migration·`DEPLOYED_COMMIT`을 확인하고, 더 오래된 덤프면 스테이징 DB에 밀린 migration을 먼저 적용한 뒤 전체 권한 불변식을 검사한다.
+3. 검증을 통과한 뒤에만 `ssc-postgrest`를 멈추고 기존 `ssc`를 `ssc_old_<시각>`으로 이름 바꿔 보존한 채 스테이징 DB를 `ssc`로 교체한다(`--replace` 없이 기존 `ssc`가 있으면 거절).
+4. 교체 직후 `TRUNCATE TABLE ssc.sessions`로 과거 세션을 비우고 `deploy/install.sh`로 PostgREST 재시작과 `deploy/verify.py`를 마무리한다.
+5. 덤프에는 `/etc/ssc-db/postgrest.env`의 JWT 비밀키가 들어 있지 않으므로 새 기계에서 `install.sh`가 새로 만든 비밀키를 시크릿 저장소와 사이트에 맞춘다. 덤프 시점 이후의 부원 비활성화·역할 변경은 운영진이 다시 적용하고, 확인이 끝나면 보존된 `ssc_old_<시각>`을 수동으로 `DROP DATABASE`한다.
+
+```bash
+# 새 기계 또는 기존 DB 교체 복구
+sudo bash /opt/ssc-db/deploy/restore.sh /var/backups/ssc-db/local/ssc-db-YYYYMMDDTHHMMSSZ.dump --replace
+```
+
 ## 이 스크립트가 하지 않는 것
 
-- 재해 복구 스크립트(`restore.sh`)와 가상머신 밖 보관처로의 인증 암호화 반출은 후속 단계에서 더한다.
+- 가상머신 밖 보관처로의 인증 암호화 반출과 읽기 전용 반출 계정은 후속 단계에서 더한다.
 - 사이트가 PostgREST에 닿는 길을 열지 않는다. 방화벽과 SSH 설정을 바꾸지 않는다.
 - JWT 비밀키를 사이트로 옮기지 않는다.
 

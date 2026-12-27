@@ -392,6 +392,123 @@ leftover_check=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
   "select datname from pg_database where datname like 'ssc_restore_check_%'")
 [ -z "$leftover_check" ] || fail "leftover scratch DBs: $leftover_check"
 
+step "restore.sh refuses empty cluster (no roles), refuses without --replace, and keeps ssc intact on corrupt or future-migration dumps"
+restore_dump=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | sort | tail -n 1')
+[ -n "$restore_dump" ] || fail "no dump available for restore.sh tests"
+
+# 1. Empty PostgreSQL cluster on port 5433 (no roles): must refuse and point to deploy/install.sh.
+in_box runuser -u postgres -- bash -c '
+  set -euo pipefail
+  rm -rf /tmp/empty-pg
+  mkdir -p /tmp/empty-pg/data
+  initdb -D /tmp/empty-pg/data --encoding=UTF8 --locale=C.UTF-8 >/dev/null
+  pg_ctl -D /tmp/empty-pg/data -l /tmp/empty-pg/pg.log -o "-k /tmp/empty-pg -p 5433 -h \"\"" start >/dev/null
+'
+set +e
+empty_out=$(in_box env SSC_DB_SOCKET=/tmp/empty-pg SSC_DB_PORT=5433 bash "$SRC/deploy/restore.sh" "$restore_dump" 2>&1)
+empty_rc=$?
+set -e
+in_box runuser -u postgres -- pg_ctl -D /tmp/empty-pg/data -m immediate stop >/dev/null 2>&1 || true
+in_box rm -rf /tmp/empty-pg
+[ "$empty_rc" -ne 0 ] || fail "restore.sh succeeded against empty cluster without roles"
+printf '%s\n' "$empty_out" | grep -q 'deploy/install.sh' || fail "empty-cluster error did not mention deploy/install.sh: $empty_out"
+
+# 2. Existing ssc without --replace must be refused.
+set +e
+norep_out=$(in_box bash "$SRC/deploy/restore.sh" "$restore_dump" 2>&1)
+norep_rc=$?
+set -e
+[ "$norep_rc" -ne 0 ] || fail "restore.sh replaced existing ssc without --replace"
+printf '%s\n' "$norep_out" | grep -q -- '--replace' || fail "missing --replace hint: $norep_out"
+
+# 3. Corrupt dump (no sibling .sha256 so pg_restore fails) leaves live ssc and PostgREST intact.
+in_box bash -c "head -c 512 '$restore_dump' > /root/corrupt.dump && chmod 0600 /root/corrupt.dump"
+set +e
+in_box bash "$SRC/deploy/restore.sh" /root/corrupt.dump --replace >/dev/null 2>&1
+corrupt_rc=$?
+set -e
+in_box rm -f /root/corrupt.dump
+[ "$corrupt_rc" -ne 0 ] || fail "restore.sh succeeded on corrupt dump"
+[ "$(in_box systemctl is-active ssc-postgrest)" = active ] || fail "ssc-postgrest stopped after corrupt restore"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 3 ] || fail "live ssc altered by corrupt restore"
+leftover_stage=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
+  "select datname from pg_database where datname like 'ssc_restore_%' and datname not like 'ssc_restore_check_%'")
+[ -z "$leftover_stage" ] || fail "corrupt restore left staging DB: $leftover_stage"
+
+# 4. Dump containing a migration newer than this checkout is refused before swap.
+in_box runuser -u postgres -- bash -c "
+  set -euo pipefail
+  createdb --encoding=UTF8 --locale=C.UTF-8 --template=template0 ssc_future_src
+  pg_restore --exit-on-error --single-transaction --dbname=ssc_future_src '$restore_dump'
+  psql -X -q -v ON_ERROR_STOP=1 -d ssc_future_src -c \"insert into ssc.schema_migrations (name) values ('0099_future.sql')\"
+  pg_dump --format=custom --file=/tmp/future.dump ssc_future_src
+  dropdb --force ssc_future_src
+"
+in_box bash -c "mv /tmp/future.dump /root/future.dump && chown root:root /root/future.dump && chmod 0600 /root/future.dump"
+set +e
+future_out=$(in_box bash "$SRC/deploy/restore.sh" /root/future.dump --replace 2>&1)
+future_rc=$?
+set -e
+in_box rm -f /root/future.dump
+[ "$future_rc" -ne 0 ] || fail "restore.sh accepted dump with future migration"
+printf '%s\n' "$future_out" | grep -q '0099_future.sql' || fail "future migration error did not name 0099_future.sql: $future_out"
+[ "$(in_box systemctl is-active ssc-postgrest)" = active ] || fail "ssc-postgrest stopped after future-migration refusal"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 3 ] || fail "live ssc altered by future-migration refusal"
+leftover_stage=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
+  "select datname from pg_database where datname like 'ssc_restore_%' and datname not like 'ssc_restore_check_%'")
+[ -z "$leftover_stage" ] || fail "future-migration refusal left staging DB: $leftover_stage"
+
+step "restore.sh --replace swaps via staging DB, preserves ssc_old_<ts>, truncates ssc.sessions, and upgrades older dumps"
+# Add a 4th member after the dump so ssc_old_<ts> (4 members) is distinguishable from restored ssc (3 members).
+in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc \
+  -c "select ssc.ax_register_member('U0SYNTH04', 'four@example.com', 'Four', 'test')" >/dev/null
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.sessions')" = 1 ] || fail "expected 1 pre-restore session"
+restore_out=$(in_box bash "$SRC/deploy/restore.sh" "$restore_dump" --replace) || fail "restore.sh --replace failed"
+printf '%s\n' "$restore_out" | grep -q 'previous database preserved as ssc_old_' || fail "restore output missing ssc_old_ note: $restore_out"
+old_db=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
+  "select datname from pg_database where datname like 'ssc_old_%' order by datname desc limit 1")
+[ -n "$old_db" ] || fail "restore.sh did not preserve previous DB as ssc_old_<ts>"
+[ "$(in_box runuser -u postgres -- psql -X -At -d "$old_db" -c 'select count(*) from ssc.members')" = 4 ] || fail "preserved $old_db does not hold pre-restore 4 members"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 3 ] || fail "restored ssc does not hold dumped 3 members"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.sessions')" = 0 ] || fail "restore.sh did not truncate ssc.sessions"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'show server_encoding')" = UTF8 ] || fail "restored ssc is not UTF8"
+[ "$(in_box runuser -u postgres -- psql -X -At -d postgres -c "select datcollate from pg_database where datname = 'ssc'")" = "C.UTF-8" ] || fail "restored ssc is not C.UTF-8"
+in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py" verify-privileges --database ssc >/dev/null \
+  || fail "restored ssc failed privilege invariants"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select ssc.ax_register_member('U0SYNTH05', 'five@example.com', 'Five', 'test')")" = created ] \
+  || fail "sequence did not continue after restore"
+verify >/dev/null || fail "verify.py failed after restore.sh --replace"
+in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "follow-up install.sh failed after restore"
+
+# Older dump (0001-only, owned 0600 root:root in /root): staging upgrades to 0002 before swap and passes all checks.
+in_box runuser -u postgres -- bash -c "
+  set -euo pipefail
+  createdb --encoding=UTF8 --locale=C.UTF-8 --template=template0 ssc_older_src
+  psql -X -q -v ON_ERROR_STOP=1 -d ssc_older_src -c 'create schema if not exists ssc; create table ssc.schema_migrations (name text primary key, applied_at timestamptz not null default now()); revoke all on ssc.schema_migrations from public;'
+  psql -X -q -v ON_ERROR_STOP=1 -d ssc_older_src -f '$SRC/migrations/0001_members.sql'
+  psql -X -q -v ON_ERROR_STOP=1 -d ssc_older_src -c \"insert into ssc.schema_migrations (name) values ('0001_members.sql')\"
+  psql -X -q -v ON_ERROR_STOP=1 -d ssc_older_src -c \"select ssc.ax_register_member('U0OLD01', 'old@example.com', 'Old', 'test')\" >/dev/null
+  pg_dump --format=custom --file=/tmp/older-0001.dump ssc_older_src
+  dropdb --force ssc_older_src
+"
+in_box bash -c "mv /tmp/older-0001.dump /root/older-0001.dump && chown root:root /root/older-0001.dump && chmod 0600 /root/older-0001.dump"
+in_box bash "$SRC/deploy/restore.sh" /root/older-0001.dump --replace >/dev/null || fail "restore.sh failed on older 0001-only dump"
+in_box rm -f /root/older-0001.dump
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 1 ] || fail "older dump member count mismatch"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.schema_migrations where name = '0002_no_default_function_execute.sql'")" = 1 ] \
+  || fail "older dump did not apply pending migration 0002"
+in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py" verify-privileges --database ssc >/dev/null \
+  || fail "upgraded older dump failed privilege invariants"
+leftover_stage=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
+  "select datname from pg_database where datname like 'ssc_restore_%' and datname not like 'ssc_restore_check_%'")
+[ -z "$leftover_stage" ] || fail "restore left staging DBs: $leftover_stage"
+in_box runuser -u postgres -- bash -c "
+  set -euo pipefail
+  for db in \$(psql -X -At -d postgres -c \"select datname from pg_database where datname like 'ssc_old_%'\"); do
+    dropdb --force \"\$db\"
+  done
+"
+
 in_box bash -c 'command -v sudo >/dev/null || { printf "#!/bin/sh\nexec \"\$@\"\n" > /usr/local/bin/sudo; chmod +x /usr/local/bin/sudo; }'
 no_installer=$(GIT_AUTHOR_DATE=2000-01-01T00:00:00Z GIT_COMMITTER_DATE=2000-01-01T00:00:00Z \
   git -c user.name=test -c user.email=test@example.invalid commit-tree "$(git mktree </dev/null)" -m "no installer" </dev/null)

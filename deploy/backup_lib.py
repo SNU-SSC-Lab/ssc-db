@@ -17,6 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 DUMP_RE = re.compile(r"^(ssc-db-(\d{8}T\d{6}Z))\.dump$")
+MIGRATION_NAME_RE = re.compile(r"^\d{4}_.+\.sql$")
+REQUIRED_ROLES = ("ssc_web", "ssc_ax", "web_anon", "ssc_rest")
 PRIVILEGE_EXIT_CODE = 20
 MAX_FUTURE_SKEW_SECONDS = 300
 CALLERS = {"web_": {"ssc_web"}, "op_": {"ssc_web"}, "ax_": {"ssc_ax"}, "_": set()}
@@ -172,6 +174,43 @@ def diff_migrations(expected: list[str], actual: list[str]) -> list[str]:
     for name in sorted(act_set - exp_set):
         diffs.append(f"unexpected migration in restored DB: {name}")
     return diffs
+
+
+def list_available_migrations(migrations_dir: Path) -> list[str]:
+    """Return sorted numbered SQL migration filenames in `migrations_dir`."""
+    return sorted(
+        p.name for p in migrations_dir.iterdir() if p.is_file() and MIGRATION_NAME_RE.match(p.name)
+    )
+
+
+def check_migration_compatibility(
+    applied: list[str],
+    available: list[str],
+) -> tuple[list[str], list[str]]:
+    """Compare dump migrations (`applied`) against checkout files (`available`).
+
+    Returns (pending_to_apply, unknown_in_dump). Raises ValueError if `applied` is empty.
+    """
+    if not applied:
+        raise ValueError("restored dump has no applied migrations in ssc.schema_migrations")
+    applied_set, avail_set = set(applied), set(available)
+    pending = sorted(avail_set - applied_set)
+    unknown = sorted(applied_set - avail_set)
+    return pending, unknown
+
+
+def validate_role_state(present_roles: set[str], rest_memberships: set[str]) -> list[str]:
+    """Validate that required roles and ssc_rest memberships exist before restore."""
+    missing = [role for role in REQUIRED_ROLES if role not in present_roles]
+    if missing:
+        return [f"missing database roles ({', '.join(missing)}); run deploy/install.sh first"]
+    errors: list[str] = []
+    for member_role in ("ssc_web", "web_anon"):
+        if member_role not in rest_memberships:
+            errors.append(f"role ssc_rest lacks membership in {member_role}; run deploy/install.sh first")
+    if "ssc_ax" in rest_memberships:
+        errors.append("role ssc_rest must not be a member of ssc_ax")
+    return errors
 
 
 def select_expired_stems(
@@ -358,87 +397,191 @@ def cleanup_stale_check_dbs(socket_dir: str) -> list[str]:
     return dropped
 
 
+def _conninfo(database: str, socket_dir: str, port: int = 5432) -> str:
+    return f"postgresql:///{database}?host={socket_dir}&port={port}"
+
+
+def _check_privileges(conn) -> list[str]:
+    privilege_errors: list[str] = []
+
+    # Schema ssc usage/create boundaries.
+    if conn.execute("select has_schema_privilege('public', 'ssc', 'usage')").fetchone()[0]:
+        privilege_errors.append("schema ssc grants USAGE to public")
+    if conn.execute("select has_schema_privilege('public', 'ssc', 'create')").fetchone()[0]:
+        privilege_errors.append("schema ssc grants CREATE to public")
+    present_roles = {
+        row[0]
+        for row in conn.execute(
+            "select rolname from pg_roles where rolname = any(%s)", (["ssc_web", "ssc_ax"],)
+        )
+    }
+    for role in ("ssc_web", "ssc_ax"):
+        if role not in present_roles:
+            privilege_errors.append(f"role {role} is missing")
+        else:
+            if not conn.execute("select has_schema_privilege(%s, 'ssc', 'usage')", (role,)).fetchone()[0]:
+                privilege_errors.append(f"role {role} lacks USAGE on schema ssc")
+            if conn.execute("select has_schema_privilege(%s, 'ssc', 'create')", (role,)).fetchone()[0]:
+                privilege_errors.append(f"role {role} unexpectedly has CREATE on schema ssc")
+
+    # No role gets table privileges, and table owners stay aligned with schema owner.
+    for relname, grantee, priv in conn.execute(TABLE_GRANTS_SQL):
+        privilege_errors.append(f"ssc.{relname}: unexpected table privilege {priv} for {grantee}")
+    for relname, owner in conn.execute(TABLE_OWNER_SQL):
+        privilege_errors.append(f"ssc.{relname}: unexpected table owner {owner}")
+
+    # RLS: enabled with no policies on every table in schema ssc except schema_migrations.
+    rls_rows = conn.execute(
+        "select c.relname, c.relrowsecurity from pg_class c "
+        "join pg_namespace n on n.oid = c.relnamespace "
+        "where n.nspname = 'ssc' and c.relkind in ('r', 'p') order by c.relname"
+    ).fetchall()
+    for relname, enabled in rls_rows:
+        if relname == "schema_migrations":
+            if enabled:
+                privilege_errors.append("ssc.schema_migrations unexpectedly has RLS enabled")
+        elif not enabled:
+            privilege_errors.append(f"ssc.{relname}: RLS is disabled")
+    for tablename, policyname in conn.execute(
+        "select tablename, policyname from pg_policies where schemaname = 'ssc' order by tablename, policyname"
+    ):
+        privilege_errors.append(f"ssc.{tablename}: unexpected RLS policy {policyname}")
+
+    # Function execution privileges match the prefix contract and no PUBLIC execute exists.
+    for func, prefix, roles in conn.execute(EXECUTORS_SQL):
+        want = CALLERS.get(prefix)
+        if set(roles) != want:
+            privilege_errors.append(
+                f"function {func}: executors {sorted(roles)} != expected {sorted(want or ())}"
+            )
+
+    for (func,) in conn.execute(OUTSIDE_SQL):
+        privilege_errors.append(f"unexpected function outside schema ssc: {func}")
+
+    # Verify ALTER DEFAULT PRIVILEGES still blocks PUBLIC execute on new functions.
+    with conn.transaction(force_rollback=True):
+        conn.execute("create function ssc._restore_check_probe() returns int language sql as 'select 1'")
+        if conn.execute(
+            "select has_function_privilege('public', 'ssc._restore_check_probe()'::regprocedure, 'execute')"
+        ).fetchone()[0]:
+            privilege_errors.append("ALTER DEFAULT PRIVILEGES did not revoke PUBLIC execute on new functions")
+
+    return privilege_errors
+
+
 def verify_restored_split(
     database: str,
     socket_dir: str,
     manifest_path: Path,
+    *,
+    port: int = 5432,
 ) -> tuple[list[str], list[str]]:
     """Verify a restored DB and separate (content_errors, privilege_errors)."""
     import psycopg
 
     expected_migrations, expected_counts = parse_manifest(manifest_path.read_text(encoding="utf-8"))
-    conninfo = f"postgresql:///{database}?host={socket_dir}"
+    conninfo = _conninfo(database, socket_dir, port)
     content_errors: list[str] = []
     privilege_errors: list[str] = []
 
     with psycopg.connect(conninfo, autocommit=False) as conn:
         content_errors.extend(diff_counts(expected_counts, query_table_counts(conn)))
         content_errors.extend(diff_migrations(expected_migrations, query_migrations(conn)))
-
-        # Schema ssc usage/create boundaries.
-        if conn.execute("select has_schema_privilege('public', 'ssc', 'usage')").fetchone()[0]:
-            privilege_errors.append("schema ssc grants USAGE to public")
-        if conn.execute("select has_schema_privilege('public', 'ssc', 'create')").fetchone()[0]:
-            privilege_errors.append("schema ssc grants CREATE to public")
-        present_roles = {
-            row[0]
-            for row in conn.execute(
-                "select rolname from pg_roles where rolname = any(%s)", (["ssc_web", "ssc_ax"],)
-            )
-        }
-        for role in ("ssc_web", "ssc_ax"):
-            if role not in present_roles:
-                privilege_errors.append(f"role {role} is missing")
-            else:
-                if not conn.execute("select has_schema_privilege(%s, 'ssc', 'usage')", (role,)).fetchone()[0]:
-                    privilege_errors.append(f"role {role} lacks USAGE on schema ssc")
-                if conn.execute("select has_schema_privilege(%s, 'ssc', 'create')", (role,)).fetchone()[0]:
-                    privilege_errors.append(f"role {role} unexpectedly has CREATE on schema ssc")
-
-        # No role gets table privileges, and table owners stay aligned with schema owner.
-        for relname, grantee, priv in conn.execute(TABLE_GRANTS_SQL):
-            privilege_errors.append(f"ssc.{relname}: unexpected table privilege {priv} for {grantee}")
-        for relname, owner in conn.execute(TABLE_OWNER_SQL):
-            privilege_errors.append(f"ssc.{relname}: unexpected table owner {owner}")
-
-        # RLS: enabled with no policies on every table in schema ssc except schema_migrations.
-        rls_rows = conn.execute(
-            "select c.relname, c.relrowsecurity from pg_class c "
-            "join pg_namespace n on n.oid = c.relnamespace "
-            "where n.nspname = 'ssc' and c.relkind in ('r', 'p') order by c.relname"
-        ).fetchall()
-        for relname, enabled in rls_rows:
-            if relname == "schema_migrations":
-                if enabled:
-                    privilege_errors.append("ssc.schema_migrations unexpectedly has RLS enabled")
-            elif not enabled:
-                privilege_errors.append(f"ssc.{relname}: RLS is disabled")
-        for tablename, policyname in conn.execute(
-            "select tablename, policyname from pg_policies where schemaname = 'ssc' order by tablename, policyname"
-        ):
-            privilege_errors.append(f"ssc.{tablename}: unexpected RLS policy {policyname}")
-
-        # Function execution privileges match the prefix contract and no PUBLIC execute exists.
-        for func, prefix, roles in conn.execute(EXECUTORS_SQL):
-            want = CALLERS.get(prefix)
-            if set(roles) != want:
-                privilege_errors.append(
-                    f"function {func}: executors {sorted(roles)} != expected {sorted(want or ())}"
-                )
-
-        for (func,) in conn.execute(OUTSIDE_SQL):
-            privilege_errors.append(f"unexpected function outside schema ssc: {func}")
-
-        # Verify ALTER DEFAULT PRIVILEGES still blocks PUBLIC execute on new functions.
-        with conn.transaction(force_rollback=True):
-            conn.execute("create function ssc._restore_check_probe() returns int language sql as 'select 1'")
-            if conn.execute(
-                "select has_function_privilege('public', 'ssc._restore_check_probe()'::regprocedure, 'execute')"
-            ).fetchone()[0]:
-                privilege_errors.append("ALTER DEFAULT PRIVILEGES did not revoke PUBLIC execute on new functions")
+        privilege_errors.extend(_check_privileges(conn))
         conn.rollback()
 
     return content_errors, privilege_errors
+
+
+def check_roles(socket_dir: str, *, port: int = 5432) -> list[str]:
+    """Verify the roles created by migrations and deploy/install.sh already exist."""
+    import psycopg
+
+    conninfo = _conninfo("postgres", socket_dir, port)
+    with psycopg.connect(conninfo, autocommit=True) as conn:
+        present = {
+            row[0]
+            for row in conn.execute(
+                "select rolname from pg_roles where rolname = any(%s)", (list(REQUIRED_ROLES),)
+            )
+        }
+        rest_members: set[str] = set()
+        if "ssc_rest" in present:
+            for member_role in ("ssc_web", "web_anon", "ssc_ax"):
+                if member_role in present and conn.execute(
+                    "select pg_has_role('ssc_rest', %s, 'member')", (member_role,)
+                ).fetchone()[0]:
+                    rest_members.add(member_role)
+    return validate_role_state(present, rest_members)
+
+
+def verify_staging_pre_migrate(
+    database: str,
+    socket_dir: str,
+    migrations_dir: Path,
+    *,
+    port: int = 5432,
+    manifest_text: str | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Verify migration compatibility and optional .counts manifest on a staging DB before swap."""
+    import psycopg
+
+    errors: list[str] = []
+    notes: list[str] = []
+    pending: list[str] = []
+    conninfo = _conninfo(database, socket_dir, port)
+    with psycopg.connect(conninfo, autocommit=False) as conn:
+        applied = query_migrations(conn)
+        actual_counts = query_table_counts(conn)
+        conn.rollback()
+
+    available = list_available_migrations(migrations_dir)
+    try:
+        pending, unknown = check_migration_compatibility(applied, available)
+    except ValueError as exc:
+        errors.append(str(exc))
+        return errors, [], notes
+
+    if unknown:
+        errors.append(
+            f"dump has migrations newer than this checkout (applied but missing): {', '.join(unknown)}"
+        )
+
+    if manifest_text is not None:
+        try:
+            expected_migrations, expected_counts = parse_manifest(manifest_text)
+        except ValueError as exc:
+            errors.append(f"invalid .counts manifest: {exc}")
+        else:
+            errors.extend(diff_counts(expected_counts, actual_counts))
+            errors.extend(diff_migrations(expected_migrations, applied))
+            dump_commit = parse_deployed_commit(manifest_text)
+            commit_file = ROOT / "DEPLOYED_COMMIT"
+            checkout_commit = commit_file.read_text(encoding="utf-8").strip() if commit_file.is_file() else None
+            if dump_commit:
+                if checkout_commit and dump_commit != checkout_commit:
+                    notes.append(
+                        f"note: dump DEPLOYED_COMMIT ({dump_commit}) differs from checkout "
+                        f"DEPLOYED_COMMIT ({checkout_commit}); migrations are compatible"
+                    )
+                else:
+                    notes.append(f"dump DEPLOYED_COMMIT: {dump_commit}")
+
+    if pending and not errors:
+        notes.append(f"older dump: applying pending migrations on staging DB: {', '.join(pending)}")
+
+    return errors, pending, notes
+
+
+def verify_staging_privileges(database: str, socket_dir: str, *, port: int = 5432) -> list[str]:
+    """Verify all schema, table, RLS, function, and default-privilege invariants on a staging DB."""
+    import psycopg
+
+    conninfo = _conninfo(database, socket_dir, port)
+    with psycopg.connect(conninfo, autocommit=False) as conn:
+        errors = _check_privileges(conn)
+        conn.rollback()
+    return errors
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -455,7 +598,24 @@ def main(argv: list[str] | None = None) -> int:
     p_ver = sub.add_parser("verify-restored")
     p_ver.add_argument("--database", required=True)
     p_ver.add_argument("--socket", default="/run/postgresql")
+    p_ver.add_argument("--port", type=int, default=5432)
     p_ver.add_argument("--manifest", required=True, type=Path)
+
+    p_roles = sub.add_parser("check-roles")
+    p_roles.add_argument("--socket", default="/run/postgresql")
+    p_roles.add_argument("--port", type=int, default=5432)
+
+    p_stage = sub.add_parser("verify-staging")
+    p_stage.add_argument("--database", required=True)
+    p_stage.add_argument("--socket", default="/run/postgresql")
+    p_stage.add_argument("--port", type=int, default=5432)
+    p_stage.add_argument("--migrations-dir", required=True, type=Path)
+    p_stage.add_argument("--manifest", default=None)
+
+    p_priv = sub.add_parser("verify-privileges")
+    p_priv.add_argument("--database", required=True)
+    p_priv.add_argument("--socket", default="/run/postgresql")
+    p_priv.add_argument("--port", type=int, default=5432)
 
     p_prune = sub.add_parser("prune")
     p_prune.add_argument("--dir", required=True, type=Path)
@@ -478,7 +638,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"snapshot-dump ok: {summary}")
         return 0
     if args.cmd == "verify-restored":
-        content_errors, privilege_errors = verify_restored_split(args.database, args.socket, args.manifest)
+        content_errors, privilege_errors = verify_restored_split(
+            args.database, args.socket, args.manifest, port=args.port
+        )
         for err in content_errors:
             print(f"FAIL(content): {err}", file=sys.stderr)
         for err in privilege_errors:
@@ -488,6 +650,42 @@ def main(argv: list[str] | None = None) -> int:
         if privilege_errors:
             return PRIVILEGE_EXIT_CODE
         print(f"verify-restored ok: {args.database}")
+        return 0
+    if args.cmd == "check-roles":
+        errors = check_roles(args.socket, port=args.port)
+        if errors:
+            for err in errors:
+                print(f"restore: {err}", file=sys.stderr)
+            return 1
+        return 0
+    if args.cmd == "verify-staging":
+        manifest_text: str | None = None
+        if args.manifest == "-":
+            manifest_text = sys.stdin.read()
+        elif args.manifest is not None:
+            manifest_text = Path(args.manifest).read_text(encoding="utf-8")
+        errors, _, notes = verify_staging_pre_migrate(
+            args.database,
+            args.socket,
+            args.migrations_dir,
+            port=args.port,
+            manifest_text=manifest_text,
+        )
+        for note in notes:
+            print(note)
+        if errors:
+            for err in errors:
+                print(f"restore: FAIL: {err}", file=sys.stderr)
+            return 1
+        print(f"verify-staging ok: {args.database}")
+        return 0
+    if args.cmd == "verify-privileges":
+        errors = verify_staging_privileges(args.database, args.socket, port=args.port)
+        if errors:
+            for err in errors:
+                print(f"restore: FAIL(privileges): {err}", file=sys.stderr)
+            return PRIVILEGE_EXIT_CODE
+        print(f"verify-privileges ok: {args.database}")
         return 0
     if args.cmd == "prune":
         removed = prune_backup_dir(args.dir, keep=args.keep, protect=args.protect)
