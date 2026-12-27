@@ -61,9 +61,18 @@ def parse_backup_stem(filename: str) -> str | None:
     return stem
 
 
-def format_manifest(migrations: list[str], counts: dict[str, int]) -> str:
-    """Format applied migrations and per-table row counts into a .counts file."""
-    lines = ["# schema_migrations"]
+def format_manifest(
+    migrations: list[str],
+    counts: dict[str, int],
+    *,
+    deployed_commit: str | None = None,
+) -> str:
+    """Format optional deployed commit, applied migrations, and per-table row counts."""
+    lines: list[str] = []
+    if deployed_commit:
+        lines.append("# deployed_commit")
+        lines.append(f"commit\t{deployed_commit.strip()}")
+    lines.append("# schema_migrations")
     for name in sorted(migrations):
         lines.append(f"migration\t{name}")
     lines.append("# table_counts")
@@ -75,16 +84,33 @@ def format_manifest(migrations: list[str], counts: dict[str, int]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def parse_deployed_commit(text: str) -> str | None:
+    """Return the optional deployed commit recorded in a .counts manifest, or None."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if parts[0] == "commit" and len(parts) == 2 and parts[1]:
+            return parts[1]
+    return None
+
+
 def parse_manifest(text: str) -> tuple[list[str], dict[str, int]]:
     """Parse a .counts manifest into (migrations, {schema.table: count})."""
     migrations: list[str] = []
     counts: dict[str, int] = {}
+    commit_seen = False
     for lineno, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         parts = line.split("\t")
-        if parts[0] == "migration" and len(parts) == 2 and parts[1]:
+        if parts[0] == "commit" and len(parts) == 2 and parts[1]:
+            if commit_seen:
+                raise ValueError(f"line {lineno}: duplicate commit entry")
+            commit_seen = True
+        elif parts[0] == "migration" and len(parts) == 2 and parts[1]:
             if parts[1] in migrations:
                 raise ValueError(f"line {lineno}: duplicate migration {parts[1]!r}")
             migrations.append(parts[1])
@@ -129,26 +155,34 @@ def diff_migrations(expected: list[str], actual: list[str]) -> list[str]:
     return diffs
 
 
-def select_expired_stems(filenames: list[str], *, keep: int = 14) -> list[str]:
-    """Return oldest validated backup stems beyond the newest `keep` dumps."""
+def select_expired_stems(
+    filenames: list[str],
+    *,
+    keep: int = 14,
+    protect: str | None = None,
+) -> list[str]:
+    """Return oldest validated backup stems beyond `keep`, never returning `protect`."""
     if type(keep) is not int or keep < 1:
         raise ValueError(f"keep must be a positive integer, got {keep!r}")
     stems = sorted({stem for name in filenames if (stem := parse_backup_stem(name)) is not None})
     if len(stems) <= keep:
         return []
-    return stems[:-keep]
+    candidates = [s for s in stems if s != protect]
+    to_remove = len(stems) - keep
+    return candidates[:to_remove]
 
 
 def prune_backup_dir(
     directory: Path,
     *,
     keep: int = 14,
+    protect: str | None = None,
     max_tmp_age: int = 86400,
     now: float | None = None,
 ) -> list[str]:
     """Remove expired backup triplets and stale dotfiles (.tmp) from `directory`."""
     entries = [p.name for p in directory.iterdir() if p.is_file()]
-    expired = select_expired_stems(entries, keep=keep)
+    expired = select_expired_stems(entries, keep=keep, protect=protect)
     for stem in expired:
         for ext in (".dump", ".counts", ".sha256"):
             target = directory / f"{stem}{ext}"
@@ -164,6 +198,30 @@ def prune_backup_dir(
             except FileNotFoundError:
                 pass
     return expired
+
+
+def check_backup_freshness(
+    directory: Path,
+    *,
+    max_age_hours: float = 48.0,
+    require_backup: bool = False,
+    now: float | None = None,
+) -> tuple[bool, str]:
+    """Check that the newest valid .dump in `directory` is younger than `max_age_hours`."""
+    valid = (
+        [p for p in directory.iterdir() if p.is_file() and parse_backup_stem(p.name) is not None]
+        if directory.is_dir()
+        else []
+    )
+    if not valid:
+        if require_backup:
+            return False, f"no backup found in {directory}"
+        return True, f"no backup yet in {directory}"
+    newest = max(valid, key=lambda p: p.stat().st_mtime)
+    age_hours = max(0.0, ((time.time() if now is None else now) - newest.stat().st_mtime) / 3600.0)
+    if age_hours > max_age_hours:
+        return False, f"latest backup {newest.name} is {age_hours:.1f}h old (limit {max_age_hours:g}h)"
+    return True, f"latest backup {newest.name} is {age_hours:.1f}h old"
 
 
 def query_table_counts(conn) -> dict[str, int]:
@@ -220,22 +278,54 @@ def snapshot_and_dump(
             check=True,
         )
         conn.rollback()
-    manifest_path.write_text(format_manifest(migrations, counts), encoding="utf-8")
+    commit_file = ROOT / "DEPLOYED_COMMIT"
+    deployed_commit = commit_file.read_text(encoding="utf-8").strip() if commit_file.is_file() else None
+    manifest_path.write_text(
+        format_manifest(migrations, counts, deployed_commit=deployed_commit),
+        encoding="utf-8",
+    )
     return migrations, counts
 
 
-def verify_restored(database: str, socket_dir: str, manifest_path: Path) -> list[str]:
-    """Verify row counts, migrations, RLS, function grants, and default privileges on a restored DB."""
+def cleanup_stale_check_dbs(socket_dir: str) -> list[str]:
+    """Drop idle leftover ssc_restore_check_* databases from previously killed runs."""
+    import psycopg
+    from psycopg import sql
+
+    dropped: list[str] = []
+    conninfo = f"postgresql:///postgres?host={socket_dir}"
+    with psycopg.connect(conninfo, autocommit=True) as conn:
+        stale = [
+            row[0]
+            for row in conn.execute(
+                "select d.datname from pg_database d "
+                "where d.datname like 'ssc_restore_check_%' "
+                "and not exists (select 1 from pg_stat_activity a where a.datname = d.datname)"
+            )
+        ]
+        for name in stale:
+            conn.execute(sql.SQL("drop database if exists {} with (force)").format(sql.Identifier(name)))
+            dropped.append(name)
+    return dropped
+
+
+def verify_restored_split(
+    database: str,
+    socket_dir: str,
+    manifest_path: Path,
+) -> tuple[list[str], list[str]]:
+    """Verify a restored DB and separate (content_errors, privilege_errors)."""
     import psycopg
     from ssc_db.migrate import migrate
 
     expected_migrations, expected_counts = parse_manifest(manifest_path.read_text(encoding="utf-8"))
     conninfo = f"postgresql:///{database}?host={socket_dir}"
-    errors: list[str] = []
+    content_errors: list[str] = []
+    privilege_errors: list[str] = []
 
     with psycopg.connect(conninfo, autocommit=False) as conn:
-        errors.extend(diff_counts(expected_counts, query_table_counts(conn)))
-        errors.extend(diff_migrations(expected_migrations, query_migrations(conn)))
+        content_errors.extend(diff_counts(expected_counts, query_table_counts(conn)))
+        content_errors.extend(diff_migrations(expected_migrations, query_migrations(conn)))
 
         # RLS: enabled on every table in schema ssc except schema_migrations.
         rls_rows = conn.execute(
@@ -246,18 +336,20 @@ def verify_restored(database: str, socket_dir: str, manifest_path: Path) -> list
         for relname, enabled in rls_rows:
             if relname == "schema_migrations":
                 if enabled:
-                    errors.append("ssc.schema_migrations unexpectedly has RLS enabled")
+                    privilege_errors.append("ssc.schema_migrations unexpectedly has RLS enabled")
             elif not enabled:
-                errors.append(f"ssc.{relname}: RLS is disabled")
+                privilege_errors.append(f"ssc.{relname}: RLS is disabled")
 
         # Function execution privileges match the prefix contract and no PUBLIC execute exists.
         for func, prefix, roles in conn.execute(EXECUTORS_SQL):
             want = CALLERS.get(prefix)
             if set(roles) != want:
-                errors.append(f"function {func}: executors {sorted(roles)} != expected {sorted(want or ())}")
+                privilege_errors.append(
+                    f"function {func}: executors {sorted(roles)} != expected {sorted(want or ())}"
+                )
 
         for (func,) in conn.execute(OUTSIDE_SQL):
-            errors.append(f"unexpected function outside schema ssc: {func}")
+            privilege_errors.append(f"unexpected function outside schema ssc: {func}")
 
         # Verify ALTER DEFAULT PRIVILEGES still blocks PUBLIC execute on new functions.
         with conn.transaction(force_rollback=True):
@@ -265,13 +357,18 @@ def verify_restored(database: str, socket_dir: str, manifest_path: Path) -> list
             if conn.execute(
                 "select has_function_privilege('public', 'ssc._restore_check_probe()'::regprocedure, 'execute')"
             ).fetchone()[0]:
-                errors.append("ALTER DEFAULT PRIVILEGES did not revoke PUBLIC execute on new functions")
+                privilege_errors.append("ALTER DEFAULT PRIVILEGES did not revoke PUBLIC execute on new functions")
         conn.rollback()
 
     pending = migrate(conninfo, plan=True, log=lambda _: None)
     if pending:
-        errors.append(f"restored DB has pending migrations: {', '.join(pending)}")
-    return errors
+        content_errors.append(f"restored DB has pending migrations: {', '.join(pending)}")
+    return content_errors, privilege_errors
+
+
+def verify_restored(database: str, socket_dir: str, manifest_path: Path) -> list[str]:
+    content_errors, privilege_errors = verify_restored_split(database, socket_dir, manifest_path)
+    return content_errors + privilege_errors
 
 
 def check_roles(socket_dir: str) -> list[str]:
@@ -324,6 +421,10 @@ def main(argv: list[str] | None = None) -> int:
     p_prune = sub.add_parser("prune")
     p_prune.add_argument("--dir", required=True, type=Path)
     p_prune.add_argument("--keep", type=int, default=14)
+    p_prune.add_argument("--protect", default=None)
+
+    p_clean = sub.add_parser("cleanup-stale-check-dbs")
+    p_clean.add_argument("--socket", default="/run/postgresql")
 
     args = parser.parse_args(argv)
     if args.cmd == "snapshot-dump":
@@ -332,11 +433,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"snapshot-dump ok: {summary}")
         return 0
     if args.cmd == "verify-restored":
-        errors = verify_restored(args.database, args.socket, args.manifest)
-        if errors:
-            for err in errors:
-                print(f"FAIL: {err}", file=sys.stderr)
+        content_errors, privilege_errors = verify_restored_split(args.database, args.socket, args.manifest)
+        for err in content_errors:
+            print(f"FAIL(content): {err}", file=sys.stderr)
+        for err in privilege_errors:
+            print(f"FAIL(privileges): {err}", file=sys.stderr)
+        if content_errors:
             return 1
+        if privilege_errors:
+            return 2
         print(f"verify-restored ok: {args.database}")
         return 0
     if args.cmd == "check-roles":
@@ -347,9 +452,14 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
     if args.cmd == "prune":
-        removed = prune_backup_dir(args.dir, keep=args.keep)
+        removed = prune_backup_dir(args.dir, keep=args.keep, protect=args.protect)
         if removed:
             print(f"pruned: {', '.join(removed)}")
+        return 0
+    if args.cmd == "cleanup-stale-check-dbs":
+        dropped = cleanup_stale_check_dbs(args.socket)
+        if dropped:
+            print(f"cleaned stale scratch DBs: {', '.join(dropped)}")
         return 0
     return 2
 

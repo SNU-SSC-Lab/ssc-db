@@ -45,10 +45,11 @@ class ManifestCountsTest(unittest.TestCase):
             "ssc.schema_migrations": 2,
             "ssc.sessions": 50,
         }
-        text = backup_lib.format_manifest(migrations, counts)
+        text = backup_lib.format_manifest(migrations, counts, deployed_commit="a75292f")
         parsed_mig, parsed_counts = backup_lib.parse_manifest(text)
         self.assertEqual(parsed_mig, migrations)
         self.assertEqual(parsed_counts, counts)
+        self.assertEqual(backup_lib.parse_deployed_commit(text), "a75292f")
         self.assertEqual(backup_lib.diff_counts(parsed_counts, counts), [])
         self.assertEqual(backup_lib.diff_migrations(parsed_mig, migrations), [])
 
@@ -126,6 +127,40 @@ class RetentionPruningTest(unittest.TestCase):
     def test_prune_rejects_non_positive_keep(self):
         with self.assertRaises(ValueError):
             backup_lib.select_expired_stems([], keep=0)
+
+    def test_prune_never_deletes_protected_stem_on_clock_skew(self):
+        names = [f"ssc-db-202612{day:02d}T030000Z.dump" for day in range(2, 16)]
+        # Newly written dump has an older clock-skewed timestamp.
+        just_written = "ssc-db-20261201T030000Z"
+        names.append(f"{just_written}.dump")
+        expired = backup_lib.select_expired_stems(names, keep=14, protect=just_written)
+        self.assertNotIn(just_written, expired)
+        self.assertEqual(expired, ["ssc-db-20261202T030000Z"])
+
+
+class BackupFreshnessTest(unittest.TestCase):
+    def test_empty_dir_allowed_by_default_but_fails_when_required(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ok, msg = backup_lib.check_backup_freshness(root, require_backup=False)
+            self.assertTrue(ok, msg)
+            ok_req, msg_req = backup_lib.check_backup_freshness(root, require_backup=True)
+            self.assertFalse(ok_req)
+            self.assertIn("no backup", msg_req)
+
+    def test_fresh_and_stale_48h_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dump = root / "ssc-db-20261227T030000Z.dump"
+            dump.write_bytes(b"x")
+            now = 2_000_000.0
+            os.utime(dump, (now - 47 * 3600, now - 47 * 3600))
+            ok, msg = backup_lib.check_backup_freshness(root, max_age_hours=48, now=now)
+            self.assertTrue(ok, msg)
+            os.utime(dump, (now - 49 * 3600, now - 49 * 3600))
+            ok_stale, msg_stale = backup_lib.check_backup_freshness(root, max_age_hours=48, now=now)
+            self.assertFalse(ok_stale)
+            self.assertIn("48", msg_stale)
 
 
 if __name__ == "__main__":

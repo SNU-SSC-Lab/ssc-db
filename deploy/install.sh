@@ -137,7 +137,7 @@ rm -f "$RESTART_PENDING"
 
 step "backup"
 install -d -m 0755 -o root -g root "$BACKUP_ROOT"
-install -d -m 0700 -o postgres -g postgres "$BACKUP_LOCAL"
+install -d -m 0700 -o postgres -g postgres "$BACKUP_LOCAL" "$BACKUP_LOCAL/failed"
 backup_reload=0
 for unit in "$BACKUP_SERVICE" "$BACKUP_TIMER"; do
   if ! same_content "deploy/$unit" "/etc/systemd/system/$unit"; then

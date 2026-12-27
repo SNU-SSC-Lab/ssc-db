@@ -40,11 +40,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
+"$PYTHON" "$ROOT/deploy/backup_lib.py" cleanup-stale-check-dbs --socket "$SOCKET"
 createdb --host="$SOCKET" --encoding=UTF8 --locale=C.UTF-8 --template=template0 "$CHECK_DB"
 pg_restore --host="$SOCKET" --exit-on-error --single-transaction --dbname="$CHECK_DB" "$DIR/$BASE"
+
+set +e
 "$PYTHON" "$ROOT/deploy/backup_lib.py" verify-restored \
   --database "$CHECK_DB" \
   --socket "$SOCKET" \
   --manifest "$COUNTS"
+ver_rc=$?
+set -e
+if [ "$ver_rc" -ne 0 ]; then
+  exit "$ver_rc"
+fi
 
 printf 'ok: restore-check %s\n' "$BASE"

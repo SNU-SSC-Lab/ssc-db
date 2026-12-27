@@ -26,9 +26,13 @@ if docker ps -a --format '{{.Names}}' | grep -qxF -e "$PG" -e "$REST" \
   echo "a container or network for prefix ${PREFIX} already exists; not touching it" >&2
   exit 3
 fi
+net_created=0
+pg_created=0
+rest_created=0
 cleanup() {
-  docker rm -f -v "$REST" "$PG" >/dev/null 2>&1 || true
-  docker network rm "$NET" >/dev/null 2>&1 || true
+  [ "$rest_created" != 1 ] || docker rm -f -v "$REST" >/dev/null 2>&1 || true
+  [ "$pg_created" != 1 ] || docker rm -f -v "$PG" >/dev/null 2>&1 || true
+  [ "$net_created" != 1 ] || docker network rm "$NET" >/dev/null 2>&1 || true
 }
 
 secret() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
@@ -53,9 +57,19 @@ if ! net_err=$(docker network create "$NET" 2>&1); then
   echo "$net_err" >&2
   exit 1
 fi
+net_created=1
 trap cleanup EXIT
-docker run -d --name "$PG" --network "$NET" -p 127.0.0.1::5432 \
-  -e POSTGRES_PASSWORD="$owner_password" -e POSTGRES_DB=ssc_test "$POSTGRES_IMAGE" >/dev/null
+if ! pg_err=$(docker create --name "$PG" --network "$NET" -p 127.0.0.1::5432 \
+  -e POSTGRES_PASSWORD="$owner_password" -e POSTGRES_DB=ssc_test "$POSTGRES_IMAGE" 2>&1); then
+  if docker container inspect "$PG" >/dev/null 2>&1; then
+    echo "a container or network for prefix ${PREFIX} already exists; not touching it" >&2
+    exit 3
+  fi
+  echo "$pg_err" >&2
+  exit 1
+fi
+pg_created=1
+docker start "$PG" >/dev/null
 # The image's first-boot server listens on the socket only, so a TCP answer means the real one is up.
 wait_for 120 docker exec "$PG" pg_isready -q -h 127.0.0.1 -U postgres -d ssc_test
 SSC_DB_TEST_URL="postgres://postgres:${owner_password}@127.0.0.1:$(published_port "$PG" 5432/tcp)/ssc_test"
@@ -68,10 +82,19 @@ create role authenticator login noinherit password '${rest_password}';
 grant ssc_web, ssc_ax, web_anon to authenticator;
 SQL
 
-docker run -d --name "$REST" --network "$NET" -p 127.0.0.1::3000 \
+if ! rest_err=$(docker create --name "$REST" --network "$NET" -p 127.0.0.1::3000 \
   -e PGRST_DB_URI="postgres://authenticator:${rest_password}@${PG}:5432/ssc_test" \
   -e PGRST_DB_SCHEMAS=ssc -e PGRST_DB_ANON_ROLE=web_anon \
-  -e PGRST_JWT_SECRET="$SSC_DB_TEST_JWT_SECRET" "$POSTGREST_IMAGE" >/dev/null
+  -e PGRST_JWT_SECRET="$SSC_DB_TEST_JWT_SECRET" "$POSTGREST_IMAGE" 2>&1); then
+  if docker container inspect "$REST" >/dev/null 2>&1; then
+    echo "a container or network for prefix ${PREFIX} already exists; not touching it" >&2
+    exit 3
+  fi
+  echo "$rest_err" >&2
+  exit 1
+fi
+rest_created=1
+docker start "$REST" >/dev/null
 SSC_DB_TEST_REST="http://127.0.0.1:$(published_port "$REST" 3000/tcp)"
 wait_for 60 postgrest_is_ready
 

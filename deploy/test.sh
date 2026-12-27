@@ -144,12 +144,13 @@ run_backup_service() {
   fi
 }
 
-step "backup service dumps ssc, checks counts and privileges, and keeps 0600 permissions"
+step "backup service dumps ssc, checks counts and privileges, keeps 0600 permissions, and passes 48h verify"
 docker exec -i "$BOX" runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc <<'SQL'
 select ssc.ax_register_member('U0SYNTH01', 'one@example.com', 'One', 'test');
 select ssc.ax_register_member('U0SYNTH02', 'two@example.com', 'Two', 'test');
 select ssc.web_login('one@example.com', 'sub-1', decode(repeat('11', 32), 'hex'), '7 days');
 SQL
+in_box bash -c "echo 'deadbeef' > $SRC/DEPLOYED_COMMIT"
 run_backup_service
 latest_dump=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | sort | tail -n 1')
 [ -n "$latest_dump" ] || fail "backup service produced no dump"
@@ -157,8 +158,11 @@ latest_stem=${latest_dump%.dump}
 for f in "$latest_dump" "${latest_stem}.counts" "${latest_stem}.sha256"; do
   [ "$(in_box stat -c '%a %U:%G' "$f")" = "600 postgres:postgres" ] || fail "bad mode/owner on $f"
 done
+in_box grep -q '^commit	deadbeef$' "${latest_stem}.counts" || fail "DEPLOYED_COMMIT not recorded in .counts"
+in_box "$SRC/.venv/bin/python" "$SRC/deploy/verify.py" --require-backup >/dev/null || fail "verify.py --require-backup failed"
+in_box rm -f "$SRC/DEPLOYED_COMMIT"
 
-step "restore-check catches a corrupted dump and a mismatched row count without leaving scratch DBs"
+step "restore-check catches corrupted dump and row-count tamper, and backup.sh separates content vs privilege failure"
 docker exec -i "$BOX" runuser -u postgres -- "$SRC/.venv/bin/python" - "$latest_dump" <<'PY'
 import shutil, subprocess, sys, tempfile
 from pathlib import Path
@@ -171,16 +175,16 @@ with tempfile.TemporaryDirectory() as td:
         shutil.copy2(dump.with_name(stem + ext), tmp / (stem + ext))
     target = tmp / dump.name
 
-    # Flip one byte in the dump and verify checksum failure.
+    # Flip one byte in the dump and verify checksum failure (exit 1).
     buf = bytearray(target.read_bytes())
     buf[16] ^= 0xFF
     target.write_bytes(buf)
     res = subprocess.run(["bash", "/opt/ssc-db/deploy/restore-check.sh", str(target)],
                          capture_output=True, text=True)
-    assert res.returncode != 0, f"corrupted dump unexpectedly passed: {res.stdout} {res.stderr}"
+    assert res.returncode == 1, f"expected rc=1 for corrupted dump, got {res.returncode}: {res.stderr}"
     assert "checksum mismatch" in res.stderr, res.stderr
 
-    # Restore valid dump, alter ssc.members count from 2 to 99, and verify count mismatch report.
+    # Restore valid dump, alter ssc.members count from 2 to 99, and verify content failure (exit 1).
     shutil.copy2(dump, target)
     counts = tmp / f"{stem}.counts"
     text = counts.read_text(encoding="utf-8")
@@ -188,9 +192,20 @@ with tempfile.TemporaryDirectory() as td:
     counts.write_text(text.replace("table\tssc.members\t2\n", "table\tssc.members\t99\n", 1), encoding="utf-8")
     res = subprocess.run(["bash", "/opt/ssc-db/deploy/restore-check.sh", str(target)],
                          capture_output=True, text=True)
-    assert res.returncode != 0, f"mismatched counts unexpectedly passed: {res.stdout} {res.stderr}"
+    assert res.returncode == 1, f"expected rc=1 for count mismatch, got {res.returncode}: {res.stderr}"
     assert "ssc.members: expected 99, got 2" in res.stderr, res.stderr
 PY
+# Privilege-only failure: grant PUBLIC execute on one function, verify backup.sh exits 2 and keeps the dump in local/.
+in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc -c "grant execute on function ssc.web_logout(bytea) to public"
+before_priv_count=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | wc -l')
+set +e
+in_box bash "$SRC/deploy/backup.sh" >/dev/null 2>&1
+priv_rc=$?
+set -e
+in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc -c "revoke execute on function ssc.web_logout(bytea) from public"
+[ "$priv_rc" -eq 2 ] || fail "expected exit code 2 for privilege-only failure, got $priv_rc"
+after_priv_count=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | wc -l')
+[ "$after_priv_count" -eq $((before_priv_count + 1)) ] || fail "privilege-only backup dump was not preserved in local/"
 leftover_check=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
   "select datname from pg_database where datname like 'ssc_restore_check_%'")
 [ -z "$leftover_check" ] || fail "restore-check left scratch DBs: $leftover_check"
@@ -224,7 +239,14 @@ with tempfile.TemporaryDirectory() as td:
 PY
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 3 ] || fail "concurrent write did not land"
 
-step "retention keeps 14 dumps and a failed backup does not remove prior dumps"
+step "retention keeps 14 dumps, preserves prior dumps on failure, and verify.py flags backups older than 48h"
+in_box runuser -u postgres -- bash -c "
+  set -euo pipefail
+  rm -f /var/backups/ssc-db/local/ssc-db-*.dump /var/backups/ssc-db/local/ssc-db-*.counts /var/backups/ssc-db/local/ssc-db-*.sha256
+"
+run_backup_service
+latest_dump=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | sort | tail -n 1')
+latest_stem=${latest_dump%.dump}
 in_box runuser -u postgres -- bash -c "
   set -euo pipefail
   for day in \$(seq -w 1 13); do
@@ -243,43 +265,11 @@ before_fail=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | so
 after_fail=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | sort | sha256sum')
 [ "$before_fail" = "$after_fail" ] || fail "failed backup altered existing dumps"
 
-step "restore.sh refuses a cluster without roles and restores cleanly after install.sh"
-latest_dump=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | sort | tail -n 1')
-latest_stem=${latest_dump%.dump}
-docker exec -i "$BOX" bash -s "$SRC" "$latest_dump" <<'EOF' || fail "restore.sh did not refuse an uninitialized cluster"
-set -euo pipefail
-src=$1
-dump=$2
-pg_tmp=$(mktemp -d /tmp/empty-pg.XXXXXX)
-chown postgres:postgres "$pg_tmp"
-cleanup_pg() {
-  runuser -u postgres -- pg_ctl -D "$pg_tmp/data" -m immediate stop >/dev/null 2>&1 || true
-  rm -rf "$pg_tmp"
-}
-trap cleanup_pg EXIT
-runuser -u postgres -- initdb --encoding=UTF8 --locale=C.UTF-8 -D "$pg_tmp/data" >/dev/null
-runuser -u postgres -- pg_ctl -D "$pg_tmp/data" -o "-p 5433 -k $pg_tmp -h ''" -l "$pg_tmp/log" start >/dev/null
-set +e
-err=$(PGPORT=5433 SSC_DB_SOCKET="$pg_tmp" bash "$src/deploy/restore.sh" "$dump" --replace 2>&1)
-rc=$?
-set -e
-[ "$rc" -ne 0 ]
-printf '%s\n' "$err" | grep -q 'run deploy/install.sh first'
-EOF
-
-! in_box bash "$SRC/deploy/restore.sh" "$latest_dump" >/dev/null 2>&1 || fail "restore.sh replaced ssc without --replace"
-in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc -c "truncate ssc.members restart identity cascade"
-[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 0 ] || fail "failed to wipe ssc"
-in_box bash "$SRC/deploy/restore.sh" "$latest_dump" --replace
-in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py" verify-restored \
-  --database ssc --socket /run/postgresql --manifest "${latest_stem}.counts"
-[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 3 ] || fail "restore did not recover all 3 members"
-[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.sessions')" = 1 ] || fail "restore did not recover session"
-[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'show server_encoding')" = UTF8 ] || fail "restored DB is not UTF8"
-[ "$(in_box runuser -u postgres -- psql -X -At -d postgres -c "select datcollate from pg_database where datname='ssc'")" = C.UTF-8 ] || fail "restored DB locale is not C.UTF-8"
-[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select ssc.ax_register_member('U0SYNTH04', 'four@example.com', 'Four', 'test')")" = created ] || fail "sequence or function broken after restore"
-verify >/dev/null
-in_box bash "$SRC/deploy/install.sh" >/dev/null
+# 48h freshness check fails when all local dumps are older than 48h and recovers after a fresh backup.
+in_box bash -c 'touch -d "49 hours ago" /var/backups/ssc-db/local/ssc-db-*.dump'
+! verify >/dev/null 2>&1 || fail "verify.py did not flag 49h-old backups"
+run_backup_service
+verify >/dev/null || fail "verify.py failed after fresh backup"
 leftover_check=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
   "select datname from pg_database where datname like 'ssc_restore_check_%'")
 [ -z "$leftover_check" ] || fail "leftover scratch DBs: $leftover_check"

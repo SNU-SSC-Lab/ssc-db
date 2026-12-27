@@ -56,10 +56,21 @@ mv "$tmp_dump" "$LOCAL_DIR/${stem}.dump"
 mv "$tmp_counts" "$LOCAL_DIR/${stem}.counts"
 mv "$tmp_sha" "$LOCAL_DIR/${stem}.sha256"
 
-if ! SSC_DB_SOCKET="$SOCKET" bash "$ROOT/deploy/restore-check.sh" "$LOCAL_DIR/${stem}.dump"; then
-  rm -f "$LOCAL_DIR/${stem}.dump" "$LOCAL_DIR/${stem}.counts" "$LOCAL_DIR/${stem}.sha256"
-  die "restore-check failed for ${stem}; previous backups left untouched"
+set +e
+SSC_DB_SOCKET="$SOCKET" bash "$ROOT/deploy/restore-check.sh" "$LOCAL_DIR/${stem}.dump"
+check_rc=$?
+set -e
+
+if [ "$check_rc" -eq 2 ]; then
+  printf 'backup: privilege invariant check failed for %s; dump preserved in %s and prior dumps untouched\n' \
+    "$stem" "$LOCAL_DIR" >&2
+  exit 2
+elif [ "$check_rc" -ne 0 ]; then
+  mkdir -p "$LOCAL_DIR/failed"
+  chmod 0700 "$LOCAL_DIR/failed"
+  mv -f "$LOCAL_DIR/${stem}.dump" "$LOCAL_DIR/${stem}.counts" "$LOCAL_DIR/${stem}.sha256" "$LOCAL_DIR/failed/"
+  die "restore-check content failed for ${stem}; quarantined to ${LOCAL_DIR}/failed and previous backups untouched"
 fi
 
-"$PYTHON" "$ROOT/deploy/backup_lib.py" prune --dir "$LOCAL_DIR" --keep "$KEEP"
+"$PYTHON" "$ROOT/deploy/backup_lib.py" prune --dir "$LOCAL_DIR" --keep "$KEEP" --protect "$stem"
 printf 'ok: backup %s\n' "$LOCAL_DIR/${stem}.dump"

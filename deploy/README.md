@@ -49,32 +49,29 @@ PostgREST와 uv의 버전과 체크섬은 `install.sh` 맨 위에 있다. `tests
 - 5432와 3000은 기계 밖에서 닿지 않는다.
 - PostgREST는 `ssc_ax`가 될 수 없다. ax-server는 PostgreSQL 연결로 자기 함수를 부른다 ([ADR-0001](../ADR/0001-sql-functions-are-the-contract.md)).
 
-## 백업과 복구
+## 백업과 복구 대조
 
-`ssc-db-backup.timer`가 매일 03:00(+ 최대 10분 무작위 지연)에 `ssc-db-backup.service`를 실행한다. 서비스는 `postgres` 사용자로 `deploy/backup.sh`를 돌려 `pg_export_snapshot()`과 `pg_dump --format=custom --snapshot=...`으로 한 시점의 `.dump`, 표별 행 수·migration 목록(`.counts`), 체크섬(`.sha256`)을 `/var/backups/ssc-db/local/`에 원자적으로 기록한다. 이어서 `deploy/restore-check.sh`가 임시 DB에 복구해 행 수·migration·RLS·함수 권한·`ALTER DEFAULT PRIVILEGES`를 대조하고, 통과했을 때만 오래된 덤프를 정리해 최근 14개를 남긴다.
+`ssc-db-backup.timer` (`Persistent=true`)가 매일 03:00(+ 최대 10분 무작위 지연)에 `ssc-db-backup.service`를 실행한다. 서비스는 `postgres` 사용자로 `deploy/backup.sh`를 돌려 `pg_export_snapshot()`과 `pg_dump --format=custom --snapshot=...`으로 한 시점의 `.dump`, 표별 행 수·migration·`DEPLOYED_COMMIT` 목록(`.counts`), 체크섬(`.sha256`)을 `/var/backups/ssc-db/local/`에 원자적으로 기록한다. 이어서 `deploy/restore-check.sh`가 임시 DB에 복구해 행 수·migration·RLS·함수 권한·`ALTER DEFAULT PRIVILEGES`를 대조한다.
+
+- 내용·체크섬·행 수·migration 검사가 실패하면(종료 코드 1) 의심 덤프 묶음을 `/var/backups/ssc-db/local/failed/`로 격리하고 이전 정상 덤프를 건드리지 않는다.
+- 내용 검사는 통과했으나 권한 불변식만 실패하면(종료 코드 2) 데이터 보존을 위해 덤프를 `local/`에 남기고 이전 덤프 정리를 건너뛴 채 실패로 끝난다.
+- 모두 통과하면 방금 쓴 파일을 제외한 오래된 덤프를 정리해 최근 14개를 남긴다.
+- `deploy/verify.py`는 기존 덤프가 48시간 넘게 갱신되지 않으면 실패로 알린다(`--require-backup` 옵션은 덤프 부재도 실패 처리).
 
 ```bash
 # 즉시 1회 백업과 복구 대조 실행
 sudo systemctl start ssc-db-backup.service
 
+# 백업 신선도(48시간)를 포함한 상태 확인
+sudo /opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy/verify.py --require-backup
+
 # 특정 덤프 파일만 수동 복구 대조
 sudo -u postgres bash /opt/ssc-db/deploy/restore-check.sh /var/backups/ssc-db/local/ssc-db-YYYYMMDDTHHMMSSZ.dump
 ```
 
-### 재해 복구
-
-새 DB 기계에서 `restore.sh`는 DB 역할을 따로 정의하지 않는다. 먼저 `deploy/install.sh`로 PostgreSQL, PostgREST, 역할(`ssc_web`, `ssc_ax`, `web_anon`, `ssc_rest`)을 세운 뒤 `restore.sh --replace`를 실행한다.
-
-```bash
-sudo bash /opt/ssc-db/deploy/install.sh
-sudo bash /opt/ssc-db/deploy/restore.sh /path/to/ssc-db-YYYYMMDDTHHMMSSZ.dump --replace
-```
-
-덤프에는 DB 스키마와 데이터만 들어 있고 `/etc/ssc-db/postgrest.env`의 JWT 비밀키는 들어 있지 않다. 새 기계에서는 `install.sh`가 JWT 비밀키를 새로 만들므로 복구 뒤 사이트 쪽의 JWT 비밀키 설정도 새 값으로 맞춰야 한다.
-
 ## 이 스크립트가 하지 않는 것
 
-- 가상머신 밖 보관처로의 암호화 반출은 아직 포함하지 않는다.
+- 재해 복구 스크립트(`restore.sh`)와 가상머신 밖 보관처로의 인증 암호화 반출은 후속 단계에서 더한다.
 - 사이트가 PostgREST에 닿는 길을 열지 않는다. 방화벽과 SSH 설정을 바꾸지 않는다.
 - JWT 비밀키를 사이트로 옮기지 않는다.
 
