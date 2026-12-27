@@ -4,12 +4,19 @@
 # or CI has, but SELinux is off inside it, so the real machine still needs its own run.
 #   bash deploy/test.sh                                    # Rocky 10
 #   bash deploy/test.sh rockylinux/rockylinux:9-ubi-init
+# Set SSC_DB_TEST_PREFIX to override the default per-run container name.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
 cd "$(dirname "$0")/.."
 
 IMAGE=${1:-rockylinux/rockylinux:10-ubi-init}
-BOX=ssc-db-deploy-test
+rand_hex() { head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+PREFIX=${SSC_DB_TEST_PREFIX:-ssc-db-deploy-test-$$-$(rand_hex)}
+if [[ ! "$PREFIX" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,55}$ ]]; then
+  echo "invalid SSC_DB_TEST_PREFIX: ${PREFIX}" >&2
+  exit 2
+fi
+BOX=$PREFIX
 SRC=/opt/ssc-db
 OPEN_PORT=8099
 
@@ -18,7 +25,14 @@ if docker container inspect "$BOX" >/dev/null 2>&1; then
   exit 3
 fi
 shim=$(mktemp -d)
-trap 'docker rm -f -v "$BOX" >/dev/null 2>&1 || true; rm -rf "$shim"' EXIT
+box_created=0
+cleanup() {
+  if [ "$box_created" = 1 ]; then
+    docker rm -f -v "$BOX" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$shim"
+}
+trap cleanup EXIT
 
 step() { printf '\n== %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
@@ -54,14 +68,23 @@ cat > "$shim/ssh" <<EOF
 #!/bin/sh
 shift
 if [ -n "\${CUT_AT:-}" ]; then
-  head -c "\$CUT_AT" | docker exec -i $BOX sh -c "\$1"
+  head -c "\$CUT_AT" | docker exec -i "$BOX" sh -c "\$1"
 else
-  exec docker exec -i $BOX sh -c "\$1"
+  exec docker exec -i "$BOX" sh -c "\$1"
 fi
 EOF
 chmod +x "$shim/ssh"
 
-docker run -d --name "$BOX" --privileged "$IMAGE" >/dev/null
+if ! create_err=$(docker create --name "$BOX" --privileged "$IMAGE" 2>&1); then
+  if docker container inspect "$BOX" >/dev/null 2>&1; then
+    echo "a container named ${BOX} already exists; not touching it" >&2
+    exit 3
+  fi
+  echo "$create_err" >&2
+  exit 1
+fi
+box_created=1
+docker start "$BOX" >/dev/null
 wait_for 60 booted
 # The working tree, not HEAD, so a change can be tried before it is committed.
 git ls-files -z --cached --others --exclude-standard \
