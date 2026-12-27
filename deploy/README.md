@@ -13,7 +13,7 @@ bash deploy/push.sh <ssh host> <commit>   # 다른 커밋을 보낸다
 
 `push.sh`는 그 커밋의 파일을 기계에 다 받은 뒤에 `/opt/ssc-db`와 바꾼다. 전송이 끊기면 예전 파일이 그대로 남는다. 그다음 기계에서 `sudo bash /opt/ssc-db/deploy/install.sh`를 실행한다. 설치와 확인이 끝나면 커밋 ID를 `/opt/ssc-db/DEPLOYED_COMMIT`에 적는다. 기계에는 git이 없어도 된다.
 
-끝에 확인 여섯 줄이 `ok`로 찍히고 `installed:`로 시작하는 줄이 나온다.
+끝에 확인 일곱 줄(`ok` 또는 오래된 백업 시 `WARN`)이 찍히고 `installed:`로 시작하는 줄이 나온다.
 
 같은 명령을 다시 실행해도 된다. 이미 맞는 것은 건드리지 않고 서비스를 다시 시작하지 않는다. 새 migration이 있으면 적용하고, PostgREST가 스키마를 다시 읽게 한다.
 
@@ -22,7 +22,7 @@ bash deploy/push.sh <ssh host> <commit>   # 다른 커밋을 보낸다
 ## 확인한다
 
 ```bash
-# 설치된 PostgREST에 읽기 요청 여섯 개를 보낸다
+# 설치된 PostgREST에 읽기 요청 여섯 개와 백업 신선도(48시간) 확인을 보낸다
 sudo /opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy/verify.py
 
 # 이 기계의 PostgreSQL과 PostgREST로 전체 테스트를 돌린다
@@ -41,6 +41,7 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 | 로그인 역할 `ssc_rest` | 같은 이름의 시스템 사용자가 Unix 소켓으로 접속한다. `ssc_web`과 `web_anon`만 될 수 있다 |
 | JWT 비밀키 | `/etc/ssc-db/postgrest.env`. root만 읽는다. 실행할 때마다 권한을 다시 맞춘다. 이 기계에서 만들고 화면에 찍지 않는다 |
 | uv | `/usr/local/bin/uv`. 가상환경 `.venv`는 체크아웃 안에 생긴다 |
+| 로컬 백업 | `/var/backups/ssc-db/local` (`0700 postgres:postgres`). 매일 03:00(`ssc-db-backup.timer`)에 덤프·행 수·권한 복구 대조 후 최근 14개 유지 |
 
 PostgREST와 uv의 버전과 체크섬은 `install.sh` 맨 위에 있다. `tests/test_deploy_pins.py`가 개발 스택(`dev/run.sh`)과 같은 버전인지 확인한다.
 
@@ -48,9 +49,29 @@ PostgREST와 uv의 버전과 체크섬은 `install.sh` 맨 위에 있다. `tests
 - 5432와 3000은 기계 밖에서 닿지 않는다.
 - PostgREST는 `ssc_ax`가 될 수 없다. ax-server는 PostgreSQL 연결로 자기 함수를 부른다 ([ADR-0001](../ADR/0001-sql-functions-are-the-contract.md)).
 
+## 백업과 복구 대조
+
+`ssc-db-backup.timer` (`Persistent=true`)가 매일 03:00 KST(+ 최대 10분 무작위 지연)에 `ssc-db-backup.service` (`TimeoutStartSec=10min`)를 실행한다. 서비스는 `postgres` 사용자로 `deploy/backup.sh`를 돌려 `pg_export_snapshot()`과 `pg_dump --format=custom --lock-wait-timeout=10s --snapshot=...`으로 한 시점의 `.dump`, 표별 행 수·migration·`DEPLOYED_COMMIT` 목록(`.counts`), 체크섬(`.sha256`)을 숨겨진 스테이징 디렉터리에 기록한다. 이어서 `deploy/restore-check.sh`가 `flock`으로 직렬화한 임시 DB에 복구해 행 수·migration·스키마 권한·표 권한 0건·RLS(정책 0건)·함수 권한·`ALTER DEFAULT PRIVILEGES`를 대조한 뒤에만 `/var/backups/ssc-db/local/`로 옮긴다.
+
+- 내용·체크섬·행 수·migration 검사 실패 또는 복구 중단(종료 코드 1) 시 미검증 덤프 묶음을 `/var/backups/ssc-db/local/failed/`로 격리하고 이전 정상 덤프를 건드리지 않는다(`failed/`는 손상뿐 아니라 중간에 끊긴 검사 결과도 포함한다).
+- 내용 검사는 통과했으나 권한 불변식만 실패하면(종료 코드 20) 데이터 보존을 위해 덤프를 `local/`에 남기고 이전 덤프 정리를 건너뛴 채 실패로 끝난다.
+- 모두 통과하면 방금 쓴 파일을 제외한 오래된 덤프를 정리해 최근 14개를 남긴다.
+- `deploy/verify.py`는 기존 백업 묶음이 48시간 넘게 갱신되지 않았거나 미래 시각으로 찍혀 있으면 실패로 알린다(`--require-backup`은 덤프 부재도 실패 처리, `install.sh`가 부르는 `--warn-stale-backup`은 배포를 막지 않도록 경고만 출력).
+
+```bash
+# 즉시 1회 백업과 복구 대조 실행
+sudo systemctl start ssc-db-backup.service
+
+# 백업 신선도(48시간)를 포함한 상태 확인
+sudo /opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy/verify.py --require-backup
+
+# 특정 덤프 파일만 수동 복구 대조
+sudo -u postgres bash /opt/ssc-db/deploy/restore-check.sh /var/backups/ssc-db/local/ssc-db-YYYYMMDDTHHMMSSZ.dump
+```
+
 ## 이 스크립트가 하지 않는 것
 
-- 백업을 만들지 않는다.
+- 재해 복구 스크립트(`restore.sh`)와 가상머신 밖 보관처로의 인증 암호화 반출은 후속 단계에서 더한다.
 - 사이트가 PostgREST에 닿는 길을 열지 않는다. 방화벽과 SSH 설정을 바꾸지 않는다.
 - JWT 비밀키를 사이트로 옮기지 않는다.
 
