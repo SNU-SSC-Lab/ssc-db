@@ -205,5 +205,64 @@ class BackupFreshnessTest(unittest.TestCase):
             self.assertTrue(ok_jitter, msg_jitter)
 
 
+class MigrationCompatibilityTest(unittest.TestCase):
+    def test_equal_migrations_allowed_with_no_pending(self):
+        avail = ["0001_members.sql", "0002_no_default_function_execute.sql"]
+        pending, unknown = backup_lib.check_migration_compatibility(avail, avail)
+        self.assertEqual(pending, [])
+        self.assertEqual(unknown, [])
+
+    def test_older_dump_allowed_returns_pending_migrations(self):
+        applied = ["0001_members.sql"]
+        avail = ["0001_members.sql", "0002_no_default_function_execute.sql", "0003_extra.sql"]
+        pending, unknown = backup_lib.check_migration_compatibility(applied, avail)
+        self.assertEqual(pending, ["0002_no_default_function_execute.sql", "0003_extra.sql"])
+        self.assertEqual(unknown, [])
+
+    def test_newer_dump_rejected_returns_unknown_migrations(self):
+        applied = ["0001_members.sql", "0002_no_default_function_execute.sql", "0003_future.sql"]
+        avail = ["0001_members.sql", "0002_no_default_function_execute.sql"]
+        pending, unknown = backup_lib.check_migration_compatibility(applied, avail)
+        self.assertEqual(pending, [])
+        self.assertEqual(unknown, ["0003_future.sql"])
+
+    def test_empty_applied_migrations_raises(self):
+        with self.assertRaises(ValueError):
+            backup_lib.check_migration_compatibility([], ["0001_members.sql"])
+
+    def test_list_available_migrations_filters_numbered_sql_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("0002_b.sql", "0001_a.sql", "README.md", "notes.sql", "123_short.sql"):
+                (root / name).write_text("", encoding="utf-8")
+            self.assertEqual(
+                backup_lib.list_available_migrations(root),
+                ["0001_a.sql", "0002_b.sql"],
+            )
+
+
+class RoleValidationTest(unittest.TestCase):
+    def test_valid_roles_and_memberships_pass(self):
+        errors = backup_lib.validate_role_state(
+            {"ssc_web", "ssc_ax", "web_anon", "ssc_rest"},
+            {"ssc_web", "web_anon"},
+        )
+        self.assertEqual(errors, [])
+
+    def test_missing_roles_instruct_install_first(self):
+        errors = backup_lib.validate_role_state(set(), set())
+        self.assertEqual(len(errors), 1)
+        self.assertIn("deploy/install.sh", errors[0])
+
+    def test_missing_rest_membership_and_forbidden_ax_membership_rejected(self):
+        errors = backup_lib.validate_role_state(
+            {"ssc_web", "ssc_ax", "web_anon", "ssc_rest"},
+            {"ssc_web", "ssc_ax"},
+        )
+        joined = "\n".join(errors)
+        self.assertIn("web_anon", joined)
+        self.assertIn("ssc_ax", joined)
+
+
 if __name__ == "__main__":
     unittest.main()
