@@ -162,9 +162,17 @@ in_box grep -q '^commit	deadbeef$' "${latest_stem}.counts" || fail "DEPLOYED_COM
 in_box "$SRC/.venv/bin/python" "$SRC/deploy/verify.py" --require-backup >/dev/null || fail "verify.py --require-backup failed"
 in_box rm -f "$SRC/DEPLOYED_COMMIT"
 
-step "restore-check catches corrupted dump and row-count tamper, and backup.sh separates content vs privilege failure"
+step "restore-check ignores checkout migration drift (compares against .counts only)"
+in_box bash -c "printf 'select 1;\n' > $SRC/migrations/9999_unapplied_test.sql"
+if ! in_box bash "$SRC/deploy/restore-check.sh" "$latest_dump" >/dev/null; then
+  in_box rm -f "$SRC/migrations/9999_unapplied_test.sql"
+  fail "restore-check failed when checkout had an unapplied migration"
+fi
+in_box rm -f "$SRC/migrations/9999_unapplied_test.sql"
+
+step "restore-check catches corruption/tamper, backup.sh quarantines content failures to failed/ and exits 20 on privilege drift"
 docker exec -i "$BOX" runuser -u postgres -- "$SRC/.venv/bin/python" - "$latest_dump" <<'PY'
-import shutil, subprocess, sys, tempfile
+import hashlib, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 dump = Path(sys.argv[1])
@@ -184,8 +192,17 @@ with tempfile.TemporaryDirectory() as td:
     assert res.returncode == 1, f"expected rc=1 for corrupted dump, got {res.returncode}: {res.stderr}"
     assert "checksum mismatch" in res.stderr, res.stderr
 
-    # Restore valid dump, alter ssc.members count from 2 to 99, and verify content failure (exit 1).
+    # Truncated dump with a matching recomputed checksum still fails inside pg_restore (exit 1).
+    half = dump.read_bytes()[: len(dump.read_bytes()) // 2]
+    target.write_bytes(half)
+    (tmp / f"{stem}.sha256").write_text(f"{hashlib.sha256(half).hexdigest()}  {dump.name}\n", encoding="utf-8")
+    res = subprocess.run(["bash", "/opt/ssc-db/deploy/restore-check.sh", str(target)],
+                         capture_output=True, text=True)
+    assert res.returncode == 1, f"expected rc=1 for truncated dump, got {res.returncode}: {res.stderr}"
+
+    # Restore valid dump + checksum, alter ssc.members count from 2 to 99, and verify content failure (exit 1).
     shutil.copy2(dump, target)
+    shutil.copy2(dump.with_name(stem + ".sha256"), tmp / f"{stem}.sha256")
     counts = tmp / f"{stem}.counts"
     text = counts.read_text(encoding="utf-8")
     assert "table\tssc.members\t2\n" in text, text
@@ -195,24 +212,64 @@ with tempfile.TemporaryDirectory() as td:
     assert res.returncode == 1, f"expected rc=1 for count mismatch, got {res.returncode}: {res.stderr}"
     assert "ssc.members: expected 99, got 2" in res.stderr, res.stderr
 PY
-# Privilege-only failure: grant PUBLIC execute on one function, verify backup.sh exits 2 and keeps the dump in local/.
-in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc -c "grant execute on function ssc.web_logout(bytea) to public"
+# Force a real content failure through backup.sh: verify rc=1, quarantine of all 3 files to local/failed/,
+# no new dump left in local/, and no leftover staging directory or scratch DB.
+docker exec -i "$BOX" bash -c 'mkdir -p /tmp/badsha && cat > /tmp/badsha/sha256sum && chmod 0755 /tmp/badsha/sha256sum' <<'EOF'
+#!/bin/sh
+if [ "$1" = "-c" ]; then
+  /opt/ssc-db/.venv/bin/python -c 'import glob; p = glob.glob("ssc-db-*.dump")[0]; b = bytearray(open(p, "rb").read()); b[16] ^= 0xFF; open(p, "wb").write(b)'
+fi
+exec /usr/bin/sha256sum "$@"
+EOF
+before_bad_local=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | wc -l')
+set +e
+in_box runuser -u postgres -- env PATH=/tmp/badsha:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin bash "$SRC/deploy/backup.sh" >/dev/null 2>&1
+bad_rc=$?
+set -e
+in_box rm -rf /tmp/badsha
+[ "$bad_rc" -eq 1 ] || fail "expected exit code 1 for content failure via backup.sh, got $bad_rc"
+after_bad_local=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | wc -l')
+[ "$after_bad_local" -eq "$before_bad_local" ] || fail "content-failed dump was left in local/"
+failed_dump=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/failed/ssc-db-*.dump | sort | tail -n 1')
+[ -n "$failed_dump" ] || fail "content-failed dump was not quarantined to local/failed/"
+failed_stem=${failed_dump%.dump}
+for f in "$failed_dump" "${failed_stem}.counts" "${failed_stem}.sha256"; do
+  in_box test -f "$f" || fail "missing quarantined file $f"
+done
+leftover_stage=$(in_box bash -c 'ls -1d /var/backups/ssc-db/local/.staging-* 2>/dev/null || true')
+[ -z "$leftover_stage" ] || fail "backup.sh left staging directory: $leftover_stage"
+in_box rm -f /var/backups/ssc-db/local/failed/ssc-db-*
+
+# Privilege-only failure: grant PUBLIC execute, a table grant, and an open RLS policy; verify backup.sh exits 20,
+# reports all three invariants, and preserves the dump in local/.
+docker exec -i "$BOX" runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc <<'SQL'
+grant execute on function ssc.web_logout(bytea) to public;
+grant select on ssc.members to ssc_web;
+create policy test_open_policy on ssc.members for select using (true);
+SQL
 before_priv_count=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | wc -l')
 set +e
-in_box bash "$SRC/deploy/backup.sh" >/dev/null 2>&1
+priv_out=$(in_box bash "$SRC/deploy/backup.sh" 2>&1)
 priv_rc=$?
 set -e
-in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc -c "revoke execute on function ssc.web_logout(bytea) from public"
-[ "$priv_rc" -eq 2 ] || fail "expected exit code 2 for privilege-only failure, got $priv_rc"
+docker exec -i "$BOX" runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc <<'SQL'
+drop policy test_open_policy on ssc.members;
+revoke select on ssc.members from ssc_web;
+revoke execute on function ssc.web_logout(bytea) from public;
+SQL
+[ "$priv_rc" -eq 20 ] || fail "expected exit code 20 for privilege-only failure, got $priv_rc: $priv_out"
+printf '%s\n' "$priv_out" | grep -q 'unexpected table privilege SELECT for ssc_web' || fail "table grant drift missed: $priv_out"
+printf '%s\n' "$priv_out" | grep -q 'unexpected RLS policy test_open_policy' || fail "RLS policy drift missed: $priv_out"
+printf '%s\n' "$priv_out" | grep -q 'function ssc.web_logout' || fail "function privilege drift missed: $priv_out"
 after_priv_count=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | wc -l')
 [ "$after_priv_count" -eq $((before_priv_count + 1)) ] || fail "privilege-only backup dump was not preserved in local/"
 leftover_check=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
   "select datname from pg_database where datname like 'ssc_restore_check_%'")
 [ -z "$leftover_check" ] || fail "restore-check left scratch DBs: $leftover_check"
 
-step "snapshot backup isolates concurrent live writes without false restore-check failure"
+step "snapshot backup isolates concurrent live writes and times out cleanly under DDL lock contention"
 docker exec -i "$BOX" runuser -u postgres -- "$SRC/.venv/bin/python" - <<'PY'
-import hashlib, subprocess, sys, tempfile
+import hashlib, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 import psycopg
 sys.path.insert(0, "/opt/ssc-db/deploy")
@@ -236,10 +293,56 @@ with tempfile.TemporaryDirectory() as td:
     digest = hashlib.sha256(dump.read_bytes()).hexdigest()
     sha.write_text(f"{digest}  {dump.name}\n", encoding="utf-8")
     subprocess.run(["bash", "/opt/ssc-db/deploy/restore-check.sh", str(dump)], check=True)
+
+    # Simulate an overlapping table-altering migration (ACCESS EXCLUSIVE lock queued behind snapshot session).
+    # pg_dump --lock-wait-timeout must abort promptly instead of hanging forever.
+    dump2 = root / "ssc-db-20261227T020000Z.dump"
+    counts2 = root / "ssc-db-20261227T020000Z.counts"
+    locker_done = threading.Event()
+    locker_err = []
+
+    def lock_waiter():
+        try:
+            with psycopg.connect("postgresql:///ssc?host=/run/postgresql", autocommit=False) as c3:
+                c3.execute("lock table ssc.members in access exclusive mode")
+                c3.rollback()
+        except Exception as exc:
+            locker_err.append(exc)
+        finally:
+            locker_done.set()
+
+    def inject_ddl_wait(_snap):
+        t = threading.Thread(target=lock_waiter, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 5.0
+        with psycopg.connect("postgresql:///ssc?host=/run/postgresql", autocommit=True) as probe:
+            while time.monotonic() < deadline:
+                waiting = probe.execute(
+                    "select count(*) from pg_locks l join pg_class c on c.oid = l.relation "
+                    "where c.relname = 'members' and l.mode = 'AccessExclusiveLock' and not l.granted"
+                ).fetchone()[0]
+                if waiting:
+                    return
+                time.sleep(0.05)
+        raise AssertionError("ACCESS EXCLUSIVE waiter did not queue behind snapshot session")
+
+    t0 = time.monotonic()
+    try:
+        backup_lib.snapshot_and_dump(
+            "ssc", "/run/postgresql", dump2, counts2, lock_wait_timeout="2s", on_snapshot=inject_ddl_wait
+        )
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("snapshot_and_dump unexpectedly succeeded under ACCESS EXCLUSIVE lock wait")
+    elapsed = time.monotonic() - t0
+    assert elapsed < 10.0, f"pg_dump lock-wait-timeout took too long: {elapsed:.1f}s"
+    assert locker_done.wait(timeout=5.0), "DDL waiter remained blocked after pg_dump timed out"
+    assert not locker_err, locker_err
 PY
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 3 ] || fail "concurrent write did not land"
 
-step "retention keeps 14 dumps, preserves prior dumps on failure, and verify.py flags backups older than 48h"
+step "retention keeps 14 dumps, skips prune on exit 20, preserves prior dumps on failure, and verify.py/install.sh handle 48h staleness"
 in_box runuser -u postgres -- bash -c "
   set -euo pipefail
   rm -f /var/backups/ssc-db/local/ssc-db-*.dump /var/backups/ssc-db/local/ssc-db-*.counts /var/backups/ssc-db/local/ssc-db-*.sha256
@@ -260,14 +363,29 @@ run_backup_service
 [ "$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | wc -l')" = 14 ] || fail "retention did not keep 14 dumps"
 ! in_box test -e /var/backups/ssc-db/local/ssc-db-20260101T030000Z.dump || fail "oldest dump was not pruned"
 in_box test -e /var/backups/ssc-db/local/ssc-db-20260102T030000Z.dump || fail "second-oldest dump was pruned"
+
+# Privilege-only failure (exit 20) preserves the new dump without pruning any of the existing 14 dumps.
+in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc -c "revoke usage on schema ssc from ssc_web"
+set +e
+in_box bash "$SRC/deploy/backup.sh" >/dev/null 2>&1
+noprune_rc=$?
+set -e
+in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc -c "grant usage on schema ssc to ssc_web"
+[ "$noprune_rc" -eq 20 ] || fail "expected exit 20 for missing schema usage, got $noprune_rc"
+[ "$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | wc -l')" = 15 ] || fail "exit 20 unexpectedly pruned prior dumps"
+run_backup_service
+[ "$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | wc -l')" = 14 ] || fail "follow-up good backup did not prune back to 14"
+
 before_fail=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | sort | sha256sum')
 ! in_box env SSC_DB_NAME=ssc_does_not_exist bash "$SRC/deploy/backup.sh" >/dev/null 2>&1 || fail "backup against missing DB succeeded"
 after_fail=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | sort | sha256sum')
 [ "$before_fail" = "$after_fail" ] || fail "failed backup altered existing dumps"
 
-# 48h freshness check fails when all local dumps are older than 48h and recovers after a fresh backup.
+# 48h freshness check: manual verify.py fails, install.sh warns without failing, fresh backup recovers.
 in_box bash -c 'touch -d "49 hours ago" /var/backups/ssc-db/local/ssc-db-*.dump'
 ! verify >/dev/null 2>&1 || fail "verify.py did not flag 49h-old backups"
+stale_install_out=$(in_box bash "$SRC/deploy/install.sh") || fail "install.sh failed on 49h-old backups"
+printf '%s\n' "$stale_install_out" | grep -q '^WARN  backup freshness:' || fail "install.sh did not warn on stale backups: $stale_install_out"
 run_backup_service
 verify >/dev/null || fail "verify.py failed after fresh backup"
 leftover_check=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \

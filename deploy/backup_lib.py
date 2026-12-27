@@ -1,4 +1,4 @@
-"""Backup, restore-check, and role-check helpers for the DB machine.
+"""Backup and restore-check helpers for the DB machine.
 
 Pure functions handle manifest formatting/parsing, filename validation, and
 retention pruning. PostgreSQL subcommands connect over the local Unix socket
@@ -6,6 +6,7 @@ with peer authentication (no password).
 """
 import argparse
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -14,11 +15,10 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
 DUMP_RE = re.compile(r"^(ssc-db-(\d{8}T\d{6}Z))\.dump$")
-REQUIRED_ROLES = ("ssc_web", "ssc_ax", "web_anon", "ssc_rest")
+PRIVILEGE_EXIT_CODE = 20
+MAX_FUTURE_SKEW_SECONDS = 300
 CALLERS = {"web_": {"ssc_web"}, "op_": {"ssc_web"}, "ax_": {"ssc_ax"}, "_": set()}
 
 EXECUTORS_SQL = """
@@ -43,6 +43,25 @@ OUTSIDE_SQL = """
      where f.pronamespace <> 'ssc'::regnamespace and f.oid >= 16384
        and not exists (select from pg_depend
                         where classid = 'pg_proc'::regclass and objid = f.oid and deptype = 'e')
+"""
+
+TABLE_GRANTS_SQL = """
+    select c.relname, coalesce(nullif(a.grantee, 0)::regrole::text, 'public'), a.privilege_type
+      from pg_class c
+      join pg_namespace n on n.oid = c.relnamespace
+      cross join lateral aclexplode(c.relacl) a
+     where n.nspname = 'ssc' and c.relkind in ('r', 'p')
+       and a.grantee <> c.relowner
+     order by c.relname, 2, 3
+"""
+
+TABLE_OWNER_SQL = """
+    select c.relname, c.relowner::regrole::text
+      from pg_class c
+      join pg_namespace n on n.oid = c.relnamespace
+     where n.nspname = 'ssc' and c.relkind in ('r', 'p')
+       and c.relowner <> n.nspowner
+     order by c.relname
 """
 
 
@@ -197,7 +216,29 @@ def prune_backup_dir(
                     path.unlink()
             except FileNotFoundError:
                 pass
+        elif path.is_dir() and path.name.startswith(".staging-"):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    shutil.rmtree(path, ignore_errors=True)
+            except FileNotFoundError:
+                pass
     return expired
+
+
+def _is_complete_backup(directory: Path, dump_path: Path) -> bool:
+    stem = parse_backup_stem(dump_path.name)
+    if stem is None:
+        return False
+    try:
+        if dump_path.stat().st_size <= 0:
+            return False
+        for ext in (".counts", ".sha256"):
+            sibling = directory / f"{stem}{ext}"
+            if not sibling.is_file() or sibling.stat().st_size <= 0:
+                return False
+    except OSError:
+        return False
+    return True
 
 
 def check_backup_freshness(
@@ -207,18 +248,24 @@ def check_backup_freshness(
     require_backup: bool = False,
     now: float | None = None,
 ) -> tuple[bool, str]:
-    """Check that the newest valid .dump in `directory` is younger than `max_age_hours`."""
-    valid = (
+    """Check that the newest complete .dump triplet in `directory` is fresh and not future-dated."""
+    candidates = (
         [p for p in directory.iterdir() if p.is_file() and parse_backup_stem(p.name) is not None]
         if directory.is_dir()
         else []
     )
+    valid = [p for p in candidates if _is_complete_backup(directory, p)]
     if not valid:
+        if candidates:
+            return False, f"incomplete backup in {directory} (empty dump or missing .counts/.sha256)"
         if require_backup:
             return False, f"no backup found in {directory}"
         return True, f"no backup yet in {directory}"
     newest = max(valid, key=lambda p: p.stat().st_mtime)
-    age_hours = max(0.0, ((time.time() if now is None else now) - newest.stat().st_mtime) / 3600.0)
+    delta = (time.time() if now is None else now) - newest.stat().st_mtime
+    if delta < -MAX_FUTURE_SKEW_SECONDS:
+        return False, f"latest backup {newest.name} has a future mtime ({-delta / 3600.0:.1f}h ahead)"
+    age_hours = max(0.0, delta / 3600.0)
     if age_hours > max_age_hours:
         return False, f"latest backup {newest.name} is {age_hours:.1f}h old (limit {max_age_hours:g}h)"
     return True, f"latest backup {newest.name} is {age_hours:.1f}h old"
@@ -253,6 +300,7 @@ def snapshot_and_dump(
     dump_path: Path,
     manifest_path: Path,
     *,
+    lock_wait_timeout: str = "10s",
     on_snapshot: Callable[[str], None] | None = None,
 ) -> tuple[list[str], dict[str, int]]:
     """Export one REPEATABLE READ snapshot, record counts + migrations, and pg_dump that snapshot."""
@@ -270,6 +318,7 @@ def snapshot_and_dump(
             [
                 "pg_dump",
                 "--format=custom",
+                f"--lock-wait-timeout={lock_wait_timeout}",
                 f"--snapshot={snap}",
                 f"--file={dump_path}",
                 f"--host={socket_dir}",
@@ -316,7 +365,6 @@ def verify_restored_split(
 ) -> tuple[list[str], list[str]]:
     """Verify a restored DB and separate (content_errors, privilege_errors)."""
     import psycopg
-    from ssc_db.migrate import migrate
 
     expected_migrations, expected_counts = parse_manifest(manifest_path.read_text(encoding="utf-8"))
     conninfo = f"postgresql:///{database}?host={socket_dir}"
@@ -327,7 +375,33 @@ def verify_restored_split(
         content_errors.extend(diff_counts(expected_counts, query_table_counts(conn)))
         content_errors.extend(diff_migrations(expected_migrations, query_migrations(conn)))
 
-        # RLS: enabled on every table in schema ssc except schema_migrations.
+        # Schema ssc usage/create boundaries.
+        if conn.execute("select has_schema_privilege('public', 'ssc', 'usage')").fetchone()[0]:
+            privilege_errors.append("schema ssc grants USAGE to public")
+        if conn.execute("select has_schema_privilege('public', 'ssc', 'create')").fetchone()[0]:
+            privilege_errors.append("schema ssc grants CREATE to public")
+        present_roles = {
+            row[0]
+            for row in conn.execute(
+                "select rolname from pg_roles where rolname = any(%s)", (["ssc_web", "ssc_ax"],)
+            )
+        }
+        for role in ("ssc_web", "ssc_ax"):
+            if role not in present_roles:
+                privilege_errors.append(f"role {role} is missing")
+            else:
+                if not conn.execute("select has_schema_privilege(%s, 'ssc', 'usage')", (role,)).fetchone()[0]:
+                    privilege_errors.append(f"role {role} lacks USAGE on schema ssc")
+                if conn.execute("select has_schema_privilege(%s, 'ssc', 'create')", (role,)).fetchone()[0]:
+                    privilege_errors.append(f"role {role} unexpectedly has CREATE on schema ssc")
+
+        # No role gets table privileges, and table owners stay aligned with schema owner.
+        for relname, grantee, priv in conn.execute(TABLE_GRANTS_SQL):
+            privilege_errors.append(f"ssc.{relname}: unexpected table privilege {priv} for {grantee}")
+        for relname, owner in conn.execute(TABLE_OWNER_SQL):
+            privilege_errors.append(f"ssc.{relname}: unexpected table owner {owner}")
+
+        # RLS: enabled with no policies on every table in schema ssc except schema_migrations.
         rls_rows = conn.execute(
             "select c.relname, c.relrowsecurity from pg_class c "
             "join pg_namespace n on n.oid = c.relnamespace "
@@ -339,6 +413,10 @@ def verify_restored_split(
                     privilege_errors.append("ssc.schema_migrations unexpectedly has RLS enabled")
             elif not enabled:
                 privilege_errors.append(f"ssc.{relname}: RLS is disabled")
+        for tablename, policyname in conn.execute(
+            "select tablename, policyname from pg_policies where schemaname = 'ssc' order by tablename, policyname"
+        ):
+            privilege_errors.append(f"ssc.{tablename}: unexpected RLS policy {policyname}")
 
         # Function execution privileges match the prefix contract and no PUBLIC execute exists.
         for func, prefix, roles in conn.execute(EXECUTORS_SQL):
@@ -360,44 +438,7 @@ def verify_restored_split(
                 privilege_errors.append("ALTER DEFAULT PRIVILEGES did not revoke PUBLIC execute on new functions")
         conn.rollback()
 
-    pending = migrate(conninfo, plan=True, log=lambda _: None)
-    if pending:
-        content_errors.append(f"restored DB has pending migrations: {', '.join(pending)}")
     return content_errors, privilege_errors
-
-
-def verify_restored(database: str, socket_dir: str, manifest_path: Path) -> list[str]:
-    content_errors, privilege_errors = verify_restored_split(database, socket_dir, manifest_path)
-    return content_errors + privilege_errors
-
-
-def check_roles(socket_dir: str) -> list[str]:
-    """Verify the roles created by migrations and deploy/install.sh already exist."""
-    import psycopg
-
-    conninfo = f"postgresql:///postgres?host={socket_dir}"
-    errors: list[str] = []
-    with psycopg.connect(conninfo, autocommit=True) as conn:
-        present = {
-            row[0]
-            for row in conn.execute(
-                "select rolname from pg_roles where rolname = any(%s)", (list(REQUIRED_ROLES),)
-            )
-        }
-        missing = [role for role in REQUIRED_ROLES if role not in present]
-        if missing:
-            errors.append(
-                f"missing database roles ({', '.join(missing)}); run deploy/install.sh first"
-            )
-            return errors
-        for member_role in ("ssc_web", "web_anon"):
-            if not conn.execute(
-                "select pg_has_role('ssc_rest', %s, 'member')", (member_role,)
-            ).fetchone()[0]:
-                errors.append(f"role ssc_rest lacks membership in {member_role}; run deploy/install.sh first")
-        if conn.execute("select pg_has_role('ssc_rest', 'ssc_ax', 'member')").fetchone()[0]:
-            errors.append("role ssc_rest must not be a member of ssc_ax")
-    return errors
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -409,14 +450,12 @@ def main(argv: list[str] | None = None) -> int:
     p_dump.add_argument("--socket", default="/run/postgresql")
     p_dump.add_argument("--dump", required=True, type=Path)
     p_dump.add_argument("--manifest", required=True, type=Path)
+    p_dump.add_argument("--lock-wait-timeout", default="10s")
 
     p_ver = sub.add_parser("verify-restored")
     p_ver.add_argument("--database", required=True)
     p_ver.add_argument("--socket", default="/run/postgresql")
     p_ver.add_argument("--manifest", required=True, type=Path)
-
-    p_roles = sub.add_parser("check-roles")
-    p_roles.add_argument("--socket", default="/run/postgresql")
 
     p_prune = sub.add_parser("prune")
     p_prune.add_argument("--dir", required=True, type=Path)
@@ -428,7 +467,13 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "snapshot-dump":
-        _, counts = snapshot_and_dump(args.database, args.socket, args.dump, args.manifest)
+        _, counts = snapshot_and_dump(
+            args.database,
+            args.socket,
+            args.dump,
+            args.manifest,
+            lock_wait_timeout=args.lock_wait_timeout,
+        )
         summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
         print(f"snapshot-dump ok: {summary}")
         return 0
@@ -441,15 +486,8 @@ def main(argv: list[str] | None = None) -> int:
         if content_errors:
             return 1
         if privilege_errors:
-            return 2
+            return PRIVILEGE_EXIT_CODE
         print(f"verify-restored ok: {args.database}")
-        return 0
-    if args.cmd == "check-roles":
-        errors = check_roles(args.socket)
-        if errors:
-            for err in errors:
-                print(f"restore: {err}", file=sys.stderr)
-            return 1
         return 0
     if args.cmd == "prune":
         removed = prune_backup_dir(args.dir, keep=args.keep, protect=args.protect)
@@ -461,7 +499,7 @@ def main(argv: list[str] | None = None) -> int:
         if dropped:
             print(f"cleaned stale scratch DBs: {', '.join(dropped)}")
         return 0
-    return 2
+    return 1
 
 
 if __name__ == "__main__":

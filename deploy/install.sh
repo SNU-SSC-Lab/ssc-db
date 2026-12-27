@@ -154,5 +154,5 @@ if ! systemctl is-active -q "$BACKUP_TIMER" 2>/dev/null; then
 fi
 
 step "checks"
-.venv/bin/python deploy/verify.py
+.venv/bin/python deploy/verify.py --warn-stale-backup
 echo "installed: PostgreSQL $installed, PostgREST $POSTGREST_VERSION, database $DATABASE"

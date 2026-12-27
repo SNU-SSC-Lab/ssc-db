@@ -6,6 +6,7 @@ After=postgresql.service
 
 [Service]
 Type=oneshot
+TimeoutStartSec=10min
 User=postgres
 Group=postgres
 UMask=0077

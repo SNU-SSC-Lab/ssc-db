@@ -33,6 +33,18 @@ SHA="$DIR/${STEM}.sha256"
 
 (cd "$DIR" && sha256sum -c --quiet "$SHA") || die "checksum mismatch for $BASE"
 
+# Serialize scratch-DB lifecycle across concurrent manual and timer runs so cleanup never drops
+# another active check's freshly created database.
+if [ -n "${SSC_DB_RESTORE_LOCK:-}" ]; then
+  LOCK_FILE="$SSC_DB_RESTORE_LOCK"
+elif [ -d /var/backups/ssc-db/local ] && [ -w /var/backups/ssc-db/local ]; then
+  LOCK_FILE=/var/backups/ssc-db/local/.restore-check.lock
+else
+  LOCK_FILE="$DIR/.restore-check.lock"
+fi
+exec 9>"$LOCK_FILE"
+flock 9
+
 CHECK_DB="ssc_restore_check_$$"
 cleanup() {
   psql -X -q -h "$SOCKET" -d postgres \

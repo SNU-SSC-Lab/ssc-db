@@ -62,10 +62,16 @@ def checks(rest: Rest):
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="verify.py")
-    parser.add_argument(
+    backup_mode = parser.add_mutually_exclusive_group()
+    backup_mode.add_argument(
         "--require-backup",
         action="store_true",
         help="fail if no local backup exists yet (default fails only when existing backups are older than 48h)",
+    )
+    backup_mode.add_argument(
+        "--warn-stale-backup",
+        action="store_true",
+        help="warn instead of failing when backup freshness fails (used by deploy/install.sh)",
     )
     args = parser.parse_args(argv)
 
@@ -85,6 +91,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     if fresh:
         print(f"ok    backup freshness ({msg})")
+    elif args.warn_stale_backup:
+        print(f"WARN  backup freshness: {msg}")
     else:
         failed += 1
         print(f"FAIL  backup freshness: {msg}")

@@ -110,6 +110,13 @@ class RetentionPruningTest(unittest.TestCase):
             stale_tmp = root / ".ssc-db-20261201T030000Z.dump.tmp"
             stale_tmp.write_text("stale", encoding="utf-8")
             os.utime(stale_tmp, (1_000_000, 1_000_000))
+            fresh_stage = root / ".staging-ssc-db-20261216T030000Z.123"
+            fresh_stage.mkdir()
+            (fresh_stage / "in-flight.dump").write_text("x", encoding="utf-8")
+            stale_stage = root / ".staging-ssc-db-20261201T030000Z.123"
+            stale_stage.mkdir()
+            (stale_stage / "old.dump").write_text("x", encoding="utf-8")
+            os.utime(stale_stage, (1_000_000, 1_000_000))
             unrelated = root / "README.local"
             unrelated.write_text("keep", encoding="utf-8")
 
@@ -122,6 +129,8 @@ class RetentionPruningTest(unittest.TestCase):
             self.assertTrue((root / "ssc-db-20261215T030000Z.dump").exists())
             self.assertTrue(fresh_tmp.exists())
             self.assertFalse(stale_tmp.exists())
+            self.assertTrue(fresh_stage.exists())
+            self.assertFalse(stale_stage.exists())
             self.assertTrue(unrelated.exists())
 
     def test_prune_rejects_non_positive_keep(self):
@@ -139,6 +148,13 @@ class RetentionPruningTest(unittest.TestCase):
 
 
 class BackupFreshnessTest(unittest.TestCase):
+    def _write_triplet(self, root: Path, stem: str, mtime: float) -> Path:
+        for ext in (".dump", ".counts", ".sha256"):
+            p = root / f"{stem}{ext}"
+            p.write_bytes(b"x")
+            os.utime(p, (mtime, mtime))
+        return root / f"{stem}.dump"
+
     def test_empty_dir_allowed_by_default_but_fails_when_required(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -151,16 +167,42 @@ class BackupFreshnessTest(unittest.TestCase):
     def test_fresh_and_stale_48h_boundary(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            dump = root / "ssc-db-20261227T030000Z.dump"
-            dump.write_bytes(b"x")
             now = 2_000_000.0
-            os.utime(dump, (now - 47 * 3600, now - 47 * 3600))
+            dump = self._write_triplet(root, "ssc-db-20261227T030000Z", now - 47 * 3600)
             ok, msg = backup_lib.check_backup_freshness(root, max_age_hours=48, now=now)
             self.assertTrue(ok, msg)
             os.utime(dump, (now - 49 * 3600, now - 49 * 3600))
             ok_stale, msg_stale = backup_lib.check_backup_freshness(root, max_age_hours=48, now=now)
             self.assertFalse(ok_stale)
             self.assertIn("48", msg_stale)
+
+    def test_rejects_future_mtime_and_incomplete_or_empty_dumps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = 2_000_000.0
+            # 0-byte dump dated 300 days ahead with no sibling files must fail.
+            bogus = root / "ssc-db-20271023T030000Z.dump"
+            bogus.write_bytes(b"")
+            os.utime(bogus, (now + 300 * 86400, now + 300 * 86400))
+            ok_bogus, msg_bogus = backup_lib.check_backup_freshness(root, require_backup=True, now=now)
+            self.assertFalse(ok_bogus, msg_bogus)
+            ok_bogus_default, _ = backup_lib.check_backup_freshness(root, require_backup=False, now=now)
+            self.assertFalse(ok_bogus_default)
+            bogus.unlink()
+
+            # Complete triplet dated 300 days ahead must fail future-mtime check.
+            self._write_triplet(root, "ssc-db-20271023T030000Z", now + 300 * 86400)
+            ok_future, msg_future = backup_lib.check_backup_freshness(root, require_backup=True, now=now)
+            self.assertFalse(ok_future)
+            self.assertIn("future", msg_future)
+
+        # Small positive clock jitter (2 minutes) within tolerance still passes.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = 2_000_000.0
+            self._write_triplet(root, "ssc-db-20261227T030000Z", now + 120)
+            ok_jitter, msg_jitter = backup_lib.check_backup_freshness(root, require_backup=True, now=now)
+            self.assertTrue(ok_jitter, msg_jitter)
 
 
 if __name__ == "__main__":
