@@ -23,6 +23,7 @@ SECRET_FILE=/etc/ssc-db/postgrest.env
 # This file exists while PostgREST still has to be restarted. It is written before a file that the
 # service uses changes, so a run that dies before the restart leaves the restart to the next run.
 RESTART_PENDING=/etc/ssc-db/restart-pending
+SSHD_RELOAD_PENDING=/etc/ssc-db/sshd-reload-pending
 UNIT=ssc-postgrest.service
 BACKUP_ROOT=/var/backups/ssc-db
 BACKUP_LOCAL=$BACKUP_ROOT/local
@@ -147,18 +148,42 @@ install -d -m 0700 -o postgres -g postgres "$BACKUP_LOCAL" "$BACKUP_LOCAL/failed
 install -d -m 0750 -o postgres -g "$BACKUP_USER" "$BACKUP_EXPORT"
 chown "postgres:$BACKUP_USER" "$BACKUP_EXPORT"
 chmod 2750 "$BACKUP_EXPORT"
-install -d -m 0755 -o root -g root "$AUTH_KEYS_DIR" /etc/ssh/sshd_config.d
-sshd_changed=0
+install -d -m 0755 -o root -g root "$AUTH_KEYS_DIR"
+[ -d /etc/ssh/sshd_config.d ] || install -d -m 0700 -o root -g root /etc/ssh/sshd_config.d
+sshd_prev=""
+sshd_updated=0
+sshd_reload_was_pending=0
+[ -e "$SSHD_RELOAD_PENDING" ] && sshd_reload_was_pending=1
 if ! same_content "deploy/50-ssc-backup.conf" "$BACKUP_SSHD_CONF"; then
+  if [ -f "$BACKUP_SSHD_CONF" ]; then
+    sshd_prev="$work/50-ssc-backup.conf.prev"
+    cp -p "$BACKUP_SSHD_CONF" "$sshd_prev"
+  fi
+  touch "$SSHD_RELOAD_PENDING"
   install -m 0644 -o root -g root "deploy/50-ssc-backup.conf" "$BACKUP_SSHD_CONF"
-  sshd_changed=1
+  sshd_updated=1
 fi
 if command -v sshd >/dev/null 2>&1; then
-  if systemctl is-active -q sshd 2>/dev/null; then
-    sshd -t || die "sshd -t failed after installing $BACKUP_SSHD_CONF"
-    [ "$sshd_changed" = 0 ] || systemctl reload sshd
-  elif compgen -G '/etc/ssh/ssh_host_*_key' >/dev/null; then
-    sshd -t || die "sshd -t failed after installing $BACKUP_SSHD_CONF"
+  sshd_can_test=0
+  if systemctl is-active -q sshd 2>/dev/null || compgen -G '/etc/ssh/ssh_host_*_key' >/dev/null; then
+    sshd_can_test=1
+  fi
+  if [ "$sshd_can_test" = 1 ]; then
+    if ! sshd -t; then
+      if [ "$sshd_updated" = 1 ]; then
+        if [ -n "$sshd_prev" ]; then
+          cp -p "$sshd_prev" "$BACKUP_SSHD_CONF"
+        else
+          rm -f "$BACKUP_SSHD_CONF"
+        fi
+        [ "$sshd_reload_was_pending" = 1 ] || rm -f "$SSHD_RELOAD_PENDING"
+      fi
+      die "sshd -t failed after installing $BACKUP_SSHD_CONF; reverted config"
+    fi
+  fi
+  if systemctl is-active -q sshd 2>/dev/null && [ -e "$SSHD_RELOAD_PENDING" ]; then
+    systemctl reload sshd
+    rm -f "$SSHD_RELOAD_PENDING"
   fi
 fi
 backup_reload=0

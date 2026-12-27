@@ -54,12 +54,22 @@ trap cleanup EXIT
 
 export_encrypted_copy() {
   # Without a recipient certificate, leave export/ empty (never place plaintext in export/).
-  [ -e "$RECIPIENT_CERT" ] || return 0
-  [ -r "$RECIPIENT_CERT" ] && [ -s "$RECIPIENT_CERT" ] \
-    || die "backup recipient certificate unreadable or empty: $RECIPIENT_CERT"
-  openssl x509 -in "$RECIPIENT_CERT" -noout >/dev/null 2>&1 \
-    || die "invalid backup recipient certificate: $RECIPIENT_CERT"
-  [ -d "$EXPORT_DIR" ] || die "export directory missing: $EXPORT_DIR"
+  if [ ! -e "$RECIPIENT_CERT" ]; then
+    printf 'backup: no recipient cert at %s; skipping encrypted export\n' "$RECIPIENT_CERT"
+    return 0
+  fi
+  if [ ! -r "$RECIPIENT_CERT" ] || [ ! -s "$RECIPIENT_CERT" ]; then
+    printf 'backup: backup recipient certificate unreadable or empty: %s\n' "$RECIPIENT_CERT" >&2
+    return 1
+  fi
+  if ! openssl x509 -in "$RECIPIENT_CERT" -noout >/dev/null 2>&1; then
+    printf 'backup: invalid backup recipient certificate: %s\n' "$RECIPIENT_CERT" >&2
+    return 1
+  fi
+  if [ ! -d "$EXPORT_DIR" ]; then
+    printf 'backup: export directory missing: %s\n' "$EXPORT_DIR" >&2
+    return 1
+  fi
 
   # Create temporary files directly inside EXPORT_DIR so setgid (2750) sets group ssc-backup.
   exp_tmp_cms="$EXPORT_DIR/.${stem}.dump.cms.$$.tmp"
@@ -68,16 +78,16 @@ export_encrypted_copy() {
   openssl cms -encrypt -binary -aes-256-gcm -outform DER \
     -in "$LOCAL_DIR/${stem}.dump" \
     -out "$exp_tmp_cms" \
-    "$RECIPIENT_CERT"
-  chmod 0640 "$exp_tmp_cms"
+    "$RECIPIENT_CERT" || return 1
+  chmod 0640 "$exp_tmp_cms" || return 1
 
   exp_digest=$(sha256sum "$exp_tmp_cms" | awk '{print $1}')
   printf '%s  %s.dump.cms\n' "$exp_digest" "$stem" > "$exp_tmp_sha"
-  chmod 0640 "$exp_tmp_sha"
+  chmod 0640 "$exp_tmp_sha" || return 1
 
-  mv "$exp_tmp_cms" "$EXPORT_DIR/${stem}.dump.cms"
+  mv "$exp_tmp_cms" "$EXPORT_DIR/${stem}.dump.cms" || return 1
   exp_tmp_cms=""
-  mv "$exp_tmp_sha" "$EXPORT_DIR/${stem}.dump.cms.sha256"
+  mv "$exp_tmp_sha" "$EXPORT_DIR/${stem}.dump.cms.sha256" || return 1
   exp_tmp_sha=""
 }
 
@@ -103,7 +113,9 @@ if [ "$check_rc" -eq "$PRIV_EXIT" ]; then
   mv "$stage_dump" "$LOCAL_DIR/${stem}.dump"
   mv "$stage_counts" "$LOCAL_DIR/${stem}.counts"
   mv "$stage_sha" "$LOCAL_DIR/${stem}.sha256"
-  export_encrypted_copy
+  if ! export_encrypted_copy; then
+    printf 'backup: encrypted export also failed for %s (preserving exit code %s)\n' "$stem" "$PRIV_EXIT" >&2
+  fi
   printf 'backup: privilege invariant check failed for %s; dump preserved in %s and prior dumps untouched\n' \
     "$stem" "$LOCAL_DIR" >&2
   exit "$PRIV_EXIT"
@@ -118,9 +130,8 @@ mv "$stage_dump" "$LOCAL_DIR/${stem}.dump"
 mv "$stage_counts" "$LOCAL_DIR/${stem}.counts"
 mv "$stage_sha" "$LOCAL_DIR/${stem}.sha256"
 
-export_encrypted_copy
-
 "$PYTHON" "$ROOT/deploy/backup_lib.py" prune --dir "$LOCAL_DIR" --keep "$KEEP" --protect "$stem"
+export_encrypted_copy || exit 1
 if [ -e "$RECIPIENT_CERT" ] && [ -d "$EXPORT_DIR" ]; then
   "$PYTHON" "$ROOT/deploy/backup_lib.py" prune-export --dir "$EXPORT_DIR" --keep "$KEEP" --protect "$stem"
 fi

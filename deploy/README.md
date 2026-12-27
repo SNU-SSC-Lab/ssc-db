@@ -76,7 +76,7 @@ sudo -u postgres bash /opt/ssc-db/deploy/restore-check.sh /var/backups/ssc-db/lo
 `/etc/ssc-db/backup-recipient.crt` (`0644 root:root`, 공개 인증서만 배치, 개인키는 이 기계에 두지 않음)가 있으면 `deploy/backup.sh`는 내용 검사를 통과한 덤프를 `/var/backups/ssc-db/export/` 안에서 직접 임시 파일로 인증 암호화(`openssl cms -encrypt -binary -aes-256-gcm -outform DER`)하고 `0640` 권한으로 `ssc-db-YYYYMMDDTHHMMSSZ.dump.cms`와 `.dump.cms.sha256`(마지막)을 원자적으로 배치한다. 공개 인증서가 없으면 `export/`를 비워 평문 반출을 막는다.
 
 - `export/`는 `2750 postgres:ssc-backup` setgid이므로 `postgres`가 `ssc-backup` 그룹에 들지 않아도 새 파일이 그룹 `ssc-backup`을 물려받는다.
-- `50-ssc-backup.conf`는 `ssc-backup` 계정을 `/var/backups/ssc-db` chroot 안의 `internal-sftp -R`(읽기 전용)로 제한해 `/export/` 조회·다운로드만 허용하고 `/local/`, 쓰기, 삭제, 셸, 포트 포워딩을 모두 거절한다.
+- `50-ssc-backup.conf`는 `ssc-backup` 계정을 `/var/backups/ssc-db` chroot 안의 `internal-sftp -R`(읽기 전용, `DisableForwarding yes`)로 제한해 `/export/` 조회·다운로드만 허용하고 `/local/`, 쓰기, 삭제, 셸, 모든 포트·소켓 포워딩을 거절한다.
 
 ## 재해 복구 (`deploy/restore.sh`)
 
@@ -91,11 +91,14 @@ sudo -u postgres bash /opt/ssc-db/deploy/restore-check.sh /var/backups/ssc-db/lo
 # 로컬 평문 덤프로 복구
 sudo bash /opt/ssc-db/deploy/restore.sh /var/backups/ssc-db/local/ssc-db-YYYYMMDDTHHMMSSZ.dump --replace
 
-# 오프라인 개인키·인증서로 암호문을 복호화해 평문 파일이나 개인키를 디스크에 남기지 않고 바로 복구
-set -o pipefail
+# 오프라인 개인키·인증서가 있는 관리자 기계에서 복호화(OpenSSL 3.5.7 이상 필수, CVE-2026-34182 수정 포함)
+# 복호화가 성공으로 끝난 뒤 평문 SHA-256을 계산해 SSH 표준 입력으로 DB 기계에 보낸다(개인키는 DB 기계에 두지 않음).
+# restore.sh - 는 --sha256 없이는 실행을 거절하며, /run/ssc-db/ 아래 0600 tmpfs 임시 파일로 받아 해시를 대조한 뒤 지운다.
 openssl cms -decrypt -binary -inform DER -recip backup-recipient.crt -inkey backup-recipient.key \
-  -in ssc-db-YYYYMMDDTHHMMSSZ.dump.cms \
-  | sudo bash /opt/ssc-db/deploy/restore.sh - --replace
+  -in ssc-db-YYYYMMDDTHHMMSSZ.dump.cms -out plain.dump \
+  && sha=$(sha256sum plain.dump | awk '{print $1}') \
+  && ssh <ssh host> "sudo bash /opt/ssc-db/deploy/restore.sh - --sha256 $sha --replace" < plain.dump
+rm -f plain.dump
 
 # 교체 뒤 보존된 ssc_old_<시각>으로 되돌리기 (예: ssc_old_20261227t030000z)
 sudo systemctl stop ssc-postgrest
