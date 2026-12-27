@@ -1,0 +1,18 @@
+[Unit]
+Description=Daily backup and restore-check for the SSC club record database
+Documentation=https://github.com/SNU-SSC-Lab/ssc-db
+Requires=postgresql.service
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=postgres
+Group=postgres
+UMask=0077
+ExecStart=/usr/bin/bash /opt/ssc-db/deploy/backup.sh
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/backups/ssc-db

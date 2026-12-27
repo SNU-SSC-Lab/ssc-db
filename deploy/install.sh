@@ -24,6 +24,10 @@ SECRET_FILE=/etc/ssc-db/postgrest.env
 # service uses changes, so a run that dies before the restart leaves the restart to the next run.
 RESTART_PENDING=/etc/ssc-db/restart-pending
 UNIT=ssc-postgrest.service
+BACKUP_ROOT=/var/backups/ssc-db
+BACKUP_LOCAL=$BACKUP_ROOT/local
+BACKUP_SERVICE=ssc-db-backup.service
+BACKUP_TIMER=ssc-db-backup.timer
 PYTHON=/usr/bin/python3.12
 UV=/usr/local/bin/uv
 POSTGREST=/usr/local/bin/postgrest
@@ -130,6 +134,24 @@ else
   systemctl reload "$UNIT"
 fi
 rm -f "$RESTART_PENDING"
+
+step "backup"
+install -d -m 0755 -o root -g root "$BACKUP_ROOT"
+install -d -m 0700 -o postgres -g postgres "$BACKUP_LOCAL"
+backup_reload=0
+for unit in "$BACKUP_SERVICE" "$BACKUP_TIMER"; do
+  if ! same_content "deploy/$unit" "/etc/systemd/system/$unit"; then
+    install -m 0644 "deploy/$unit" "/etc/systemd/system/$unit"
+    backup_reload=1
+  fi
+done
+[ "$backup_reload" = 0 ] || systemctl daemon-reload
+if ! systemctl is-enabled -q "$BACKUP_TIMER" 2>/dev/null; then
+  systemctl enable -q "$BACKUP_TIMER"
+fi
+if ! systemctl is-active -q "$BACKUP_TIMER" 2>/dev/null; then
+  systemctl start "$BACKUP_TIMER"
+fi
 
 step "checks"
 .venv/bin/python deploy/verify.py
