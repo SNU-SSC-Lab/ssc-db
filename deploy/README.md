@@ -94,6 +94,7 @@ sudo bash /opt/ssc-db/deploy/restore.sh /var/backups/ssc-db/local/ssc-db-YYYYMMD
 # 오프라인 개인키·인증서가 있는 관리자 기계에서 복호화(OpenSSL 3.5.7 이상 필수, CVE-2026-34182 수정 포함)
 # 복호화가 성공으로 끝난 뒤 평문 SHA-256을 계산해 SSH 표준 입력으로 DB 기계에 보낸다(개인키는 DB 기계에 두지 않음).
 # restore.sh - 는 --sha256 없이는 실행을 거절하며, /run/ssc-db/ 아래 0600 tmpfs 임시 파일로 받아 해시를 대조한 뒤 지운다.
+umask 077
 openssl cms -decrypt -binary -inform DER -recip backup-recipient.crt -inkey backup-recipient.key \
   -in ssc-db-YYYYMMDDTHHMMSSZ.dump.cms -out plain.dump \
   && sha=$(sha256sum plain.dump | awk '{print $1}') \

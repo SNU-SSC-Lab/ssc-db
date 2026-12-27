@@ -81,8 +81,9 @@ export_encrypted_copy() {
     "$RECIPIENT_CERT" || return 1
   chmod 0640 "$exp_tmp_cms" || return 1
 
-  exp_digest=$(sha256sum "$exp_tmp_cms" | awk '{print $1}')
-  printf '%s  %s.dump.cms\n' "$exp_digest" "$stem" > "$exp_tmp_sha"
+  exp_digest=$(sha256sum "$exp_tmp_cms" | awk '{print $1}') || return 1
+  [[ "$exp_digest" =~ ^[0-9a-fA-F]{64}$ ]] || return 1
+  printf '%s  %s.dump.cms\n' "$exp_digest" "$stem" > "$exp_tmp_sha" || return 1
   chmod 0640 "$exp_tmp_sha" || return 1
 
   mv "$exp_tmp_cms" "$EXPORT_DIR/${stem}.dump.cms" || return 1

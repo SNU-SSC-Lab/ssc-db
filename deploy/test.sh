@@ -691,6 +691,32 @@ in_box bash -c "cd /var/backups/ssc-db/export && sha256sum -c --quiet '$(basenam
   || fail "export .sha256 check failed"
 if in_box grep -a -q 'export.one@example.com' "$latest_cms"; then fail "plaintext email found in encrypted export!"; fi
 
+# Injected sha256sum failure inside export_encrypted_copy must fail backup.sh and leave no new export or .tmp files.
+docker exec -i "$BOX" bash -c 'mkdir -p /tmp/bad-exp-sha && cat > /tmp/bad-exp-sha/sha256sum && chmod 0755 /tmp/bad-exp-sha/sha256sum' <<'EOF'
+#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    *.dump.cms.*.tmp)
+      echo "injected export sha256sum failure" >&2
+      exit 1
+      ;;
+  esac
+done
+exec /usr/bin/sha256sum "$@"
+EOF
+exp_before_sha_fail=$(in_box bash -c 'ls -1 /var/backups/ssc-db/export/ssc-db-*.dump.cms | wc -l')
+if in_box runuser -u postgres -- env PATH=/tmp/bad-exp-sha:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin bash "$SRC/deploy/backup.sh" >/dev/null 2>&1; then
+  in_box rm -rf /tmp/bad-exp-sha
+  fail "backup.sh exited 0 despite export sha256sum failure"
+fi
+in_box rm -rf /tmp/bad-exp-sha
+[ "$(in_box bash -c 'ls -1 /var/backups/ssc-db/export/ssc-db-*.dump.cms | wc -l')" = "$exp_before_sha_fail" ] \
+  || fail "failed export sha256sum left a new .dump.cms in export/"
+[ "$(in_box bash -c 'ls -1 /var/backups/ssc-db/export/ssc-db-*.dump.cms.sha256 | wc -l')" = "$exp_before_sha_fail" ] \
+  || fail "failed export sha256sum left a new .sha256 in export/"
+[ -z "$(in_box bash -c 'ls -1a /var/backups/ssc-db/export/.*.tmp 2>/dev/null || true')" ] \
+  || fail "failed export sha256sum left .tmp files in export/"
+
 # Privilege-only failure (exit 20) still writes encrypted export without pruning existing exports.
 in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc -c "grant execute on function ssc.web_logout(bytea) to public"
 exp_before=$(in_box bash -c 'ls -1 /var/backups/ssc-db/export/ssc-db-*.dump.cms | wc -l')
@@ -769,7 +795,7 @@ in_box mv /tmp/good-50-ssc-backup.conf "$SRC/deploy/50-ssc-backup.conf"
 in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "install.sh failed after restoring valid 50-ssc-backup.conf"
 [ "$(in_box stat -c '%a %U:%G' /etc/ssh/sshd_config.d)" = "$sshd_d_mode_before" ] || fail "install.sh changed /etc/ssh/sshd_config.d mode"
 sshd_effective=$(in_box sshd -T -C user=ssc-backup)
-for want in "disableforwarding yes" "permittty no" "passwordauthentication no" "chrootdirectory /var/backups/ssc-db" "forcecommand internal-sftp -R"; do
+for want in "disableforwarding yes" "allowagentforwarding no" "x11forwarding no" "permittty no" "passwordauthentication no" "chrootdirectory /var/backups/ssc-db" "forcecommand internal-sftp -R"; do
   printf '%s\n' "$sshd_effective" | grep -qx "$want" || fail "sshd -T missing '$want' for ssc-backup"
 done
 

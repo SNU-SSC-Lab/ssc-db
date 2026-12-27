@@ -177,8 +177,9 @@ if command -v sshd >/dev/null 2>&1; then
           rm -f "$BACKUP_SSHD_CONF"
         fi
         [ "$sshd_reload_was_pending" = 1 ] || rm -f "$SSHD_RELOAD_PENDING"
+        die "sshd -t failed after installing $BACKUP_SSHD_CONF; reverted config"
       fi
-      die "sshd -t failed after installing $BACKUP_SSHD_CONF; reverted config"
+      die "sshd -t failed (existing sshd config invalid; $BACKUP_SSHD_CONF was not changed)"
     fi
   fi
   if systemctl is-active -q sshd 2>/dev/null && [ -e "$SSHD_RELOAD_PENDING" ]; then
