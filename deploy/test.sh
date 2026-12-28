@@ -290,7 +290,7 @@ arg = {"p_token_hash": "\\x" + tok_seed}
 for fn in CONTRACT["ssc_web"]:
     st, body = rpc(front, fn, web, {}, headers=hdr)
     assert isinstance(body, dict) and body.get("code") == "PGRST202", f"allowlisted RPC {fn} did not reach PostgREST: {(st, body)}"
-for blocked in ("ax_members", "ax_reserve", "tcad_sync", "tcad_machines", "_session_member"):
+for blocked in ("ax_members", "ax_reserve", "ax_equipment_events", "tcad_sync", "tcad_machines", "_session_member"):
     st, body = rpc(front, blocked, web, {}, headers=hdr)
     assert st == 404 and not isinstance(body, dict), f"non-allowlisted RPC {blocked} was not blocked by nginx: {(st, body)}"
 
@@ -1600,7 +1600,7 @@ if in_box env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" set U0MEM01 --ac
 fi
 
 docker exec -i "$BOX" "$SRC/.venv/bin/python" - <<'PY'
-import base64, hashlib, json, re, sys, urllib.request
+import base64, datetime, hashlib, json, re, sys, urllib.request, uuid
 from pathlib import Path
 sys.path.insert(0, "/opt/ssc-db")
 from ssc_db.rest import token
@@ -1651,7 +1651,34 @@ st, body = call_nginx("/rpc/web_login", {
     "p_ttl": "7 days",
 })
 assert st == 200 and body == "ok", f"imported member web_login failed: {st} {body!r}"
+
+# The ten functions of the FPGA boards (SPEC-0005) answer the site.
+member_id = next(r["member_id"] for r in rows if r["email"] == "mem.one@example.com")
+
+
+def boards(name, expected, who=mem_hash, **arguments):
+    st, body = call_nginx(f"/rpc/{name}", {"p_token_hash": who, **arguments})
+    assert (st, body["result"]) == (200, expected), f"{name}: {st} {body!r}"
+    return body
+
+
+boards("op_equipment_set_locker", "updated", tok_hash, p_locker="main", p_location="a shelf", p_passcode="synthetic-locker-code")
+today = datetime.date.fromisoformat(boards("web_equipment", "ok", p_from="2026-01-01", p_to="2026-01-01")["today"])
+first, second, days = {"p_id": str(uuid.uuid4())}, {"p_id": str(uuid.uuid4())}, {"p_starts_on": str(today), "p_ends_on": str(today)}
+boards("web_equipment_reserve", "booked", **first, **days, p_item=1)
+page = boards("web_equipment", "ok", p_from=str(today), p_to=str(today))
+assert len(page["items"]) == 10 and page["my_reservations"][0]["locker"]["passcode"] == "synthetic-locker-code", page
+boards("web_equipment_pickup", "picked_up", **first)
+boards("web_equipment_extend", "extended", **first, p_ends_on=str(today + datetime.timedelta(1)))
+boards("web_equipment_return", "returned", **first, p_has_cable=True, p_usable=True, p_note=None)
+boards("web_equipment_cancel", "already_picked_up", **first)
+boards("op_equipment_reserve", "booked", tok_hash, **second, **days, p_member_id=member_id, p_item=2, p_reason="a second board")
+boards("op_equipment_resolve", "resolved", tok_hash, **second, p_action="cancel", p_has_cable=None, p_reason="not needed")
+boards("op_equipment_update_item", "updated", tok_hash, p_item=2, p_condition="broken", p_has_cable=True, p_note="no power", p_asset_code=None)
 PY
+if in_box bash -c 'grep -rqs synthetic-locker-code /var/log/nginx /var/lib/pgsql/data/log || journalctl --no-pager | grep -q synthetic-locker-code'; then
+  fail "the code of the locker is in a log"
+fi
 
 # Deactivating U0MEM01 via members.sh set must delete their active session and clear account cleanly with --account none.
 in_box env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" set U0MEM01 --active no --account none >/dev/null \
