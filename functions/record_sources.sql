@@ -27,6 +27,10 @@ declare
   v_ended_on date := p_source #>> '{team,ended_on}';
   v_generation int := p_source ->> 'generation';
 begin
+  -- Without a team the source is for every member, so half a team must not pass for none.
+  if jsonb_typeof(p_source -> 'team') <> 'null' and v_team is null then
+    raise exception 'a team has a name' using errcode = '22023';
+  end if;
   if v_ended_on > ssc._today() or v_ended_on is not null and p_source ->> 'kind' <> 'import' then
     raise exception 'this source cannot end a team on that day' using errcode = '22023';
   end if;
@@ -82,7 +86,8 @@ exception when data_exception or integrity_constraint_violation then
 end $$;
 
 -- Ends a night. Either p_seen lists every source_id that the source has, or p_problem says why nobody knows.
--- With a problem no record is called gone. p_people are the Slack IDs in the channel. Those of no member are dropped.
+-- With a problem no record is called gone. p_people are the Slack IDs in the channel, so only a channel has them.
+-- Those of no member are dropped.
 -- Result: 'ok' with the number of records that went and came back | 'not_found' | 'bad_request'.
 create or replace function ssc.ax_close_source(p_source text, p_seen text[] default null, p_problem text default null,
                                                p_people text[] default null)
@@ -90,22 +95,23 @@ returns jsonb
 language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$
 declare
-  v_team text;
+  v_source ssc.sources;
   v_counts jsonb;
 begin
-  if num_nonnulls(p_seen, p_problem) <> 1 then
-    return ssc._answer('bad_request');
-  end if;
   perform ssc._lock_records();
-  update ssc.sources set problem = p_problem, read_at = case when p_problem is null then now() else read_at end
-   where name = p_source returning team into v_team;
+  select * into v_source from ssc.sources where name = p_source;
   if not found then
     return ssc._answer('not_found');
   end if;
-  if v_team is not null and p_people is not null then
-    delete from ssc.team_members where team = v_team;
+  if num_nonnulls(p_seen, p_problem) <> 1 or p_people is not null and v_source.kind <> 'slack' then
+    return ssc._answer('bad_request');
+  end if;
+  update ssc.sources set problem = p_problem, read_at = case when p_problem is null then now() else read_at end
+   where name = p_source;
+  if p_people is not null then
+    delete from ssc.team_members where team = v_source.team;
     insert into ssc.team_members (team, member_id)
-    select v_team, id from ssc.members where slack_user_id = any(p_people);
+    select v_source.team, id from ssc.members where slack_user_id = any(p_people);
   end if;
   with changed as (
     update ssc.records set gone_at = case when source_id = any(p_seen) then null else now() end
@@ -116,7 +122,7 @@ begin
   return ssc._answer('ok', v_counts);
 end $$;
 
--- Takes an import out again, as if it had never come. What an owner withdrew stays withdrawn.
+-- Takes an import out again. What an owner withdrew stays withdrawn, and its team stays with the day it ended.
 -- Result: 'dropped' with the number of records and files | 'not_import' | 'forbidden' | 'not_found'.
 create or replace function ssc.ax_drop_source(p_source text, p_linux_account text)
 returns jsonb

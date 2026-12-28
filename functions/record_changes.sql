@@ -98,6 +98,9 @@ begin
   if num_nonnulls(p_sha256, p_line) > 1 then
     raise exception 'a file or a line, not both' using errcode = '22023';
   end if;
+  if p_line !~ '\S' then
+    raise exception 'a blank line cannot be withdrawn' using errcode = '22023';
+  end if;
   if v_reason is null then
     return ssc._answer('reason_required');
   end if;

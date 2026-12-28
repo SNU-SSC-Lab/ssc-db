@@ -29,6 +29,9 @@ class ReadingTest(RecordsTest):
         page, chat = self.assert_saved("sessions", record("s")), self.assert_saved("chat", day("2026-11-20"))
         self.assertEqual([member for member in EVERYBODY if self.sees(member, page)], list(EVERYBODY))
         self.assertEqual([member for member in EVERYBODY if self.sees(member, chat)], [TEAMMATE, OWNER, ADMIN])
+        for member, kinds in ((MEMBER, ["session"]), (TEAMMATE, ["chat", "session"])):
+            answer = self.page(member)
+            self.assertEqual((answer["kinds"], answer["total"]), (kinds, len(kinds)), "a kind or a number tells it too")
         self.assertEqual(self.end_team(self.one("select ssc._today()")), {"result": "updated", "removed": 0})
         self.assertEqual([member for member in EVERYBODY if self.sees(member, chat)], list(EVERYBODY))
         self.assertEqual(self.end_team(None)["result"], "updated")
@@ -68,6 +71,7 @@ class ReadingTest(RecordsTest):
 
     def test_an_image_is_shown_as_its_view(self):                                              # 05
         self.open()
+        first = True
         files = [pdf("slides"), photo("party", "small", caption="We"), pdf("raw", media_type="image/heic"),
                  pdf("film", sha256=None, bytes=9_000, problem="too_big")]
         event = self.assert_saved("sessions", record("s", files=files))
@@ -78,6 +82,12 @@ class ReadingTest(RecordsTest):
                                  "media_type": "image/webp", "can_open": True})
         self.assertEqual((slides["sha256"], slides["bytes"], slides["can_open"]), (sha("slides"), 10, True))
         self.assertFalse(raw["can_open"])
+        for media_type in ("application/octet-stream", "image/jpeg", "application/octet-stream"):
+            self.save("sessions", record("s", files=[pdf("late", media_type=media_type)]))
+            self.owner.execute("update ssc.files set stored_at = now()")
+            self.assertEqual(self.look(MEMBER, event)["files"][0]["can_open"], media_type != "image/jpeg" and first,
+                             "what was once called an image is not opened without a view")
+            first = False
         files[2]["view"] = {"sha256": sha("raw small"), "bytes": 5}
         self.assertEqual(self.save("sessions", record("s", files=files))["wanted"], [sha("raw small")])
         self.assertEqual(self.look(MEMBER, event)["files"][2]["sha256"], sha("raw small"))
@@ -204,6 +214,7 @@ class WithdrawingTest(RecordsTest):
         self.assertEqual(self.withdraw(page, sha256=sha("notes")), {"result": "not_found"})
         self.assertEqual(self.withdraw(999), {"result": "not_found"})
         self.assertEqual(self.withdraw(page, sha256=sha("slides"), line="one", expect=400)["code"], "22023")
+        self.assertEqual(self.withdraw(page, line=" ", expect=400)["code"], "22023", "a blank line is not the record")
         self.assertEqual(self.withdraw(page, member=MEMBER, expect=403)["code"], "42501")
         self.assertEqual(self.sees(MEMBER, page), True)
         self.withdraw(page, sha256=sha("slides"))

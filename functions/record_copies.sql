@@ -31,12 +31,16 @@ as $$
   )
   select exists (select from texts where text ~ any (array[
            '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}',                                 -- an email
-           '(^|\D)(0|\+?82[-. ]?0?)(1[016789][-. ]?|(2|[3-6]\d|70)[-. )]+)\d{3,4}[-. ]?\d{4}(\D|$)',  -- a phone number
-           '\m(xox[a-z]|xapp|tskey|glpat)-\w',                                              -- known tokens
-           '\m(gh[opsur]|ntn)_[A-Za-z0-9]{16}|\mgithub_pat_\w|\msecret_[A-Za-z0-9]{40}',
-           '\msk-[\w-]{20}|\mAKIA[A-Z0-9]{16}|\mAIza[\w-]{30}|\meyJ[\w-]{10,}\.[\w-]{10}',
+           -- Known tokens. A Korean letter may stand before one, and \m would call it a part of the word.
+           '(?<![A-Za-z0-9])((xox[a-z]|xapp|tskey|glpat)-\w|(gh[opsur]|ntn)_[A-Za-z0-9]{16}|github_pat_\w)',
+           '(?<![A-Za-z0-9])(secret_[A-Za-z0-9]{40}|sk-[\w-]{20}|AKIA[A-Z0-9]{16}|AIza[\w-]{30})',
+           '(?<![A-Za-z0-9])eyJ[\w-]{10,}\.[\w-]{10}',
            '-----BEGIN [A-Z ]*PRIVATE KEY',
-           '<@']))                                                                          -- a person in Slack
+           '<@'])                                                                           -- a person in Slack
+         -- A phone number, but not a run of zeros and ones or the decimals of a number.
+         or regexp_replace(text, '(?<!\d)[01]{8,}(?!\d)', '', 'g') ~ (
+           '(?<!\d)(?<!\d\.)(0|\+?82[-–. ]{0,3}0?)(1[016789][-–. )]{0,3}|(2|[3-6]\d|70)[-–. )]{1,3})'
+           '\d{3,4}[-–. ]{0,3}\d{4}(?!\d)'))
       or exists (select from fields where text ~* '^[0-9a-f]{8}-?([0-9a-f]{4}-?){3}[0-9a-f]{12}$')  -- one in Notion
 $$;
 
@@ -87,7 +91,8 @@ as $$
 $$;
 
 -- Puts the given files in the place of those that the record had. Of a file that the database knows, the hash is
--- enough. An image whose view was withdrawn comes withdrawn.
+-- enough. An image whose view was withdrawn comes withdrawn. What was once called an image stays one, because only
+-- an image is kept from being opened without a view.
 create or replace function ssc._write_files(p_record bigint, p_files jsonb)
 returns void
 language plpgsql volatile
@@ -101,7 +106,9 @@ begin
   select distinct on (g.sha256) g.sha256, g.bytes, g.media_type, v.sha256, v.withdrawn_at
     from ssc._given_files(p_files) g left join ssc.files v on v.sha256 = g.view ->> 'sha256'
    where g.sha256 is not null and g.bytes is not null
-  on conflict (sha256) do update set view_sha256 = excluded.view_sha256, withdrawn_at = excluded.withdrawn_at
+  on conflict (sha256) do update
+     set view_sha256 = excluded.view_sha256, withdrawn_at = excluded.withdrawn_at,
+         media_type = case when files.media_type like 'image/%' then files.media_type else excluded.media_type end
    where files.view_sha256 is null and files.withdrawn_at is null;
   delete from ssc.record_files where record_id = p_record;
   insert into ssc.record_files (record_id, position, key, name, caption, sha256, bytes, problem)
@@ -160,7 +167,7 @@ begin
   on conflict (source_id) do update
      set source = excluded.source, kind = excluded.kind, title = excluded.title, happened_on = excluded.happened_on,
          division = excluded.division, fields = excluded.fields, related = excluded.related, body = excluded.body,
-         url = excluded.url, edited_at = excluded.edited_at, copied_at = now()
+         url = excluded.url, edited_at = excluded.edited_at, copied_at = now(), gone_at = null
   returning id into p_id;
   perform ssc._write_files(p_id, p_given -> 'files');
   p_result := case when ssc._forget_empty_day(p_id) then 'removed'

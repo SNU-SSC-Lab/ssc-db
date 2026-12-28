@@ -18,9 +18,13 @@ PART = "select ssc.ax_save_file_part(%s, 1, 2, 'x') ->> 'result'"
 # Put together here, so that no scanner takes them for real ones.
 PERSONAL = ("someone@example.com", "010-1234-5678", "01012345678", "+82 10 1234 5678", "02-880-1234", "(031) 123-4567",
             "xoxb" + "-synthetic", "ghp_" + "a1" * 18, "sk-" + "a1b2" * 8, "AKIA" + "A1B2" * 4,
-            "eyJ" + "a1b2" * 4 + "." + "a1b2" * 4, "-----BEGIN " + "PRIVATE KEY-----", "<@U0SYNTH01> hi")
+            "eyJ" + "a1b2" * 4 + "." + "a1b2" * 4, "-----BEGIN " + "PRIVATE KEY-----", "<@U0SYNTH01> hi",
+            "010 - 1234 - 5678", "(010) 1234-5678", "010\u20131234\u20135678")
+# A letter of Korean may stand right before a token or a number.
+PERSONAL += tuple("토큰은" + text for text in PERSONAL)
 HARMLESS = ("2026-11-20 21:03", "0.18 um, 1.8 V@25C", "1,234,567", "a <- b", "task-management-system-for-everyone",
-            "https://example.com/a?b=c", "12345678901234", "3.3V@100MHz", "참여자2: 0101 1100", sha("file"))
+            "https://example.com/a?b=c", "12345678901234", "3.3V@100MHz", "참여자2: 0101 1100", sha("file"),
+            "입력 0111111111 출력 01000001", "0.02 1000 2000", "desk-1234567890123456789012")
 
 
 class CopyingTest(RecordsTest):
@@ -165,6 +169,9 @@ class CopyingTest(RecordsTest):
                 ("bad_request", "x", "notion", {"title": None}), ("bad_request", "x", "notion", {"generation": 7}),
                 ("bad_request", "x", "slack", {"team": {"name": "A", "ended_on": "2026-11-20"}}),
                 ("bad_request", "x", "import", {"team": {"name": "A", "ended_on": "2999-01-01"}}),
+                # Without a team a source is for everybody, so half a team must not pass for none.
+                *(("bad_request", "x", "import", {"team": team})
+                  for team in ("A", {}, [], {"nam": "A"}, {"name": None}, {"name": " "}, {"ended_on": None})),
                 ("ok", "chat", "slack", {"team": {"name": "A"}}), ("bad_request", "x", "slack", {"team": {"name": "A"}})):
             with self.subTest(name=name, kind=kind, changed=changed):
                 self.assertEqual(self.open(name, kind, **changed)["result"], result)
@@ -194,6 +201,9 @@ class CopyingTest(RecordsTest):
         self.assertEqual(self.one("select problem from ssc.sources"), "timeout")
         self.assertEqual(self.close("sessions", ["s", "t"]), {"result": "ok", "gone": 0, "back": 1})
         self.assertFalse(self.look(MEMBER, page)["gone"])
+        self.close("sessions", ["t"])
+        self.assertEqual(self.save("sessions", record("s"))["result"], "unchanged")
+        self.assertFalse(self.look(MEMBER, page)["gone"], "a record that is saved is there")
         self.assertEqual(self.close("nowhere"), {"result": "not_found"})
         for seen, problem in ((None, None), ([], "timeout")):
             self.assertEqual(self.close("sessions", p_seen=seen, p_problem=problem), {"result": "bad_request"})
@@ -206,6 +216,9 @@ class CopyingTest(RecordsTest):
         self.assertTrue(self.sees(TEAMMATE, chat), "a night that did not read the channel changes nothing")
         self.assertEqual(self.close("chat", p_seen=None, p_problem="timeout", people=[MEMBER, 77])["result"], "ok")
         self.assertEqual((self.sees(MEMBER, chat), self.sees(TEAMMATE, chat)), (True, False))
+        self.open("batch", "import", team={"name": "A"})
+        self.assertEqual(self.close("batch", people=[TEAMMATE]), {"result": "bad_request"})
+        self.assertFalse(self.sees(TEAMMATE, chat), "only the channel says who is in the team")
 
     def test_a_dropped_import_comes_again_as_before(self):                                     # 24
         self.open()

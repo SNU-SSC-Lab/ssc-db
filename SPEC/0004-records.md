@@ -19,11 +19,11 @@
 
 ## 규칙
 
-1. **누가 보는지는 `_can_read` 하나가 정한다.** 읽는 함수 넷이 모두 `_readable_records`를 지나고, 이 함수가 출처마다 `_can_read`를 묻는다. 출처에 팀이 없거나 팀의 끝난 날이 오늘이거나 지났으면 활성 부원 모두가 본다. 끝난 날이 비어 있으면 그 팀과 owner 이상만 본다.
+1. **누가 보는지는 `_can_read` 하나가 정한다.** 읽는 함수 넷이 모두 `_readable_records`를 지나고, 이 함수가 출처마다 `_can_read`를 묻는다. 출처에 팀이 없거나 팀의 끝난 날이 오늘이거나 지났으면 활성 부원 모두가 본다. 그래서 이름이 없는 `team`은 없는 것으로 읽지 않고 `bad_request`로 거절한다. 끝난 날이 비어 있으면 그 팀과 owner 이상만 본다.
 2. **Slack에서 물으면 활성 부원 모두가 볼 수 있는 기록만 나온다.** 묻는 사람이 owner여도 같다. 봇의 답은 채널에 있는 모두가 읽기 때문이다.
 3. **볼 수 없는 기록과 없는 기록은 같은 답 `not_found`다.** 이어진 기록도 볼 수 있는 것만 이름이 나온다.
 4. **끝난 날 뒤의 대화는 저장하지 않는다.** 끝난 날을 정하거나 출처를 끝난 팀에 묶으면 그 뒤의 하루치를 그 자리에서 지운다. 글과 파일이 모두 없는 하루치도 지운다.
-5. **내린 것은 다시 들어오지 않는다.** 기록과 줄은 원본의 ID로, 파일은 내용의 해시로 막는다. 묶음을 통째로 뺐다가 다시 넣어도 그대로다. 줄은 앞뒤 빈칸을 뺀 글로 견주고 해시만 남긴다. 사진을 내리면 줄인 사진이 같은 다른 사진도 함께 내린다.
+5. **내린 것은 다시 들어오지 않는다.** 기록과 줄은 원본의 ID로, 파일은 내용의 해시로 막는다. 묶음을 통째로 뺐다가 같은 `source_id`로 다시 넣어도 그대로다. 줄은 앞뒤 빈칸을 뺀 글로 견주고 해시만 남긴다. 사진을 내리면 줄인 사진이 같은 다른 사진도 함께 내린다.
 6. **목록을 받지 못한 밤에는 "사라졌다"는 표시를 하지 않는다.** `ax_close_source`가 목록과 문제 가운데 하나만 받는다.
 7. **팀은 그 Slack 채널에 지금 있는 사람이다.** 그래서 팀이 없는 `slack` 출처와 한 팀의 두 번째 `slack` 출처는 `bad_request`다. 명단에 없는 Slack ID는 저장하지 않는다.
 8. **쓰는 함수는 한 번에 하나씩 돈다.** 모두 `_lock_records`를 먼저 부른다. 파일의 조각만 그 파일의 행을 잠근다.
@@ -34,7 +34,7 @@
 
 - 표는 `generations`, `teams`, `team_members`, `sources`, `records`, `files`, `record_files`, `file_parts`, `withdrawals`, `record_events`다. 모두 RLS를 켜고 정책은 두지 않는다. 어떤 역할에도 표 권한을 주지 않는다.
 - `withdrawals`는 내린 기록과 내린 줄이다. 기록의 행이 지워져도 남는다. 내린 파일은 `files.withdrawn_at`에 적는다.
-- `files`의 행은 사본의 목록이다. 줄인 사진도 파일이라 자기 행이 있고, 원본의 `view_sha256`이 그것을 가리킨다. `stored_at`은 디스크에 놓인 때다. 이 문서의 함수는 `stored_at`을 바꾸지 않고, 쓰는 기록이 없어진 파일의 행도 지우지 않는다. 디스크를 맡은 스크립트가 한다.
+- `files`의 행은 사본의 목록이다. 줄인 사진도 파일이라 자기 행이 있고, 원본의 `view_sha256`이 그것을 가리킨다. `stored_at`은 디스크에 놓인 때다. 이 문서의 함수는 `stored_at`을 바꾸지 않고, 쓰는 기록이 없어진 파일의 행도 지우지 않는다. 디스크를 맡은 스크립트가 한다. **`withdrawn_at`이 있는 행은 그 스크립트도 지우지 않는다.** 내린 파일을 막는 것이 이 행뿐이다.
 - `file_parts`는 디스크로 가는 길에 있는 조각이다. 조각의 크기를 더한 값이 `files.bytes`에 닿으면 다 온 것이다.
 - `record_events`에는 내린 것, 끝난 날, 통째로 뺀 출처를 한 줄씩 넣는다. 글의 내용은 적지 않는다.
 
@@ -74,7 +74,7 @@
 | 무엇 | 모양 |
 | --- | --- |
 | 이메일 | `글자@글자.영문 두 자 이상`. `git@` 뒤에 주소가 오는 것도 걸린다 |
-| 전화번호 | `010`, `011`, `016`부터 `019`로 시작하는 번호. 칸은 `-`, `.`, 빈칸이거나 없다. 지역 번호와 `070`은 칸이 있을 때만. `+82`로 시작해도 같다 |
+| 전화번호 | `010`, `011`, `016`부터 `019`로 시작하는 번호. 사이에 `-`, `–`, `.`, 빈칸이 세 개까지 있거나 없다. 앞자리는 괄호에 들어 있어도 된다. 지역 번호와 `070`은 사이가 있을 때만. `+82`로 시작해도 같다. 여덟 자리가 넘는 0과 1만의 줄, 소수점 뒤의 숫자는 번호로 보지 않는다 |
 | 토큰 | Slack, GitHub, GitLab, Notion, AWS, Google, Tailscale의 앞머리, `sk-`로 시작하는 열쇠, JWT, 개인키의 첫 줄 |
 | Slack 사용자 표시 | `<@` |
 | Notion 사용자 ID | `fields`의 값 전체가 UUID 모양일 때. 줄표가 없어도 같다 |
@@ -97,14 +97,14 @@
 | `op_withdraw` | `(p_token_hash bytea, p_record bigint, p_sha256 text, p_line text, p_reason text)` | `withdrawn`, `already`, `reason_required`, `not_found` |
 | `op_end_team` | `(p_token_hash bytea, p_team text, p_ended_on date)` | `updated`(`removed`는 지운 하루치의 수), `unchanged`, `in_future`, `not_found` |
 
-- **`ax_open_source`.** `p_source`는 `{"name", "kind", "title", "generation", "team": {"name", "ended_on"}}`이다. `kind`는 `notion`, `slack`, `import`다. `generation`과 `team`은 비어도 된다. `import`는 admin 이상의 서버 계정이 필요하다. `ended_on`은 `import`만 보낼 수 있고, 팀이 처음 생길 때만 쓰인다. `ok`의 `records`는 `source_id`, `edited_at`, `copied_at`, `complete`, `files`(`key`, `sha256`)다. `complete`가 거짓이면 아직 오지 않은 파일이나 `unreadable`인 파일이 있으므로 다시 읽는다. `withdrawn`은 내린 기록의 `source_id`이고 읽지 않아도 된다.
+- **`ax_open_source`.** `p_source`는 `{"name", "kind", "title", "generation", "team": {"name", "ended_on"}}`이다. `kind`는 `notion`, `slack`, `import`다. `generation`과 `team`은 비어도 된다. `import`는 admin 이상의 서버 계정이 필요하다. `ended_on`은 `import`만 보낼 수 있고, 팀이 처음 생길 때만 쓰인다. `ok`의 `records`는 `source_id`, `edited_at`, `copied_at`, `complete`, `files`(`key`, `sha256`)다. `complete`가 거짓이면 아직 오지 않은 파일이나 `unreadable`인 파일이 있으므로 다시 읽는다. `withdrawn`은 내린 기록의 `source_id`이고 읽지 않아도 된다. 출처의 이름은 바꿀 수 없다. 같은 채널을 다른 이름으로 열면 한 팀의 두 번째 채널이라서 `bad_request`다.
 - **`ax_save_record`.** `p_participants`는 `{"<출처와 사람을 해시한 64자>": 번호}`다. 이미 아는 짝을 다시 보내도 된다. 번호가 이미 다른 사람의 것이거나 그 사람의 번호가 다르면 `bad_request`다. 거절된 기록과 함께 온 번호는 저장되지 않는다. `wanted`는 아직 오지 않은 파일과 줄인 사진의 해시다.
 - **`ax_save_file_part`.** 조각 번호는 1부터 센다. 조각은 8 MB까지다. 조각이 다 온 뒤에 다시 보내면 `not_wanted`다.
-- **`ax_close_source`.** `p_seen`은 이번에 본 모든 `source_id`이고 `p_problem`은 다 읽지 못한 이유다. 하나만 보낸다. `p_people`은 채널에 있는 사람의 Slack ID다. 비우면 팀을 그대로 둔다.
+- **`ax_close_source`.** `p_seen`은 이번에 본 모든 `source_id`이고 `p_problem`은 다 읽지 못한 이유다. 하나만 보낸다. `p_people`은 채널에 있는 사람의 Slack ID다. `slack` 출처만 보낼 수 있다. 비우면 팀을 그대로 둔다.
 - **`ax_find_records`와 `ax_read_record`.** `p_place`가 `pc`면 `p_asker`는 서버 계정이고 `slack`이면 Slack ID다. 찾은 기록에는 말의 앞뒤 300자가 `excerpt`로 온다. 읽은 본문은 2만 자까지이고 더 있으면 `cut`이 참이다. `files`는 이름만 온다.
 - **`web_records`.** `p_generation`을 비우면 지금 기수다. `kinds`는 그 기수에서 이 부원이 볼 수 있는 기록의 종류다. `copied_at`은 밤에 복사하는 출처를 마지막으로 끝까지 읽은 때다. `teams`는 owner 이상에게만 온다.
-- **`web_record`의 `files`.** `name`, `caption`, `problem`, `sha256`, `bytes`, `media_type`, `can_open`이다. 사진이면 `sha256`, `bytes`, `media_type`이 줄인 사진의 것이고, 사진 원본의 해시는 나오지 않는다. `can_open`이 참일 때만 주소를 만든다. `gone`이면 원본이 없다는 뜻이고 `url`이 빈다.
-- **`op_withdraw`.** 다섯 인자를 모두 보낸다. `p_sha256`은 `web_record`가 준 해시, `p_line`은 본문의 한 줄이다. 둘 다 비우면 기록 전체를 내린다. 둘 다 있으면 `22023`이다. 되돌리는 함수는 없다.
+- **`web_record`의 `files`.** `name`, `caption`, `problem`, `sha256`, `bytes`, `media_type`, `can_open`이다. 사진이면 `sha256`, `bytes`, `media_type`이 줄인 사진의 것이다. 줄인 사진이 없는 그림은 원본의 해시가 나오지만 `can_open`이 거짓이다. 내릴 때 쓰라고 준다. 한 번 그림으로 온 파일은 나중에 다른 `media_type`으로 와도 그림이다. `can_open`이 참일 때만 주소를 만든다. `gone`이면 원본이 없다는 뜻이고 `url`이 빈다.
+- **`op_withdraw`.** 다섯 인자를 모두 보낸다. `p_sha256`은 `web_record`가 준 해시, `p_line`은 본문의 한 줄이다. 둘 다 비우면 기록 전체를 내린다. 둘 다 있거나 `p_line`이 빈칸뿐이면 `22023`이다. 되돌리는 함수는 없다.
 - **`op_end_team`.** 날짜를 비우면 다시 닫는다. 지운 하루치 가운데 Slack이 더는 보여 주지 않는 날은 다시 복사되지 않는다.
 
 ## 수락 기준
@@ -134,9 +134,9 @@
 | 19 | 파일을 조각으로 보낸다. 아는 파일을 해시만으로 다시 붙인다 | 다 올 때까지 `wanted`에 있다. 다 오면 `complete`가 참이다 |
 | 20 | 번호나 크기가 틀린 조각, 아무도 찾지 않는 파일을 보낸다 | `bad_request`, `not_wanted`다 |
 | 21 | 출처를 여러 모양으로 연다. 부원과 owner가 묶음을 연다 | 표의 답과 같다. 끝난 날은 새 팀을 만드는 묶음에서만 받는다 |
-| 22 | 목록에 없는 기록이 있다. 다시 나타난다. 문제만 적어 닫는다 | 표시가 붙고 떨어진다. 문제만 적으면 표시가 늘지 않는다 |
+| 22 | 목록에 없는 기록이 있다. 다시 나타나거나 다시 저장된다. 문제만 적어 닫는다 | 표시가 붙고 떨어진다. 문제만 적으면 표시가 늘지 않는다 |
 | 23 | 채널의 사람이 바뀐다 | 팀이 바로 바뀐다. 사람을 보내지 않으면 그대로다 |
-| 24 | 묶음을 통째로 빼고 다시 넣는다 | 처음과 같다. 다른 출처가 쓰는 파일은 남는다. 내린 것은 내린 그대로다. owner는 뺄 수 없다 |
+| 24 | 묶음을 통째로 빼고 다시 넣는다 | 기록이 처음과 같다. 팀과 그 끝난 날은 뺄 때도 남으므로, 끝난 날을 고치려면 `op_end_team`을 쓴다. 다른 출처가 쓰는 파일은 남는다. 내린 것은 내린 그대로다. owner는 뺄 수 없다 |
 | 25 | 팀을 끝내거나 줄이나 파일을 내리는 동안 저장이 겹친다 | 뒤의 것이 기다렸다가 새 규칙을 따른다. 잠금을 뺀 복사본에서는 끝난 날 뒤의 하루치가 저장된다 |
 | 26 | 무작위 1,000걸음마다 한 사람이 모두 찾고 읽는다 | 느린 기준 구현과 언제나 같다 |
 | 27 | 기록 5,000건(한 건 4 KB)과 파일 10,000줄이 있다 | DB 안의 실행 시간 p95가 `web_records`와 `web_record` 100 ms, `ax_find_records`와 `ax_read_record` 200 ms, `ax_save_record` 20 ms, 8 MB 조각 1초 이하다 |

@@ -99,6 +99,7 @@ class Rules:
         if before and before[0] != source and {KINDS[before[0]], KINDS[source]} != {"notion"}:
             return "bad_request"
         self.records[name] = {**given, "source": source}
+        self.gone.discard(name)
         if given["kind"] == "chat" and not self.body(given) and not given["files"]:
             self.forget(name)
             return "removed"
@@ -107,6 +108,8 @@ class Rules:
     def close(self, source: str, seen: list[str] | None, people: set[int] | None) -> dict:
         if source not in self.sources:
             return {"result": "not_found"}
+        if people is not None and KINDS[source] != "slack":
+            return {"result": "bad_request"}
         team = self.sources[source].team
         if team and people is not None:
             self.teams[team].people = people
