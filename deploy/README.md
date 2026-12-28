@@ -65,7 +65,7 @@ sudo bash /opt/ssc-db/deploy/rotate-jwt.sh add --out-key-file /root/new-jwt.b64
 sudo bash /opt/ssc-db/deploy/rotate-jwt.sh prune --keep k2
 ```
 
-## PostgreSQL TLS 1.3 원격 접근과 첫 운영진 등록
+## PostgreSQL TLS 1.3 원격 접근과 부원 명단 관리
 
 기본 설치(`deploy/install.sh`)는 PostgreSQL을 로컬 유닉스 소켓으로만 열어 둔다. 사설망에서 `ax-server`(`ssc_ax_app` → `ssc_ax`)나 TCAD 에이전트(`ssc_tcad_app` → `ssc_tcad`)가 `5432`로 붙을 때만 아래 스크립트로 명시된 인터페이스와 클라이언트 `/32` IP만 연다.
 
@@ -79,10 +79,17 @@ sudo bash /opt/ssc-db/deploy/set-pg-access.sh \
   --ax-listen-ip <DB_AX_IP> --ax-client-ip <AX_CLIENT_IP> --ax-password-out /root/ax-app.pw \
   --tcad-listen-ip <DB_TCAD_IP> --tcad-client-ip <TCAD_CLIENT_IP> --tcad-password-out /root/tcad-app.pw
 
-# 3. 빈 DB에서 유닉스 소켓 peer 인증으로 첫 운영진 등록·승격 (재실행 멱등, 중복 member_events 없음)
-sudo bash /opt/ssc-db/deploy/bootstrap-operator.sh U0OP01 operator@example.com "Operator" --linux-account ssc01
+# 3. 유닉스 소켓 peer 인증으로 부원 명단 관리 (명단 파일은 Git에 넣지 않음; 개인정보는 표준 입력으로만 전달)
+#    TSV 열: slack_user_id<TAB>email<TAB>display_name[<TAB>linux_account[<TAB>role]]
+sudo bash /opt/ssc-db/deploy/members.sh import --plan < roster.tsv
+sudo bash /opt/ssc-db/deploy/members.sh import < roster.tsv
+sudo bash /opt/ssc-db/deploy/members.sh list              # 이름·역할·서버 계정·활성·Google 연결
+sudo bash /opt/ssc-db/deploy/members.sh list --full       # 이메일·Slack ID 포함
+sudo bash /opt/ssc-db/deploy/members.sh set U0MEM01 --account ssc02 --role member --active yes
 ```
 
+- `members.sh import`는 단일 트랜잭션으로 동작하며 한 줄이라도 틀리면 아무것도 바꾸지 않고 줄 번호와 이유만 출력한다(줄 내용·이메일·이름 미출력). 같은 파일을 두 번 넣으면 두 번째는 모두 `unchanged`이고, 파일에 없는 부원은 건드리지 않는다. 운영자가 0명인 DB에는 운영자가 없는 명단을 넣을 수 없다.
+- `members.sh set`은 `op_update_member`와 같은 규칙을 따른다(마지막 활성 운영자 보호, 서버 계정 중복 거절, 비활성화 시 `ssc.sessions` 삭제, `member_events`에 `cli:<실행한 Linux 계정>` 기록).
 - `set-pg-access.sh`는 `conf.d/ssc-pg-access.conf` (`ssl = on`, `ssl_min_protocol_version = 'TLSv1.3'`, `password_encryption = 'scram-sha-256'`), 역할별 `/32` `hostssl`만 허용하고 나머지 TCP를 전부 `reject`하는 `pg_hba.conf`, `/etc/sysctl.d/60-ssc-db-nonlocal-bind.conf` (`net.ipv4.ip_nonlocal_bind = 1`)을 선언적으로 관리한다. 부팅 시 사설망 주소가 아직 없어도 PostgreSQL이 정상 기동하고, 주소가 붙는 순간 재시작 없이 원격 TLS 연결을 받는다.
 - 같은 플래그로 다시 실행하면 비밀번호를 바꾸지 않고 PostgreSQL도 재시작하지 않는다. 재시작·리로드·TLS 1.3 핸드셰이크에 실패하면 이전 설정으로 자동 되돌린다.
 - `ssc_ax_app`과 `ssc_tcad_app`은 각각 `ssc_ax`와 `ssc_tcad`의 `LOGIN INHERIT` 멤버이며 직접 표·함수 권한을 가지지 않는다. `deploy/backup_lib.py`의 권한 불변식과 `tests/test_contract.py`가 이를 유지한다.

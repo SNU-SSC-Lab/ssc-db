@@ -1,20 +1,15 @@
-"""Pure helpers for DE-P1b PostgreSQL TLS 1.3 access control and initial operator bootstrap.
+"""Pure helpers for DE-P1b PostgreSQL TLS 1.3 access control.
 
 Pure functions handle IPv4 validation, postgresql.conf/pg_hba.conf/sysctl rendering,
-login-role allowlist validation, and bootstrap argument validation without requiring Docker,
-systemd, or PostgreSQL.
+and login-role allowlist validation without requiring Docker, systemd, or PostgreSQL.
 """
 import argparse
 import ipaddress
-import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-SLACK_USER_ID_RE = re.compile(r"^[UW][A-Z0-9]{2,}$")
-LINUX_ACCOUNT_RE = re.compile(r"^ssc[0-9]{2}$")
-EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 ALLOWED_LOGIN_ROLES: dict[str, str] = {
     "ssc_ax_app": "ssc_ax",
     "ssc_tcad_app": "ssc_tcad",
@@ -166,30 +161,6 @@ def render_nonlocal_bind_sysctl() -> str:
     )
 
 
-def validate_bootstrap_args(
-    slack_user_id: str,
-    email: str,
-    display_name: str,
-    linux_account: str | None = None,
-) -> tuple[str, str, str, str | None]:
-    """Validate and normalize bootstrap-operator arguments against schema 0001 constraints."""
-    sid = (slack_user_id or "").strip()
-    if not SLACK_USER_ID_RE.match(sid):
-        raise ValueError(f"invalid slack_user_id {slack_user_id!r}: must match {SLACK_USER_ID_RE.pattern}")
-    norm_email = (email or "").strip().lower()
-    if not EMAIL_RE.match(norm_email) or len(norm_email) > 254:
-        raise ValueError(f"invalid email {email!r}")
-    norm_name = (display_name or "").strip()
-    if not norm_name or len(norm_name) > 200:
-        raise ValueError("display_name must be 1..200 characters")
-    norm_acct: str | None = None
-    if linux_account is not None and linux_account.strip():
-        norm_acct = linux_account.strip().lower()
-        if not LINUX_ACCOUNT_RE.match(norm_acct):
-            raise ValueError(f"invalid linux_account {linux_account!r}: must match {LINUX_ACCOUNT_RE.pattern}")
-    return sid, norm_email, norm_name, norm_acct
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="entrance_lib.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -212,14 +183,6 @@ def main(argv: list[str] | None = None) -> int:
     p_role.add_argument("--login-role", required=True)
     p_role.add_argument("--group-role", required=True)
     p_role.add_argument("--set-password-stdin", action="store_true")
-
-    p_boot = sub.add_parser("bootstrap-operator")
-    p_boot.add_argument("--socket", default="/run/postgresql")
-    p_boot.add_argument("--database", default="ssc")
-    p_boot.add_argument("--slack-user-id", required=True)
-    p_boot.add_argument("--email", required=True)
-    p_boot.add_argument("--display-name", required=True)
-    p_boot.add_argument("--linux-account", default=None)
 
     args = parser.parse_args(argv)
     try:
@@ -280,59 +243,6 @@ def main(argv: list[str] | None = None) -> int:
             except psycopg.Error as exc:
                 raise ValueError(f"database error: {exc}") from exc
             return 0
-
-        if args.cmd == "bootstrap-operator":
-            import psycopg
-
-            sid, mail, name, acct = validate_bootstrap_args(
-                args.slack_user_id, args.email, args.display_name, args.linux_account
-            )
-            conninfo = f"postgresql:///{args.database}?host={args.socket}"
-            try:
-                with psycopg.connect(conninfo, autocommit=False) as conn:
-                    reg = conn.execute(
-                        "select ssc.ax_register_member(%s, %s, %s, 'bootstrap')",
-                        (sid, mail, name),
-                    ).fetchone()[0]
-                    if reg == "email_taken":
-                        conn.rollback()
-                        raise ValueError(f"email {mail!r} already belongs to another member")
-                    row = conn.execute(
-                        "select id, role::text, linux_account, active from ssc.members "
-                        "where slack_user_id = %s for update",
-                        (sid,),
-                    ).fetchone()
-                    if row is None:
-                        conn.rollback()
-                        raise ValueError(f"registered member {sid} not found")
-                    mid, cur_role, cur_acct, cur_active = row
-                    if acct is not None and conn.execute(
-                        "select 1 from ssc.members where linux_account = %s and id <> %s",
-                        (acct, mid),
-                    ).fetchone():
-                        conn.rollback()
-                        raise ValueError(f"linux_account {acct!r} is already assigned to another member")
-                    new_acct = acct if acct is not None else cur_acct
-                    if cur_role == "operator" and cur_active and cur_acct == new_acct:
-                        conn.commit()
-                        print(f"unchanged ({reg}, member_id={mid})")
-                        return 0
-                    conn.execute(
-                        "update ssc.members set role = 'operator', active = true, linux_account = %s, "
-                        "updated_at = now(), updated_by = 'bootstrap' where id = %s",
-                        (new_acct, mid),
-                    )
-                    conn.execute(
-                        "insert into ssc.member_events (member_id, actor, action, detail) "
-                        "values (%s, 'bootstrap', 'promoted_operator', "
-                        "jsonb_build_object('role', 'operator', 'linux_account', %s::text))",
-                        (mid, new_acct),
-                    )
-                    conn.commit()
-                    print(f"bootstrapped ({reg}, member_id={mid}, role=operator)")
-                    return 0
-            except psycopg.Error as exc:
-                raise ValueError(f"database error: {exc}") from exc
     except (ValueError, OSError) as exc:
         print(f"entrance_lib: {exc}", file=sys.stderr)
         return 1

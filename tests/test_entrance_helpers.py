@@ -113,30 +113,5 @@ class PgAccessRenderingTest(unittest.TestCase):
             self.assertEqual(rc, 1)
 
 
-class BootstrapValidationTest(unittest.TestCase):
-    def test_normalizes_valid_arguments(self):
-        self.assertEqual(
-            entrance_lib.validate_bootstrap_args("U0OP01", "  Op@Example.COM ", " Admin User ", "SSC01"),
-            ("U0OP01", "op@example.com", "Admin User", "ssc01"),
-        )
-        self.assertEqual(
-            entrance_lib.validate_bootstrap_args("U0OP01", "op@example.com", "Admin", None),
-            ("U0OP01", "op@example.com", "Admin", None),
-        )
-
-    def test_rejects_bad_slack_id_email_name_or_linux_account(self):
-        bad_cases = [
-            ("bad-id", "op@example.com", "Admin", None),
-            ("U0OP01", "not-an-email", "Admin", None),
-            ("U0OP01", "op@example.com", "   ", None),
-            ("U0OP01", "op@example.com", "Admin", "root"),
-            ("U0OP01", "op@example.com", "Admin", "ssc1"),
-        ]
-        for args in bad_cases:
-            with self.subTest(args=args):
-                with self.assertRaises(ValueError):
-                    entrance_lib.validate_bootstrap_args(*args)
-
-
 if __name__ == "__main__":
     unittest.main()
