@@ -24,6 +24,8 @@ MIGRATION_NAME_RE = re.compile(r"^\d{4}_.+\.sql$")
 REQUIRED_ROLES = ("ssc_web", "ssc_ax", "ssc_tcad", "web_anon", "ssc_rest")
 PRIVILEGE_EXIT_CODE = 20
 MAX_FUTURE_SKEW_SECONDS = 300
+# Files on their way to the disk. A dump leaves its rows out, and after a restoration those files are wanted again.
+PARTS_TABLE = "ssc.file_parts"
 
 TABLE_GRANTS_SQL = """
     select c.relname, coalesce(nullif(a.grantee, 0)::regrole::text, 'public'), a.privilege_type
@@ -378,7 +380,7 @@ def snapshot_and_dump(
     lock_wait_timeout: str = "10s",
     on_snapshot: Callable[[str], None] | None = None,
 ) -> tuple[list[str], dict[str, int]]:
-    """Export one REPEATABLE READ snapshot, record counts + migrations, and pg_dump that snapshot."""
+    """Export one REPEATABLE READ snapshot, record counts + migrations, and pg_dump it without PARTS_TABLE."""
     import psycopg
 
     conninfo = f"postgresql:///{database}?host={socket_dir}"
@@ -387,6 +389,8 @@ def snapshot_and_dump(
         snap = conn.execute("select pg_export_snapshot()").fetchone()[0]
         migrations = query_migrations(conn)
         counts = query_table_counts(conn)
+        if PARTS_TABLE in counts:
+            counts[PARTS_TABLE] = 0
         if on_snapshot is not None:
             on_snapshot(snap)
         subprocess.run(
@@ -395,6 +399,7 @@ def snapshot_and_dump(
                 "--format=custom",
                 f"--lock-wait-timeout={lock_wait_timeout}",
                 f"--snapshot={snap}",
+                f"--exclude-table-data={PARTS_TABLE}",
                 f"--file={dump_path}",
                 f"--host={socket_dir}",
                 database,
@@ -663,142 +668,155 @@ def verify_sshd_backup_effective(conf_path: Path, *, user: str = "ssc-backup") -
     return check_sshd_backup_effective(conf_text, proc.stdout)
 
 
-def main(argv: list[str] | None = None) -> int:
+# The commands of this file. Each takes its arguments and returns the exit code.
+
+
+def _print_errors(label: str, errors: list[str]) -> None:
+    for err in errors:
+        print(f"{label}: {err}", file=sys.stderr)
+
+
+def _snapshot_dump(args: argparse.Namespace) -> int:
+    _, counts = snapshot_and_dump(
+        args.database, args.socket, args.dump, args.manifest, lock_wait_timeout=args.lock_wait_timeout
+    )
+    summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    print(f"snapshot-dump ok: {summary}")
+    return 0
+
+
+def _verify_restored(args: argparse.Namespace) -> int:
+    content_errors, privilege_errors = verify_restored_split(
+        args.database, args.socket, args.manifest, port=args.port
+    )
+    _print_errors("FAIL(content)", content_errors)
+    _print_errors("FAIL(privileges)", privilege_errors)
+    if content_errors:
+        return 1
+    if privilege_errors:
+        return PRIVILEGE_EXIT_CODE
+    print(f"verify-restored ok: {args.database}")
+    return 0
+
+
+def _check_roles(args: argparse.Namespace) -> int:
+    errors = check_roles(args.socket, port=args.port)
+    _print_errors("restore", errors)
+    return 1 if errors else 0
+
+
+def _verify_staging(args: argparse.Namespace) -> int:
+    manifest_text: str | None = None
+    if args.manifest == "-":
+        manifest_text = sys.stdin.read()
+    elif args.manifest is not None:
+        manifest_text = Path(args.manifest).read_text(encoding="utf-8")
+    errors, _, notes = verify_staging_pre_migrate(
+        args.database, args.socket, args.migrations_dir, port=args.port, manifest_text=manifest_text
+    )
+    for note in notes:
+        print(note)
+    if errors:
+        _print_errors("restore: FAIL", errors)
+        return 1
+    print(f"verify-staging ok: {args.database}")
+    return 0
+
+
+def _verify_privileges(args: argparse.Namespace) -> int:
+    errors = verify_staging_privileges(args.database, args.socket, port=args.port)
+    if errors:
+        _print_errors("restore: FAIL(privileges)", errors)
+        return PRIVILEGE_EXIT_CODE
+    print(f"verify-privileges ok: {args.database}")
+    return 0
+
+
+def _prune(args: argparse.Namespace) -> int:
+    removed = prune_backup_dir(args.dir, keep=args.keep, protect=args.protect)
+    if removed:
+        print(f"pruned: {', '.join(removed)}")
+    return 0
+
+
+def _prune_export(args: argparse.Namespace) -> int:
+    removed = prune_export_dir(args.dir, keep=args.keep, protect=args.protect)
+    if removed:
+        print(f"pruned exports: {', '.join(removed)}")
+    return 0
+
+
+def _cleanup_stale_check_dbs(args: argparse.Namespace) -> int:
+    dropped = cleanup_stale_check_dbs(args.socket)
+    if dropped:
+        print(f"cleaned stale scratch DBs: {', '.join(dropped)}")
+    return 0
+
+
+def _check_sshd_effective(args: argparse.Namespace) -> int:
+    errors = verify_sshd_backup_effective(args.conf, user=args.user)
+    if errors:
+        _print_errors("FAIL(sshd)", errors)
+        return 1
+    print("check-sshd-effective ok")
+    return 0
+
+
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="backup_lib.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_dump = sub.add_parser("snapshot-dump")
-    p_dump.add_argument("--database", default="ssc")
-    p_dump.add_argument("--socket", default="/run/postgresql")
-    p_dump.add_argument("--dump", required=True, type=Path)
-    p_dump.add_argument("--manifest", required=True, type=Path)
-    p_dump.add_argument("--lock-wait-timeout", default="10s")
+    def command(name: str, run: Callable[[argparse.Namespace], int]) -> argparse.ArgumentParser:
+        added = sub.add_parser(name)
+        added.set_defaults(run=run)
+        return added
 
-    p_ver = sub.add_parser("verify-restored")
-    p_ver.add_argument("--database", required=True)
-    p_ver.add_argument("--socket", default="/run/postgresql")
-    p_ver.add_argument("--port", type=int, default=5432)
-    p_ver.add_argument("--manifest", required=True, type=Path)
+    def add_server(to: argparse.ArgumentParser) -> None:
+        to.add_argument("--socket", default="/run/postgresql")
+        to.add_argument("--port", type=int, default=5432)
 
-    p_roles = sub.add_parser("check-roles")
-    p_roles.add_argument("--socket", default="/run/postgresql")
-    p_roles.add_argument("--port", type=int, default=5432)
+    def add_retention(to: argparse.ArgumentParser) -> None:
+        to.add_argument("--dir", required=True, type=Path)
+        to.add_argument("--keep", type=int, default=14)
+        to.add_argument("--protect", default=None)
 
-    p_stage = sub.add_parser("verify-staging")
-    p_stage.add_argument("--database", required=True)
-    p_stage.add_argument("--socket", default="/run/postgresql")
-    p_stage.add_argument("--port", type=int, default=5432)
-    p_stage.add_argument("--migrations-dir", required=True, type=Path)
-    p_stage.add_argument("--manifest", default=None)
+    dump = command("snapshot-dump", _snapshot_dump)
+    dump.add_argument("--database", default="ssc")
+    dump.add_argument("--socket", default="/run/postgresql")
+    dump.add_argument("--dump", required=True, type=Path)
+    dump.add_argument("--manifest", required=True, type=Path)
+    dump.add_argument("--lock-wait-timeout", default="10s")
 
-    p_priv = sub.add_parser("verify-privileges")
-    p_priv.add_argument("--database", required=True)
-    p_priv.add_argument("--socket", default="/run/postgresql")
-    p_priv.add_argument("--port", type=int, default=5432)
+    restored = command("verify-restored", _verify_restored)
+    restored.add_argument("--database", required=True)
+    add_server(restored)
+    restored.add_argument("--manifest", required=True, type=Path)
 
-    p_prune = sub.add_parser("prune")
-    p_prune.add_argument("--dir", required=True, type=Path)
-    p_prune.add_argument("--keep", type=int, default=14)
-    p_prune.add_argument("--protect", default=None)
+    add_server(command("check-roles", _check_roles))
 
-    p_prune_exp = sub.add_parser("prune-export")
-    p_prune_exp.add_argument("--dir", required=True, type=Path)
-    p_prune_exp.add_argument("--keep", type=int, default=14)
-    p_prune_exp.add_argument("--protect", default=None)
+    staging = command("verify-staging", _verify_staging)
+    staging.add_argument("--database", required=True)
+    add_server(staging)
+    staging.add_argument("--migrations-dir", required=True, type=Path)
+    staging.add_argument("--manifest", default=None)
 
-    p_clean = sub.add_parser("cleanup-stale-check-dbs")
-    p_clean.add_argument("--socket", default="/run/postgresql")
+    privileges = command("verify-privileges", _verify_privileges)
+    privileges.add_argument("--database", required=True)
+    add_server(privileges)
 
-    p_sshd = sub.add_parser("check-sshd-effective")
-    p_sshd.add_argument("--conf", required=True, type=Path)
-    p_sshd.add_argument("--user", default="ssc-backup")
+    add_retention(command("prune", _prune))
+    add_retention(command("prune-export", _prune_export))
+    command("cleanup-stale-check-dbs", _cleanup_stale_check_dbs).add_argument("--socket", default="/run/postgresql")
 
-    args = parser.parse_args(argv)
-    if args.cmd == "snapshot-dump":
-        _, counts = snapshot_and_dump(
-            args.database,
-            args.socket,
-            args.dump,
-            args.manifest,
-            lock_wait_timeout=args.lock_wait_timeout,
-        )
-        summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
-        print(f"snapshot-dump ok: {summary}")
-        return 0
-    if args.cmd == "verify-restored":
-        content_errors, privilege_errors = verify_restored_split(
-            args.database, args.socket, args.manifest, port=args.port
-        )
-        for err in content_errors:
-            print(f"FAIL(content): {err}", file=sys.stderr)
-        for err in privilege_errors:
-            print(f"FAIL(privileges): {err}", file=sys.stderr)
-        if content_errors:
-            return 1
-        if privilege_errors:
-            return PRIVILEGE_EXIT_CODE
-        print(f"verify-restored ok: {args.database}")
-        return 0
-    if args.cmd == "check-roles":
-        errors = check_roles(args.socket, port=args.port)
-        if errors:
-            for err in errors:
-                print(f"restore: {err}", file=sys.stderr)
-            return 1
-        return 0
-    if args.cmd == "verify-staging":
-        manifest_text: str | None = None
-        if args.manifest == "-":
-            manifest_text = sys.stdin.read()
-        elif args.manifest is not None:
-            manifest_text = Path(args.manifest).read_text(encoding="utf-8")
-        errors, _, notes = verify_staging_pre_migrate(
-            args.database,
-            args.socket,
-            args.migrations_dir,
-            port=args.port,
-            manifest_text=manifest_text,
-        )
-        for note in notes:
-            print(note)
-        if errors:
-            for err in errors:
-                print(f"restore: FAIL: {err}", file=sys.stderr)
-            return 1
-        print(f"verify-staging ok: {args.database}")
-        return 0
-    if args.cmd == "verify-privileges":
-        errors = verify_staging_privileges(args.database, args.socket, port=args.port)
-        if errors:
-            for err in errors:
-                print(f"restore: FAIL(privileges): {err}", file=sys.stderr)
-            return PRIVILEGE_EXIT_CODE
-        print(f"verify-privileges ok: {args.database}")
-        return 0
-    if args.cmd == "prune":
-        removed = prune_backup_dir(args.dir, keep=args.keep, protect=args.protect)
-        if removed:
-            print(f"pruned: {', '.join(removed)}")
-        return 0
-    if args.cmd == "prune-export":
-        removed = prune_export_dir(args.dir, keep=args.keep, protect=args.protect)
-        if removed:
-            print(f"pruned exports: {', '.join(removed)}")
-        return 0
-    if args.cmd == "cleanup-stale-check-dbs":
-        dropped = cleanup_stale_check_dbs(args.socket)
-        if dropped:
-            print(f"cleaned stale scratch DBs: {', '.join(dropped)}")
-        return 0
-    if args.cmd == "check-sshd-effective":
-        errors = verify_sshd_backup_effective(args.conf, user=args.user)
-        if errors:
-            for err in errors:
-                print(f"FAIL(sshd): {err}", file=sys.stderr)
-            return 1
-        print("check-sshd-effective ok")
-        return 0
-    return 1
+    sshd = command("check-sshd-effective", _check_sshd_effective)
+    sshd.add_argument("--conf", required=True, type=Path)
+    sshd.add_argument("--user", default="ssc-backup")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    return args.run(args)
 
 
 if __name__ == "__main__":

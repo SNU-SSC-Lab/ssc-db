@@ -27,15 +27,53 @@ as $$
                       where w.source_id = p_source_id and w.line = ssc._line_hash(lines.line))
 $$;
 
+-- A file with its view and every image that has the same view: what shows one picture.
+create or replace function ssc._same_picture(p_sha256 text)
+returns setof text
+language sql stable
+as $$
+  with recursive same as (
+    select sha256, view_sha256 from ssc.files where sha256 = p_sha256
+    union
+    select f.sha256, f.view_sha256
+      from same s join ssc.files f on f.sha256 = s.view_sha256 or f.view_sha256 = s.sha256
+  )
+  select sha256 from same
+$$;
+
+-- Keeps files away for good, with everything that shows the same picture and with what is on its way to the disk. The
+-- DB machine removes what is on the disk. A file that the database does not know gets a row, because only a row stops
+-- it: deploy/files.py brings such files after an older dump was restored. Returns whether one was not withdrawn before.
+create or replace function ssc._withdraw_files(p_sha256 text[])
+returns boolean
+language plpgsql volatile
+as $$
+declare v_withdrawn boolean;
+begin
+  insert into ssc.files (sha256, bytes, media_type)
+  select unnest(p_sha256), 0, 'application/octet-stream' on conflict do nothing;
+  update ssc.files set withdrawn_at = now()
+   where withdrawn_at is null and sha256 in (select ssc._same_picture(given) from unnest(p_sha256) given);
+  v_withdrawn := found;
+  delete from ssc.file_parts p using ssc.files f where f.sha256 = p.sha256 and f.withdrawn_at is not null;
+  return v_withdrawn;
+end $$;
+
 -- The three withdrawals answer 'withdrawn' | 'already' | 'not_found'.
 
+-- The files go with the record, except what another record shows.
 create or replace function ssc._withdraw_record(r ssc.records)
 returns text
 language plpgsql volatile
 as $$
+declare
+  v_files text[] := array(select sha256::text from ssc.record_files where record_id = r.id and sha256 is not null);
 begin
   insert into ssc.withdrawals (source_id, record_id) values (r.source_id, r.id);
   delete from ssc.records where id = r.id;
+  perform ssc._withdraw_files(array(
+    select given from unnest(v_files) given
+     where not exists (select from ssc._same_picture(given) same join ssc.record_files f on f.sha256 = same)));
   return 'withdrawn';
 end $$;
 
@@ -57,8 +95,7 @@ begin
   return 'withdrawn';
 end $$;
 
--- p_sha256 is a file of the record or its view. Every image with the same view goes with it, and so does what is on
--- its way to the disk. The DB machine removes what is on the disk.
+-- p_sha256 is a file of the record or its view.
 create or replace function ssc._withdraw_file(r ssc.records, p_sha256 text)
 returns text
 language plpgsql volatile
@@ -68,18 +105,7 @@ begin
                   where a.record_id = r.id and p_sha256 in (f.sha256, f.view_sha256)) then
     return 'not_found';
   end if;
-  with recursive same as (
-    select sha256, view_sha256 from ssc.files where sha256 = p_sha256
-    union
-    select f.sha256, f.view_sha256
-      from same s join ssc.files f on f.sha256 = s.view_sha256 or f.view_sha256 = s.sha256
-  )
-  update ssc.files set withdrawn_at = now() where withdrawn_at is null and sha256 in (select sha256 from same);
-  if not found then
-    return 'already';
-  end if;
-  delete from ssc.file_parts p using ssc.files f where f.sha256 = p.sha256 and f.withdrawn_at is not null;
-  return 'withdrawn';
+  return case when ssc._withdraw_files(array[p_sha256]) then 'withdrawn' else 'already' end;
 end $$;
 
 -- Takes a file, a line, or with neither the whole record out of the copies. It never comes back.

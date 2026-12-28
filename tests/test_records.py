@@ -158,6 +158,18 @@ class WithdrawingTest(RecordsTest):
         self.assertEqual(self.save("sessions", record("s", body="new")), {"result": "withdrawn"})
         self.assertEqual((self.page(OWNER)["total"], self.open()["withdrawn"]), (0, ["s"]))
 
+    def test_a_withdrawn_record_takes_its_files_along(self):                                   # 09
+        """Except what another record shows, also as another copy of the same picture."""
+        self.open()
+        files = [pdf("slides"), pdf("notes"), photo("party", "small"), photo("alone", "tiny")]
+        page = self.assert_saved("sessions", record("s", files=files))
+        self.assert_saved("sessions", record("t", files=[pdf("notes"), photo("edited", "small")]))
+        self.withdraw(page)
+        copy = self.save("sessions", record("u", files=files))
+        self.assertEqual(sorted(copy["wanted"]), sorted(map(sha, ("notes", "party", "small"))))
+        self.assertEqual([file["name"] for file in self.look(MEMBER, self.id_of("u"))["files"]],
+                         ["notes.pdf", "party.jpg"])
+
     def test_a_withdrawn_line_never_comes_back(self):                                          # 09
         self.open()
         given = record("s", body="one\n  secret\ntwo\nsecret")

@@ -1,0 +1,10 @@
+[Unit]
+Description=Move the files of the SSC club records every ten minutes
+Documentation=https://github.com/SNU-SSC-Lab/ssc-db
+
+[Timer]
+OnCalendar=*:0/10
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
