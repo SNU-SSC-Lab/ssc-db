@@ -3,13 +3,6 @@
 -- A takeover is open until the member before uses TCAD again (withdrawn), or until that reservation is over or
 -- ten minutes have passed without use (done). Until then it holds its time: _usage and _overlaps count it.
 
-create or replace function ssc._takeover_closes_at(p_reservation_id uuid)
-returns timestamptz
-language sql stable
-as $$
-  select closes_at from ssc.takeovers where reservation_id = p_reservation_id and state = 'open'
-$$;
-
 -- Whether a reservation was used within the three hours before p_at. The time until its member first
 -- comes counts from its start.
 create or replace function ssc._in_use(r ssc.reservations, p_at timestamptz)
@@ -28,7 +21,8 @@ as $$
 $$;
 
 -- Why p_me may not take r over, or null if p_me may. The page and _take_over both ask here.
-create or replace function ssc._takeover_refusal(p_me ssc.members, r ssc.reservations)
+-- p_closes_at is the end of the ten minutes if a takeover of r is open.
+create or replace function ssc._takeover_refusal(p_me ssc.members, r ssc.reservations, p_closes_at timestamptz)
 returns jsonb
 language sql stable
 as $$
@@ -36,8 +30,7 @@ as $$
     when p_me.linux_account is null then ssc._answer('no_account')
     when r.id is null then ssc._answer('not_found')
     when r.member_id = p_me.id then ssc._answer('mine')
-    when ssc._takeover_closes_at(r.id) is not null
-      then ssc._answer('already_asked', jsonb_build_object('closes_at', ssc._takeover_closes_at(r.id)))
+    when p_closes_at is not null then ssc._answer('already_asked', jsonb_build_object('closes_at', p_closes_at))
     when not ssc._runs(r) then ssc._answer('not_running')
     when ssc._no_news(r.machine_id) then ssc._answer('no_news')
     when ssc._in_use(r, now()) then ssc._answer('in_use', jsonb_build_object('last_used_at', r.last_used_at))
@@ -52,13 +45,14 @@ language plpgsql volatile
 as $$
 declare
   r ssc.reservations := ssc._lock_reservation(p_target);
+  v_open ssc.takeovers;
   v_closes_at timestamptz := now() + interval '10 minutes';
-  v_refusal jsonb := ssc._takeover_refusal(p_me, r);
+  v_refusal jsonb;
   v_booking jsonb;
 begin
-  if v_refusal ->> 'result' in ('no_account', 'not_found', 'mine')
-     or exists (select from ssc.takeovers
-                 where reservation_id = r.id and member_id = p_me.id and state = 'open') then
+  select * into v_open from ssc.takeovers where reservation_id = r.id and state = 'open';
+  v_refusal := ssc._takeover_refusal(p_me, r, v_open.closes_at);
+  if v_refusal ->> 'result' in ('no_account', 'not_found', 'mine') or v_open.member_id = p_me.id then
     return v_refusal;
   end if;
   v_booking := ssc._reserve(p_me, p_via, p_id, r.machine_id, now(), p_ends_at, p_amounts);

@@ -28,12 +28,16 @@ class SampleTest(TcadTest):
     def test_the_same_sample_twice_changes_nothing(self):
         self.member(1)
         self.reserve(1, 0, 2)
-        sample = {"taken_at": self.at(0), "seats": [{"resource": "swb", "linux_account": "ssc01", "last_used_at": self.at(0)}]}
-        first = self.sync(**sample)
-        rows = "select jsonb_agg(r) from (select * from ssc.{}) r"
-        before = [self.one(rows.format(table)) for table in ("machine_samples", "reservations", "reservation_events")]
+        seat = {"resource": "swb", "linux_account": "ssc01", "last_used_at": self.at(0)}
+        sample = {"taken_at": self.at(0), "seats": [seat]}
+
+        def rows() -> list:
+            return [self.one(f"select jsonb_agg(r) from ssc.{table} r")
+                    for table in ("machine_samples", "reservations", "reservation_events")]
+
+        first, before = self.sync(**sample), rows()
         self.assertEqual({**self.sync(**sample), "now": first["now"]}, first)
-        self.assertEqual([self.one(rows.format(t)) for t in ("machine_samples", "reservations", "reservation_events")], before)
+        self.assertEqual(rows(), before)
 
     def test_who_holds_a_seat_is_for_the_holder_and_for_operators(self):
         for number in (1, 2):
@@ -48,14 +52,16 @@ class SampleTest(TcadTest):
 
         self.assertEqual(seats(1), [("swb", "me", "Member 1", None, 120), ("sde", "other", None, None, 0)])
         self.assertEqual(seats(2), [("swb", "other", None, None, 120), ("sde", "other", None, None, 0)])
-        self.assertEqual(seats(9), [("swb", "other", "Member 1", "ssc01", 120), ("sde", "other", "ssc-admin", "ssc-admin", 0)])
+        self.assertEqual(seats(9), [("swb", "other", "Member 1", "ssc01", 120),
+                                    ("sde", "other", "ssc-admin", "ssc-admin", 0)])
 
     def test_a_malformed_sample_is_refused(self):
         seat = {"resource": "swb", "linux_account": "ssc01", "last_used_at": self.at(0)}
-        for wrong in ({"cpu_percent": -1}, {"cpu_percent": "NaN"}, {"ram_used_gib": None}, {"accounts": None}, {"seats": {}},
-                      {"taken_at": None}, {"taken_at": "infinity"}, {"taken_at": "2026-12-28T05:20:00"}, {"taken_at": self.at(1)},
-                      {"seats": ["swb"]}, {"seats": [{**seat, "resource": None}]}, {"seats": [{**seat, "linux_account": 1}]},
-                      {"seats": [{**seat, "last_used_at": "2026-12-28T05:20:00"}]}, {"seats": [{**seat, "last_used_at": self.at(1)}]}):
+        no_zone = "2026-12-28T05:20:00"
+        for wrong in ({"cpu_percent": -1}, {"cpu_percent": "NaN"}, {"ram_used_gib": None}, {"accounts": None},
+                      {"taken_at": None}, {"taken_at": "infinity"}, {"taken_at": no_zone}, {"taken_at": self.at(1)},
+                      {"seats": {}}, {"seats": ["swb"]}, *({"seats": [{**seat, **wrong_seat}]} for wrong_seat in (
+                          {"resource": None}, {"linux_account": 1}, {"last_used_at": no_zone}, {"last_used_at": self.at(1)}))):
             with self.subTest(wrong=wrong):
                 sample = {"taken_at": self.at(0), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60,
                           "disk_free_gib": 1, "accounts": [], "seats": [seat], **wrong}
@@ -78,7 +84,9 @@ class WorkTest(TcadTest):
         self.member(2)
 
     def last_used(self, reservation: str):
-        return self.one("select extract(epoch from now() - last_used_at)::int / 3600.0 from ssc.reservations where id = %s", reservation)
+        """How many hours ago, or None."""
+        return self.one("select round(extract(epoch from now() - last_used_at)) / 3600 from ssc.reservations "
+                        "where id = %s", reservation)
 
     def test_the_latest_use_of_a_member_goes_to_the_running_reservation(self):
         running, later, other = self.reserve(1, 0, 2, EDIT), self.reserve(1, 3, 4, EDIT), self.reserve(2, 0, 2, EDIT)

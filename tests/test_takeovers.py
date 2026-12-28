@@ -154,7 +154,8 @@ class TakeoverTest(TcadTest):
         self.assertEqual(self.events()[-1], ("takeover_withdrawn", "ssc02"))
 
     def test_the_one_before_stays_when_the_new_one_no_longer_fits(self):
-        self.addCleanup(self.owner.execute, "update ssc.resources set capacity = 36, per_reservation = 36 where name = 'ram_gib'")
+        self.addCleanup(self.owner.execute,
+                        "update ssc.resources set capacity = 36, per_reservation = 36 where name = 'ram_gib'")
         self.ask(amounts={**ALL, "ram_gib": 30})
         self.call("op_set_resource", p_token_hash=digest("9"), p_machine="pc", p_resource="ram_gib",
                   p_capacity=20, p_per_reservation=20)
@@ -251,6 +252,21 @@ class TakeoverTest(TcadTest):
             "select ssc.ax_take_over(%s, %s, gen_random_uuid(), now() + interval '6 hours', %s) ->> 'result'",
             (f"ssc{number}", self.held, Jsonb(ALL))) for number in range(10, 20)])
         self.assertEqual(sorted(results), ["already_asked"] * 9 + ["asked"])
+
+    def test_a_deactivation_and_a_sample_at_the_same_moment_start_it_once(self):
+        for _ in range(10):
+            new = self.ask()
+            self.pass_time(TEN_MINUTES)
+            sample = {"taken_at": self.at(0).isoformat(), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60,
+                      "disk_free_gib": 1, "accounts": [], "seats": []}
+            race(self.stack.owner_url, [("select ssc.ax_set_active('U0M01', false, 'test')", ()),
+                                        ("select ssc.tcad_sync('pc', %s) ->> 'result'", (Jsonb(sample),))])
+            self.assertEqual(self.ids(2), [new])
+            self.owner.execute("truncate ssc.reservations cascade")
+            self.owner.execute("update ssc.members set active = true")
+            self.held = self.reserve(1, 0, 24)
+            self.pass_time(4)
+            self.sync()
 
     def test_p95_with_250_reservations_is_under_20_ms(self):
         self.fill_calendar(250)

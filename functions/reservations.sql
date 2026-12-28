@@ -53,7 +53,7 @@ $$;
 
 -- ---------------------------------------------------------------- the rules
 
--- Callers in Python and JavaScript cannot read a year with five digits.
+-- PostgreSQL writes later years with five digits, which Python and JavaScript do not read.
 create or replace function ssc._is_time(p_at timestamptz)
 returns boolean
 language sql immutable
@@ -163,6 +163,7 @@ as $$
 $$;
 
 -- 'out_of_range' with the resource whose amount is wrong, or without one when the seats are no bundle.
+-- Only a number lies between two numbers in jsonb.
 create or replace function ssc._out_of_range(p_machine text, p_amounts jsonb)
 returns jsonb
 language sql stable

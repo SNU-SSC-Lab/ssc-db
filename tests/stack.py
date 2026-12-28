@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 import psycopg
 from psycopg import conninfo
+from psycopg.types.json import Jsonb
 
 from ssc_db.rest import Rest, rpc, token
 
@@ -197,12 +198,12 @@ class TcadTest(DatabaseTest):
         return [(event["action"], event["linux_account"]) for event in events]
 
     def fill_calendar(self, count: int) -> None:
-        """Put this many future reservations of other members into the calendar, one after the other."""
+        """Put this many reservations of other members into the calendar, one after the other from tomorrow on."""
         for number in range(30, 60):
             self.member(number)
         self.owner.execute(
             "insert into ssc.reservations (id, machine_id, member_id, starts_at, ends_at, bundle, amounts) "
-            "select gen_random_uuid(), 'pc', (select id from ssc.members where linux_account = 'ssc' || 30 + mod(n, 30)), "
-            "       now() + n * interval '2 hours' + interval '1 day', now() + n * interval '2 hours' + interval '26 hours', "
-            "       'edit', '{\"sde\": 1, \"ram_gib\": 8}' from generate_series(1, %s) n", (count,))
+            "select gen_random_uuid(), 'pc', m.id, begins, begins + interval '2 hours', 'edit', %s "
+            "  from generate_series(1, %s) n, lateral (select now() + interval '1 day' + n * interval '2 hours') t (begins), "
+            "       ssc.members m where m.linux_account = 'ssc' || 30 + mod(n, 30)", (Jsonb(EDIT), count))
         self.owner.execute("analyze ssc.reservations")

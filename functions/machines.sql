@@ -50,9 +50,11 @@ as $$
       select ssc._reservation_json(r) || jsonb_build_object(
                'mine', r.member_id = p_me.id,
                'name', case when r.member_id = p_me.id or p_me.role = 'operator' then holder.display_name end,
-               'can_take_over', ssc._takeover_refusal(p_me, r) is null,
-               'takeover_closes_at', ssc._takeover_closes_at(r.id))
-        from ssc.reservations r join ssc.members holder on holder.id = r.member_id
+               'can_take_over', ssc._takeover_refusal(p_me, r, t.closes_at) is null,
+               'takeover_closes_at', t.closes_at)
+        from ssc.reservations r
+        join ssc.members holder on holder.id = r.member_id
+        left join ssc.takeovers t on t.reservation_id = r.id and t.state = 'open'
        where r.machine_id = m.id and r.state = 'booked' and r.starts_at < p_to and r.ends_at > p_from
        order by r.starts_at, r.id)))
 $$;

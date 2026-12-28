@@ -67,7 +67,9 @@ class ReservationsTest(TcadTest):
     def test_the_reservations_of_one_member_never_overlap(self):
         first = self.reserve(1, 2, 4, EDIT)
         self.assertEqual(self.try_to_reserve(1, 3, 5, EDIT), {"result": "overlaps", "id": first})
-        second = self.reserve(1, 4, 6, EDIT)
+        second = str(uuid.uuid4())
+        self.assertEqual(self.try_to_reserve(1, 0, 6, EDIT, p_id=second, p_starts_at=self.mine(1)[0]["ends_at"]),
+                         {"result": "booked"})
         self.assertEqual(self.change_end(1, first, 5), {"result": "overlaps", "id": second})
         self.reserve(2, 3, 5, EDIT)
 
@@ -103,7 +105,8 @@ class ReservationsTest(TcadTest):
         self.assertEqual(self.try_to_reserve(1, 1, 2, p_machine="none"), {"result": "not_found"})
         window = {"p_from": self.at(0), "p_to": self.at(1)}
         change = {"p_id": uuid.uuid4(), "p_ends_at": self.at(1)}
-        order = {"p_id": uuid.uuid4(), "p_machine": "pc", "p_starts_at": self.at(0), "p_ends_at": self.at(1), "p_amounts": EDIT}
+        order = {"p_id": uuid.uuid4(), "p_machine": "pc", "p_starts_at": self.at(0), "p_ends_at": self.at(1),
+                 "p_amounts": EDIT}
         for function, arguments in {
                 "ax_machines": window, "ax_reserve": order, "ax_change_end": change, "ax_cancel": {"p_id": uuid.uuid4()},
                 "ax_my_reservations": {}, "tcad_machines": window, "tcad_reserve": order, "tcad_change_end": change,
@@ -163,7 +166,8 @@ class ReservationsTest(TcadTest):
 
     def test_an_operator_lowers_a_limit_and_sees_what_no_longer_fits(self):
         self.member(9, role="operator")
-        self.addCleanup(self.owner.execute, "update ssc.resources set capacity = 36, per_reservation = 36 where name = 'ram_gib'")
+        self.addCleanup(self.owner.execute,
+                        "update ssc.resources set capacity = 36, per_reservation = 36 where name = 'ram_gib'")
 
         def set_ram(capacity: int, per_reservation: int, resource: str = "ram_gib") -> dict:
             return self.call("op_set_resource", p_token_hash=digest("9"), p_machine="pc", p_resource=resource,
