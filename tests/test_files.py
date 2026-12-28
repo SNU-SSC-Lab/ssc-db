@@ -327,6 +327,17 @@ class RunTest(FilesTest):
         self.run_files()
         self.assertEqual(set(self.on_disk()), {"slides"}, "a copy of the page has the same photo")
 
+    def test_before_a_restoration_only_withdrawn_files_leave(self):                            # 45
+        """The dump that is about to come back may use what the live database does not."""
+        page = self.send(record("s", files=[file("asked for"), file("dropped")]))
+        self.run_files()
+        self.send(record("t", files=[file("new")]))
+        self.withdraw(page, sha256=sha("asked for"))
+        self.save("sessions", record("s"))
+        self.run_files("run", "--only-withdrawn")
+        self.assertEqual((set(self.on_disk()), self.exported(), self.parts()), ({"dropped"}, {"dropped"}, 1))
+        self.assertEqual(self.removed(), {sha("asked for"): "withdrawn"})
+
     def test_a_withdrawal_does_not_wait_for_new_files(self):                                   # 31
         page = self.send(record("s", files=[file("asked for"), file("slides")]))
         self.run_files()

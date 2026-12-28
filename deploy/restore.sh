@@ -4,6 +4,7 @@
 # preserving the previous database as ssc_old_<ts>.
 # Run deploy/install.sh first on a fresh machine (this script does not define database roles).
 #   sudo bash /opt/ssc-db/deploy/restore.sh /var/backups/ssc-db/local/ssc-db-YYYYMMDDTHHMMSSZ.dump --replace
+# Before the swap files.py writes down what owners withdrew from the live database. --live-is-broken goes on without it.
 #   ssh <host> "sudo bash /opt/ssc-db/deploy/restore.sh - --sha256 <64-hex> --replace" < plain.dump
 set -euo pipefail
 umask 077
@@ -19,13 +20,15 @@ as_postgres() { runuser -u postgres -- "$@"; }
 pg_sql() { as_postgres psql -X -q -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -d "$1" -c "$2" </dev/null; }
 pg_query() { as_postgres psql -X -q -At -h "$SOCKET" -p "$PORT" -d postgres -c "$1" </dev/null 2>/dev/null || true; }
 
-USAGE="usage: sudo bash deploy/restore.sh <dump-path|-> [--sha256 <64-hex>] [--replace]"
+USAGE="usage: sudo bash deploy/restore.sh <dump-path|-> [--sha256 <64-hex>] [--replace] [--live-is-broken]"
 DUMP=""
 REPLACE=0
+LIVE_IS_BROKEN=0
 EXPECTED_SHA=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --replace) REPLACE=1 ;;
+    --live-is-broken) LIVE_IS_BROKEN=1 ;;
     --sha256)
       [ "$#" -ge 2 ] || die "--sha256 requires a 64-character hex digest ($USAGE)"
       EXPECTED_SHA=$2
@@ -278,6 +281,18 @@ fi
 target_exists=$(pg_query "select 1 from pg_database where datname = '${DATABASE}'")
 if [ "$target_exists" = 1 ]; then
   [ "$REPLACE" = 1 ] || die "database ${DATABASE} appeared during restore; re-run with --replace"
+  if [ "$LIVE_SERVICE" = 1 ]; then
+    # What owners withdrew since the last run of files.py is in the live database only, and the swap would forget it.
+    # PostgREST has stopped, so nobody withdraws more. Unused files stay, because the dump may use them.
+    files_rc=0
+    as_postgres env DATABASE_URL="postgresql:///${DATABASE}?host=${SOCKET}" timeout --kill-after=10s 20m \
+      "$PYTHON" "$ROOT/deploy/files.py" run --only-withdrawn </dev/null || files_rc=$?
+    if [ "$files_rc" -ne 0 ]; then
+      [ "$LIVE_IS_BROKEN" = 1 ] || die "files.py failed (rc=$files_rc), so what owners withdrew since its last run may be forgotten; repair it, or pass --live-is-broken if the live database is beyond repair"
+      printf 'restore: WARNING: files.py failed (rc=%s). Files that owners withdrew since its last run may come back; withdraw them again on the site.\n' \
+        "$files_rc" >&2
+    fi
+  fi
   pg_sql postgres "alter database \"${DATABASE}\" with allow_connections false"
   pg_sql postgres "select pg_terminate_backend(pid, 5000) from pg_stat_activity where datname = '${DATABASE}' and pid <> pg_backend_pid()"
   as_postgres psql -X -q -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -d postgres <<SQL

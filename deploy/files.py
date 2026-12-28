@@ -3,6 +3,7 @@ its content, and /var/backups/ssc-db/export/files has its ciphertext for the bac
 
     files.py run              every ten minutes (ssc-db-files.timer)
     files.py run --compare    before the daily dump (backup.sh)
+    files.py run --only-withdrawn    before another database takes the place of the live one (restore.sh)
     files.py restore FOLDER   after restore.sh, with the decrypted files of a backup
 
 Run it as postgres. It finds out from the database and the disk what is left to do, so after a run that was killed the
@@ -256,7 +257,7 @@ def keep_as_stored(conn: psycopg.Connection, sha256: str) -> None:
         conn.execute("delete from ssc.file_parts where sha256 = %s", (sha256,))
 
 
-def remove(conn: psycopg.Connection) -> None:
+def remove(conn: psycopg.Connection, *, unused_too: bool = True) -> None:
     """Takes away what was withdrawn and what no record uses. First the database says that a file is not on the disk, so
     a record that begins to use it meanwhile wants it again. The row of an unused file goes last, so that a killed run
     is not forgotten, and the row of a withdrawn one stays for good."""
@@ -265,11 +266,11 @@ def remove(conn: psycopg.Connection) -> None:
         leaving = dict(conn.execute(f"""
             with leaving as (
               select sha256, case when withdrawn_at is not null then 'withdrawn' else 'unused' end as why
-                from ssc.files where withdrawn_at is not null or sha256 not in ({USED})
+                from ssc.files where withdrawn_at is not null or %s and sha256 not in ({USED})
             ), told as (
               update ssc.files f set stored_at = null from leaving l where l.sha256 = f.sha256 and stored_at is not null
             )
-            select sha256, why from leaving"""))
+            select sha256, why from leaving""", (unused_too,)))
     take_away(leaving)
     if unused := [sha256 for sha256, why in leaving.items() if why == "unused"]:
         with conn.transaction():
@@ -396,11 +397,14 @@ def take_away_strangers(conn: psycopg.Connection) -> None:
 
 # ---------------------------------------------------------------- the commands
 
-def run(conn: psycopg.Connection, *, with_comparison: bool) -> int:
+def run(conn: psycopg.Connection, *, with_comparison: bool = False, only_withdrawn: bool = False) -> int:
     tidy()
     withdraw_again(conn)
-    # Receiving may take minutes or fail, and nothing that was withdrawn waits for it.
-    remove(conn)
+    # Receiving may take minutes or fail, and nothing that leaves waits for it. Before another database takes the place
+    # of the live one, unused files stay, because that one may use them.
+    remove(conn, unused_too=not only_withdrawn)
+    if only_withdrawn:
+        return 0
     problems = receive(conn)
     remove(conn)
     settle_what_left(conn)
@@ -427,7 +431,9 @@ def restore(conn: psycopg.Connection, folder: Path) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="files.py")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("run").add_argument("--compare", action="store_true", help="read every file again")
+    how = commands.add_parser("run").add_mutually_exclusive_group()
+    how.add_argument("--compare", action="store_true", help="read every file again")
+    how.add_argument("--only-withdrawn", action="store_true", help="do nothing but take away what was withdrawn")
     commands.add_parser("restore").add_argument("folder", type=Path)
     arguments = parser.parse_args()
     if os.geteuid() == 0:
@@ -440,7 +446,7 @@ def main() -> int:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with psycopg.connect(DATABASE_URL, autocommit=True) as conn:
             problems = (restore(conn, arguments.folder) if arguments.command == "restore"
-                        else run(conn, with_comparison=arguments.compare))
+                        else run(conn, with_comparison=arguments.compare, only_withdrawn=arguments.only_withdrawn))
     except Exception:
         traceback.print_exc()
         return 2
