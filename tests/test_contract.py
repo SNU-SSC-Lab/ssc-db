@@ -98,10 +98,13 @@ class ContractTest(unittest.TestCase):
         window = {"p_from": "2026-01-01T00:00:00Z", "p_to": "2026-01-02T00:00:00Z"}
         for fn, bearer, args in (
             ("ax_members", self.web, {}),
+            ("ax_begin_request", self.web, {"p_id": "00000000-0000-0000-0000-000000000001", "p_channel": "mcp", "p_tool": "notion_search", "p_linux_account": "ssc01"}),
+            ("ax_finish_request", self.web, {"p_id": "00000000-0000-0000-0000-000000000001", "p_outcome": "ok"}),
             ("op_members", self.ax, {"p_token_hash": digest("s1")}),
             ("tcad_machines", self.web, {"p_linux_account": "ssc01", **window}),
             ("tcad_machines", self.ax, {"p_linux_account": "ssc01", **window}),
             ("ax_members", self.tcad, {}),
+            ("ax_begin_request", self.tcad, {"p_id": "00000000-0000-0000-0000-000000000001", "p_channel": "mcp", "p_tool": "notion_search", "p_linux_account": "ssc01"}),
             ("web_machines", self.tcad, {"p_token_hash": digest("s1"), **window}),
             ("op_members", self.tcad, {"p_token_hash": digest("s1")}),
         ):
@@ -114,6 +117,7 @@ class ContractTest(unittest.TestCase):
             "members", "sessions", "member_events",
             "machines", "resources", "reservations", "reservation_amounts",
             "reservation_events", "machine_state", "machine_samples", "machine_orders",
+            "request_limits", "tools", "requests",
         )
         for table in tables:
             for bearer in (self.web, self.ax, self.tcad):
