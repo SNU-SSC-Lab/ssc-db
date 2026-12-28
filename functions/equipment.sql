@@ -26,12 +26,12 @@ as $$
 $$;
 
 -- The last day on which a reservation can be picked up: the day after its first one, or after the board came back.
--- While the one before has the board, it is the last day of the reservation.
+-- While somebody is late with the board, it is the last day of the reservation.
 create or replace function ssc._equipment_pickup_until(r ssc.equipment_reservations)
 returns date
 language sql stable
 as $$
-  select case when (ssc._equipment_holder(r.item_id)).id is not null then r.ends_on
+  select case when r.starts_on <= ssc._today() and (ssc._equipment_holder(r.item_id)).id is not null then r.ends_on
               else least(r.ends_on, 1 + greatest(r.starts_on, (
                 select max(returned_at) at time zone 'Asia/Seoul' from ssc.equipment_reservations
                  where item_id = r.item_id)::date)) end
@@ -204,6 +204,7 @@ begin
                'condition', i.condition, 'refusal', ssc._equipment_item_refusal(i),
                'note', case when v_is_owner then i.note end,
                'asset_code', case when v_is_owner then i.asset_code end,
+               'updated_at', case when v_is_owner then i.updated_at end,
                'reservations', array_to_json(array(
                  select json_build_object('starts_on', r.starts_on, 'ends_on', r.ends_on, 'mine', r.member_id = me.id,
                                           'id', case when seen.whole then r.id end,
@@ -230,6 +231,9 @@ declare
   r ssc.equipment_reservations;
   v_refusal text;
 begin
+  if p_id is null then
+    raise exception 'p_id is required' using errcode = '22023';
+  end if;
   select * into r from ssc.equipment_reservations where id = p_id;
   if found then
     return ssc._answer(case
@@ -402,9 +406,11 @@ end $$;
 -- ---------------------------------------------------------------- owners
 
 -- Sets everything that can change on a board. An empty note or asset code removes the old one. While a member has the
--- board, its condition stays.
+-- board, its condition stays. p_updated_at is the one on the page that the owner filled in, so that an old page does not
+-- undo what a member reported since.
 create or replace function ssc.op_equipment_update_item(p_token_hash bytea, p_item bigint, p_condition text,
-                                                        p_has_cable boolean, p_note text, p_asset_code text)
+                                                        p_has_cable boolean, p_note text, p_asset_code text,
+                                                        p_updated_at timestamptz)
 returns jsonb
 language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$
@@ -414,10 +420,20 @@ declare
   v_asset_code text := ssc._reason(p_asset_code);
   i ssc.equipment_items;
 begin
+  -- Before the table checks them, because its error would show the note.
+  if (p_condition in ('available', 'broken', 'lost', 'retired') and p_has_cable is not null and p_updated_at is not null)
+     is not true then
+    raise exception 'p_condition must be available, broken, lost or retired, and p_has_cable and p_updated_at are required'
+      using errcode = '22023';
+  end if;
   perform ssc._equipment_lock('{}', array[p_item]);
+  perform ssc._require_owner(ssc._session_member(p_token_hash));  -- again, because the wait may have been long
   select * into i from ssc.equipment_items where id = p_item;
   if not found then
     return ssc._answer('not_found');
+  end if;
+  if i.updated_at <> p_updated_at then
+    return ssc._answer('changed');
   end if;
   if (i.condition, i.has_cable, i.note, i.asset_code)
      is not distinct from (p_condition, p_has_cable, v_note, v_asset_code) then
@@ -454,6 +470,7 @@ begin
     return ssc._answer('reason_required');
   end if;
   perform ssc._equipment_lock(array[p_member_id], array[p_item]);
+  perform ssc._require_owner(ssc._session_member(p_token_hash));  -- again, as above
   if not exists (select from ssc.members where id = p_member_id and active) then
     return ssc._answer('not_found');
   end if;
@@ -481,6 +498,7 @@ begin
     return ssc._answer('reason_required');
   end if;
   perform ssc._equipment_lock(array(select member_id from ssc.equipment_reservations where id = p_id), '{}');
+  perform ssc._require_owner(ssc._session_member(p_token_hash));  -- again, as above
   select * into r from ssc.equipment_reservations where id = p_id;
   if r.status is distinct from v_before then
     return ssc._answer(case when r.id is null then 'not_found' when r.status = v_after then 'unchanged'
@@ -499,6 +517,17 @@ begin
   return ssc._answer('resolved');
 end $$;
 
+create or replace function ssc._require_admin(p_me ssc.members)
+returns ssc.members
+language plpgsql stable
+as $$
+begin
+  if (p_me.role >= 'admin') is not true then
+    raise exception 'admin or above only' using errcode = '42501';
+  end if;
+  return p_me;
+end $$;
+
 -- Sets where the boards are and the code that opens it, for an admin or above. The event says only who and when.
 create or replace function ssc.op_equipment_set_locker(p_token_hash bytea, p_locker text, p_location text,
                                                        p_passcode text)
@@ -506,17 +535,15 @@ returns jsonb
 language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$
 declare
-  v_admin ssc.members := ssc._session_member(p_token_hash);
+  v_admin ssc.members := ssc._require_admin(ssc._session_member(p_token_hash));
   v_location text := btrim(p_location);
   v_passcode text := btrim(p_passcode);
 begin
-  if (v_admin.role >= 'admin') is not true then
-    raise exception 'admin or above only' using errcode = '42501';
-  end if;
   if (length(v_location) between 1 and 200 and length(v_passcode) between 1 and 200) is not true then
     return ssc._answer('bad_request');
   end if;
   perform ssc._equipment_lock('{}', array(select id from ssc.equipment_items));
+  perform ssc._require_admin(ssc._session_member(p_token_hash));  -- again, as above
   update ssc.equipment_lockers
      set location = v_location, passcode = v_passcode, updated_at = now(), updated_by = 'web:' || v_admin.id
    where id = p_locker;
@@ -592,7 +619,7 @@ grant execute on function ssc.web_equipment(bytea, date, date),
                           ssc.web_equipment_pickup(bytea, uuid),
                           ssc.web_equipment_extend(bytea, uuid, date),
                           ssc.web_equipment_return(bytea, uuid, boolean, boolean, text),
-                          ssc.op_equipment_update_item(bytea, bigint, text, boolean, text, text),
+                          ssc.op_equipment_update_item(bytea, bigint, text, boolean, text, text, timestamptz),
                           ssc.op_equipment_reserve(bytea, uuid, bigint, bigint, date, date, text),
                           ssc.op_equipment_resolve(bytea, uuid, text, boolean, text),
                           ssc.op_equipment_set_locker(bytea, text, text, text)

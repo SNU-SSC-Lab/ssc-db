@@ -62,19 +62,19 @@
 | `web_equipment_pickup` | 본인 | `p_id` | `picked_up`, `unchanged`, `too_early`, `expired`, `previous_not_returned`, `not_found` |
 | `web_equipment_return` | 본인 | `p_id`, `p_has_cable boolean`, `p_usable boolean`, `p_note` | `returned`, `unchanged`, `not_picked_up`, `note_required`, `not_found` |
 | `web_equipment_extend` | 본인 | `p_id`, `p_ends_on date` | `extended`, `unchanged`, `not_picked_up`, `too_early`, `has_overdue`, `overlap`, `out_of_range`, `not_found` |
-| `op_equipment_update_item` | owner 이상 | `p_item`, `p_condition`, `p_has_cable`, `p_note`, `p_asset_code` | `updated`, `unchanged`, `has_active_loan`, `not_found` |
+| `op_equipment_update_item` | owner 이상 | `p_item`, `p_condition`, `p_has_cable`, `p_note`, `p_asset_code`, `p_updated_at` | `updated`, `unchanged`, `changed`, `has_active_loan`, `not_found` |
 | `op_equipment_reserve` | owner 이상 | `p_id uuid`, `p_member_id`, `p_item`, `p_starts_on`, `p_ends_on`, `p_reason` | `web_equipment_reserve`의 결과에서 `limit_reached`를 빼고 `reason_required`를 더한 것 |
 | `op_equipment_resolve` | owner 이상 | `p_id`, `p_action`, `p_has_cable`, `p_reason` | `resolved`, `unchanged`, `not_allowed`, `reason_required`, `not_found` |
 | `op_equipment_set_locker` | admin 이상 | `p_locker`, `p_location`, `p_passcode` | `updated`, `not_found`, `bad_request` |
 | `ax_equipment_events` | ax-server | `p_after bigint`, `p_limit int` | `ok`(`events`) |
 
-- **`web_equipment`.** 보드 하나는 `id`, `model`, `case_label`, `has_cable`, `condition`, `refusal`, `note`, `asset_code`, `reservations`다. `note`와 `asset_code`는 owner 이상에게만 온다. `reservations`는 기간 안에서 보드를 쓰는 예약이다. 돌려주지 않은 보드의 예약은 오늘까지 쓰는 것으로 본다. 예약 하나는 `starts_on`, `ends_on`, `mine`, `id`, `status`, `name`이다. 남의 예약이면 뒤의 셋이 `null`이고, owner 이상에게는 모두 온다. 기간이 비었거나 거꾸로면 `22023`이다.
+- **`web_equipment`.** 보드 하나는 `id`, `model`, `case_label`, `has_cable`, `condition`, `refusal`, `note`, `asset_code`, `updated_at`, `reservations`다. `note`, `asset_code`, `updated_at`은 owner 이상에게만 온다. `reservations`는 기간 안에서 보드를 쓰는 예약이다. 돌려주지 않은 보드의 예약은 오늘까지 쓰는 것으로 본다. 예약 하나는 `starts_on`, `ends_on`, `mine`, `id`, `status`, `name`이다. 남의 예약이면 뒤의 셋이 `null`이고, owner 이상에게는 모두 온다. 기간이 비었거나 거꾸로면 `22023`이다.
 - **`refusal`.** 두 곳에 있다. 답의 맨 위에 있는 것은 이 부원이 지금 어느 보드도 예약할 수 없는 이유다(`has_overdue`, `limit_reached`). 보드 안에 있는 것은 그 보드를 지금 아무도 예약할 수 없는 이유다(`unavailable`, `item_overdue`). 예약할 때와 같은 함수의 답이고, 막는 것이 없으면 `null`이다.
 - **`my_reservations`.** 끝나지 않은 내 예약이다. `id`, `item_id`, `starts_on`, `ends_on`, `status`, `pickup_until`, `pickup_refusal`, `locker`다. `pickup_until`은 받는 기한이다. `pickup_refusal`은 지금 받을 수 없는 이유이고 `too_early`나 `previous_not_returned`다. `locker`는 `location`과 `passcode`이거나 `null`이다.
-- **`web_equipment_reserve`.** ID는 브라우저가 만든다. 같은 내용을 다시 보내면 `unchanged`다. 다른 내용이거나 이미 끝난 예약의 ID면 `id_conflict`다.
+- **`web_equipment_reserve`.** ID는 브라우저가 만든다. 비면 `22023`이다. 같은 내용을 다시 보내면 `unchanged`다. 다른 내용이거나 이미 끝난 예약의 ID면 `id_conflict`다.
 - **`web_equipment_cancel`, `web_equipment_pickup`.** 이미 취소되거나 풀린 예약은 앞의 것이 `unchanged`, 뒤의 것이 `expired`다. 돌려준 뒤에 온 "받았음"은 `unchanged`다.
 - **`web_equipment_return`.** 두 물음의 답이 비면 `22023`이다. 쓸 수 없는데 글이 비면 `note_required`다.
-- **`op_equipment_update_item`.** 네 값을 모두 보낸다. 빈 메모와 빈 자산 번호는 그 칸을 비운다. `has_active_loan`이면 아무것도 바뀌지 않는다.
+- **`op_equipment_update_item`.** 네 값을 모두 보낸다. 빈 메모와 빈 자산 번호는 그 칸을 비운다. `p_updated_at`은 화면을 그릴 때 받은 그 보드의 `updated_at`이다. 그 뒤에 보드가 바뀌었으면 `changed`이고, 사이트는 화면을 새로 그린다. 그래서 오래 열어 둔 화면이 부원의 고장 신고를 지우지 않는다. 모르는 상태나 빈 값은 `22023`이다. `has_active_loan`이면 아무것도 바뀌지 않는다.
 - **`op_equipment_resolve`.** `p_action`은 `cancel`, `return`, `lost`다. `cancel`은 기다리는 예약에, 나머지 둘은 가지고 있는 보드에만 된다. `lost`는 보드도 `lost`로 바꾼다. `return`은 `p_has_cable`이 있어야 하고, 보드는 쓸 수 있는 것으로 본다. 모르는 동작은 `22023`이다.
 - **`op_equipment_set_locker`.** 두 값은 앞뒤 빈칸을 뺀 200자까지다. 빈 값은 `bad_request`다. 기록에는 바꾼 사람과 시각만 남는다. 사이트는 NUL 문자(`U+0000`)가 든 값을 보내지 않는다. 그런 요청은 함수에 닿기 전에 `400`이 되고 PostgreSQL이 요청의 글을 로그에 적는다.
 - **`ax_equipment_events`.** 받지 않은 예약을 모두 닫고, 한국 시각 09:00부터 그날의 하루 알림을 만들고, ID가 `p_after`보다 큰 일을 1건부터 500건까지 준다. 한 건은 `id`, `at`, `event`, `on_date`, `model`, `case_label`, `reservation_id`, `starts_on`, `ends_on`, `slack_user_id`, `display_name`, `detail`이다. 사람은 그 일의 부원이다. 이메일과 Google ID는 없다. 지나간 날의 하루 알림은 만들지 않는다.

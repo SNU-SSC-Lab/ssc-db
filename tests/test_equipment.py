@@ -107,9 +107,12 @@ class EquipmentTest(DatabaseTest):
                         p_reason=reason)["result"]
 
     def update_board(self, board: str, condition: str = "available", *, cable: bool = True, note: str | None = None,
-                     asset_code: str | None = None, asker: int = OWNER) -> str:
-        return self.ask(asker, "op_equipment_update_item", p_item=self.boards.get(board, 0), p_condition=condition,
-                        p_has_cable=cable, p_note=note, p_asset_code=asset_code)["result"]
+                     asset_code: str | None = None, asker: int = OWNER, seen: str | None = None) -> str:
+        """seen is the updated_at of the board on the page that the owner filled in, by default the present one."""
+        item = self.boards.get(board, 0)
+        return self.ask(asker, "op_equipment_update_item", p_item=item, p_condition=condition, p_has_cable=cable,
+                        p_note=note, p_asset_code=asset_code, p_updated_at=seen or str(self.one(
+                            "select coalesce(max(updated_at), now()) from ssc.equipment_items where id = %s", item)))["result"]
 
     def set_locker(self, location: str | None, passcode: str | None, *, asker: int = ADMIN, locker: str = "main",
                    expect: int = 200) -> dict:
@@ -326,6 +329,15 @@ class LateTest(EquipmentTest):
                 (own,) = self.mine(2)
                 self.assertEqual((own["pickup_refusal"], own["pickup_until"]), (None, day(last)))
                 self.assertEqual(self.pickup(2, waiting), "picked_up")
+
+    def test_a_predecessor_who_is_in_time_moves_no_deadline(self):                              # 10
+        first, waiting = self.borrow(1, "8", 0, 3), self.reserve(2, "8", 4, 10)
+        self.assertEqual(self.mine(2)[0]["pickup_until"], day(5))
+        self.go_to(3)
+        self.assertEqual(self.give_back(1, first), "returned")
+        self.assertEqual(self.mine(2)[0]["pickup_until"], day(5))
+        self.go_to(6)
+        self.assertEqual(self.pickup(2, waiting), "expired")
 
     def test_the_time_after_a_late_return_ends_too(self):                                       # 11
         late, waiting = self.late()
@@ -583,11 +595,32 @@ class OwnerTest(EquipmentTest):
                          [("locker_updated", None, None, None, self.id_of(ADMIN), {})])
         self.assertEqual(self.one("select updated_by from ssc.equipment_lockers"), f"web:{self.id_of(ADMIN)}")
 
+    def test_an_old_page_undoes_no_report(self):                                                # 22
+        self.assertIsNone(self.board(1, "8")["updated_at"])
+        seen = self.board(OWNER, "8")["updated_at"]
+        self.assertEqual(self.give_back(1, self.borrow(1, "8", 0, 3), usable=False, note="no power"), "returned")
+        self.assertEqual(self.update_board("8", asset_code="synthetic-1", seen=seen), "changed")
+        board = self.board(OWNER, "8")
+        self.assertEqual((board["condition"], board["note"], board["asset_code"]), ("broken", "no power", None))
+        self.assertEqual(self.update_board("8", asset_code="synthetic-1", seen=board["updated_at"]), "updated")
+
+    def test_values_that_are_no_board_are_refused_without_a_word_of_the_row(self):              # 22
+        good = {"p_item": self.boards["8"], "p_condition": "available", "p_has_cable": True, "p_note": "made-up secret",
+                "p_asset_code": None, "p_updated_at": str(day(0))}
+        for wrong in ({"p_condition": None}, {"p_condition": "stolen"}, {"p_has_cable": None}, {"p_updated_at": None}):
+            with self.subTest(wrong=wrong):
+                answer = self.ask(OWNER, "op_equipment_update_item", expect=400, **{**good, **wrong})
+                self.assertEqual((answer["code"], "made-up secret" in str(answer)), ("22023", False))
+        for function, more in (("web_equipment_reserve", {}), ("op_equipment_reserve", {"p_member_id": 1, "p_reason": "x"})):
+            answer = self.ask(OWNER, function, expect=400, p_id=None, p_item=self.boards["8"], p_starts_on=day(0),
+                              p_ends_on=day(0), **more)
+            self.assertEqual(answer["code"], "22023")
+
     def test_which_tier_may_do_what(self):                                                      # 24
         self.member(7, role="superadmin")
         held = self.reserve(1, "8", 0, 1)
         calls = {"op_equipment_update_item": {"p_item": 0, "p_condition": "available", "p_has_cable": True,
-                                              "p_note": None, "p_asset_code": None},
+                                              "p_note": None, "p_asset_code": None, "p_updated_at": day(0)},
                  "op_equipment_reserve": {"p_id": uuid.uuid4(), "p_member_id": 1, "p_item": 0, "p_starts_on": day(0),
                                           "p_ends_on": day(1), "p_reason": "team"},
                  "op_equipment_resolve": {"p_id": uuid.uuid4(), "p_action": "cancel", "p_has_cable": None,
@@ -854,7 +887,8 @@ class AtOnceTest(EquipmentTest):
         with psycopg.connect(self.stack.owner_url) as other, psycopg.connect(self.stack.owner_url) as writer:
             other.execute("select from ssc.members where slack_user_id in ('U0M01', 'U0M03') for update")
             writer.execute("set lock_timeout = '5s'")
-            break_it = "select ssc.op_equipment_update_item(%s, %s, 'broken', true, null, null) ->> 'result'"
+            break_it = ("select ssc.op_equipment_update_item(%s, id, 'broken', true, null, null, updated_at) ->> 'result' "
+                        "from ssc.equipment_items where id = %s")
             for call, parameters, answer in ((*self.calls((2, "8", 2, 3))[0], "booked"),
                                              (break_it, (digest(str(OWNER)), self.boards["8"]), "updated")):
                 self.assertEqual(writer.execute(call, parameters).fetchone()[0], answer)
@@ -874,6 +908,30 @@ class AtOnceTest(EquipmentTest):
             self.assertIn(answer, ("booked", "42501"))
             self.assertEqual(left, "updated")
             self.assertEqual(self.one("select count(*) from ssc.equipment_reservations where status = 'reserved'"), 0)
+
+    def test_an_owner_who_waited_for_the_own_deactivation_does_nothing(self):                    # 28
+        self.owner.execute("select ssc.op_equipment_reserve(%s, gen_random_uuid(), %s, %s, %s, %s, 'team')",
+                           (digest(str(ADMIN)), self.id_of(1), self.boards["9"], day(0), day(1)))
+        held = str(self.one("select id from ssc.equipment_reservations"))
+        calls = {OWNER: [("select ssc.op_equipment_update_item(%s, %s, 'broken', true, null, null, now()) ->> 'result'",
+                          (digest(str(OWNER)), self.boards["9"])),
+                         ("select ssc.op_equipment_reserve(%s, gen_random_uuid(), %s, %s, %s, %s, 'team') ->> 'result'",
+                          (digest(str(OWNER)), self.id_of(1), self.boards["9"], day(3), day(4))),
+                         ("select ssc.op_equipment_resolve(%s, %s, 'cancel', null, 'x') ->> 'result'", (digest(str(OWNER)), held))],
+                 ADMIN: [("select ssc.op_equipment_set_locker(%s, 'main', 'there', 'made-up') ->> 'result'", (digest(str(ADMIN)),))]}
+        for asker, theirs in calls.items():
+            for call in theirs:
+                with self.subTest(call=call[0]), psycopg.connect(self.stack.owner_url) as leaving, ThreadPoolExecutor(1) as pool:
+                    leaving.execute("select ssc._equipment_lock(array[%s::bigint], array(select id from ssc.equipment_items))",
+                                    (self.id_of(1),))
+                    waiting = pool.submit(race, self.stack.owner_url, [call])
+                    wait_for_lock(self.owner)
+                    self.owner.execute("update ssc.members set active = false where id = %s", (self.id_of(asker),))
+                    leaving.commit()
+                    self.assertEqual(waiting.result(30), ["42501"])
+                    self.owner.execute("update ssc.members set active = true")
+                    self.log_in(asker)
+        self.assertEqual((self.status(held), self.one("select passcode from ssc.equipment_lockers")), ("reserved", CODE))
 
     def test_who_waited_for_the_deactivation_gets_nothing(self):                                # 28
         assign = ("select ssc.op_equipment_reserve(%s, gen_random_uuid(), %s, %s, %s, %s, 'team') ->> 'result'",
