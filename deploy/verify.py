@@ -147,8 +147,11 @@ def checks(rest: Rest, front: Rest, *, kid: str | None, site_key: str):
 
 def updates_install_themselves() -> bool:
     on = [["systemctl", state, "-q", "dnf-automatic.timer"] for state in ("is-enabled", "is-active")]
-    return Path("/etc/dnf/automatic.conf").read_bytes() == (DEPLOY_DIR / "dnf-automatic.conf").read_bytes() and all(
-        subprocess.run(command, check=False).returncode == 0 for command in on
+    installed = Path("/etc/dnf/automatic.conf")
+    return (
+        installed.exists()
+        and installed.read_bytes() == (DEPLOY_DIR / "dnf-automatic.conf").read_bytes()
+        and all(subprocess.run(command, check=False).returncode == 0 for command in on)
     )
 
 
