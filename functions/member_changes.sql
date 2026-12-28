@@ -1,12 +1,13 @@
 -- The rules for changing members (SPEC-0001). The site, AX and deploy/members.sh all come through _change_members.
 --
 -- A change is an object with a slack_user_id and the new value of each column to set. The other columns stay.
--- A Slack ID that nobody has yet is a new member.
+-- A Slack ID that nobody has yet is a new member. A list names each member once.
 --
 -- Every change locks the machines first, like every writer of reservations: a member who leaves loses them. The same
 -- lock lets one change at a time look at the other members, for a taken email or the last superadmin.
 
--- The member of each change as it is and as it will be. before is null for a new one.
+-- The member of each change as it is and as it will be. before is null for a new one. A tab or a line break in a name
+-- would break the table of members.sh list, so every white space becomes one space.
 create or replace function ssc._changes(p_changes jsonb)
 returns table (before ssc.members, after ssc.members)
 language plpgsql stable
@@ -20,9 +21,9 @@ begin
     end if;
     after := jsonb_populate_record(before, v_change);
     after.email := lower(btrim(after.email));
-    after.display_name := left(coalesce(after.display_name, ''), 200);
+    after.display_name := left(btrim(regexp_replace(coalesce(after.display_name, ''), '\s+', ' ', 'g')), 200);
     after.linux_account := nullif(lower(btrim(after.linux_account)), '');
-    after.division := nullif(btrim(after.division), '');
+    after.division := nullif(btrim(regexp_replace(after.division, '\s+', ' ', 'g')), '');
     return next;
   end loop;
 end $$;
@@ -57,7 +58,8 @@ as $$
     from changes
 $$;
 
--- Writes a member, and what follows: without the right to reserve no reservation stays, without activity no session.
+-- Writes a member, and what follows: without the right to reserve no reservation stays. Without activity no session
+-- stays, nor with a new email, which may belong to a different Google account: that one is linked at the next login.
 create or replace function ssc._write_member(m ssc.members, p_fields text[], p_actor text)
 returns void
 language plpgsql volatile
@@ -67,7 +69,6 @@ begin
   update ssc.members
      set email = m.email, display_name = m.display_name, role = m.role, linux_account = m.linux_account,
          active = m.active, division = m.division, generation = m.generation,
-         -- a changed email may belong to a different Google account: link again at the next login
          google_sub = case when email = m.email then google_sub end,
          updated_at = now(), updated_by = p_actor
    where id = m.id returning id into v_id;
@@ -78,7 +79,7 @@ begin
             p_actor)
     returning id into v_id;
   end if;
-  if not m.active then
+  if not m.active or 'email' = any(p_fields) then
     delete from ssc.sessions where member_id = v_id;
   end if;
   if not ssc._may_reserve(v_id) then
@@ -106,6 +107,9 @@ declare
   v_tier ssc.member_role := 'superadmin';
   c record;
 begin
+  if (select count(distinct change ->> 'slack_user_id') < count(*) from jsonb_array_elements(p_changes) change) then
+    raise exception 'a change without a Slack ID, or two for one member' using errcode = '22023';
+  end if;
   perform ssc._lock_machines();
   if p_by is not null then
     select role into v_tier from ssc.members where id = p_by and active;       -- as it is now that nobody changes it

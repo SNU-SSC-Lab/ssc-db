@@ -1,6 +1,9 @@
 """Who may change whom, and what a change does (SPEC-0001). The commands of members.sh are in test_members_cli.py."""
 from itertools import product
 
+import psycopg
+from psycopg.types.json import Jsonb
+
 from stack import TcadTest, digest, race
 
 TIERS = ("member", "owner", "admin", "superadmin")
@@ -172,11 +175,23 @@ class ChangesTest(MembersTest):
         self.assertEqual(self.register(1, 4), "reactivated")
         self.assertEqual(self.member_row(4, "role::text, linux_account, active"), ("owner", "ssc04", True))
 
-    def test_a_new_email_forgets_the_google_account(self):
+    def test_a_new_email_forgets_the_google_account_and_its_sessions(self):
         self.owner.execute("update ssc.members set google_sub = 'sub-' || id")
         self.assertEqual(self.register(1, 2, p_display_name="New name"), "updated")
         self.assertEqual(self.register(1, 3, p_email="new@example.com"), "updated")
         self.assertEqual((self.member_row(2, "google_sub"), self.member_row(3, "google_sub")), (("sub-2",), (None,)))
+        self.assertEqual(self.one("select array_agg(member_id order by member_id) from ssc.sessions"), [1, 2])
+
+    def test_a_list_that_names_a_member_twice_is_refused(self):
+        twice = Jsonb([{"slack_user_id": "U0M01", "role": role} for role in ("member", "superadmin")])
+        with self.assertRaises(psycopg.errors.InvalidParameterValue):
+            self.owner.execute("select ssc._change_members(null, 'cli:test', %s)", (twice,))
+        self.assertEqual(self.member_row(1, "role::text"), ("superadmin",))
+
+    def test_names_have_no_tab_and_no_line_break(self):
+        self.assertEqual(self.register(1, 2, p_display_name=" New\tname\n"), "updated")
+        self.assertEqual(self.update(1, 2, division="Analog\r\nRF"), "updated")
+        self.assertEqual(self.member_row(2, "display_name, division"), ("New name", "Analog RF"))
 
     def test_an_event_says_who_changed_what(self):
         self.register(1, 4)
