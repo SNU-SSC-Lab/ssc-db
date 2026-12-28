@@ -1,4 +1,4 @@
-"""Apply the numbered SQL files in migrations/ to one database, each file once.
+"""Apply the numbered SQL files in migrations/ to one database, each file once, and functions/ on every run.
 
 The tracking table has the same name and shape as the one the website's runner
 created, so a database that runner migrated is read as already migrated.
@@ -12,7 +12,8 @@ from pathlib import Path
 
 import psycopg
 
-MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
+ROOT = Path(__file__).resolve().parent.parent
+MIGRATIONS = ROOT / "migrations"
 NAME = re.compile(r"^\d{4}_.+\.sql$")
 _NOT_STATEMENTS = re.compile(
     r"--[^\n]*"                                      # line comment
@@ -73,18 +74,20 @@ def _applied(conn: psycopg.Connection) -> set[str]:
     return {row[0] for row in conn.execute("select name from ssc.schema_migrations")}
 
 
-def _todo(conn: psycopg.Connection, directory: Path) -> list[Path]:
-    todo = pending(_applied(conn), directory)
-    for path in todo:
+def _read(conn: psycopg.Connection, root: Path) -> tuple[list[Path], list[Path]]:
+    """The migrations still to apply and the function files, once every one of them has passed the checks."""
+    todo = pending(_applied(conn), root / "migrations")
+    functions = sorted(path for path in (root / "functions").iterdir() if path.suffix == ".sql")
+    for path in todo + functions:
         found = transaction_control(path.read_text(encoding="utf-8"))
         if found:
             raise Refused(
-                f"{path.name} has a top-level '{found}': the runner wraps each file in one transaction, "
+                f"{path.name} has a top-level '{found}': the runner opens and closes the transactions, "
                 "so a file must not start or end one")
-    return todo
+    return todo, functions
 
 
-def _apply(conn: psycopg.Connection, directory: Path, log: Callable[[str], None]) -> list[Path]:
+def _apply(conn: psycopg.Connection, root: Path, log: Callable[[str], None]) -> list[Path]:
     # Session lock first: two runners that both reach `create schema if not exists` can collide.
     conn.execute("select pg_advisory_lock(hashtext('ssc.schema_migrations'))")
     conn.execute("create schema if not exists ssc")
@@ -93,36 +96,47 @@ def _apply(conn: psycopg.Connection, directory: Path, log: Callable[[str], None]
         "(name text primary key, applied_at timestamptz not null default now())"
     )
     conn.execute("revoke all on ssc.schema_migrations from public")
-    todo = _todo(conn, directory)
+    todo, functions = _read(conn, root)
     for path in todo:
         with conn.transaction():
             conn.execute(path.read_bytes())
             conn.execute("insert into ssc.schema_migrations (name) values (%s)", (path.name,))
         log(f"applied {path.name}")
     log("migrations up to date")
+    with conn.transaction():
+        # Without this a function could not call one that a later file creates.
+        conn.execute("set local check_function_bodies = off")
+        for path in functions:
+            conn.execute(path.read_bytes())
+    for path in functions:
+        log(f"applied functions/{path.name}")
     return todo
 
 
-def _plan(conn: psycopg.Connection, directory: Path, log: Callable[[str], None]) -> list[Path]:
-    todo = _todo(conn, directory)
+def _plan(conn: psycopg.Connection, root: Path, log: Callable[[str], None]) -> list[Path]:
+    todo, functions = _read(conn, root)
     for path in todo:
         log(f"pending {path.name}")
     if not todo:
         log("migrations up to date")
+    for path in functions:
+        log(f"would apply functions/{path.name}")
     return todo
 
 
-def migrate(url: str, directory: Path = MIGRATIONS, *, plan: bool = False,
-            log: Callable[[str], None] = print) -> list[str]:
-    """Return the names applied, or with plan=True the names that would be, changing nothing."""
+def migrate(url: str, root: Path = ROOT, *, plan: bool = False, log: Callable[[str], None] = print) -> list[str]:
+    """Bring the database to the state of the checkout at root, or with plan=True only say what that would apply.
+
+    Returns the names of the migrations. The function files run every time, so they are not among them.
+    """
     with _connect(url) as conn:
-        todo = (_plan if plan else _apply)(conn, directory, log)
+        todo = (_plan if plan else _apply)(conn, root, log)
     return [path.name for path in todo]
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m ssc_db.migrate", description=__doc__.splitlines()[0])
-    parser.add_argument("--plan", action="store_true", help="list pending files without changing the database")
+    parser.add_argument("--plan", action="store_true", help="say what a run would apply, without changing the database")
     args = parser.parse_args(argv)
     url = os.environ.get("DATABASE_URL")
     if not url:
