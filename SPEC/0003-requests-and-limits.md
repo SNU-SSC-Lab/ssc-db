@@ -7,8 +7,8 @@
 ## 사용자 시나리오·범위·제외 범위
 
 - AX 서버(Slack 질문 봇과 부원 AI 세션 MCP 서버)는 도구를 실행하기 전에 `ax_begin_request`를 불러 부원 활성 여부·권한·하루 한도를 검사하고 요청을 기록한 뒤, 실행이 끝나면 `ax_finish_request`로 결과를 남긴다.
-- 범위: migration `0004_requests_and_limits.sql`, 표 세 개(`request_limits`, `tools`, `requests`), 함수 두 개(`ax_begin_request`, `ax_finish_request`).
-- 제외: MCP 서버·Slack 봇 구현, 별도 정리 타이머, `op_*` 한도 관리 함수(필요 시 후속 migration으로 추가).
+- 범위: 표 세 개(`request_limits`, `tools`, `requests`. `migrations/0004_requests_and_limits.sql`), 함수 두 개(`ax_begin_request`, `ax_finish_request`. `functions/requests.sql`).
+- 제외: MCP 서버·Slack 봇 구현, 별도 정리 타이머, `op_*` 한도 관리 함수(필요하면 `functions/`에 더한다).
 
 ## 규칙
 
@@ -33,18 +33,20 @@
 
 | 함수 | 인자 | `result`와 부가 필드 |
 | --- | --- | --- |
-| `ax_begin_request` | `(p_id uuid, p_channel text, p_tool text, p_slack_user_id text default null, p_linux_account text default null)` | `p_slack_user_id`와 `p_linux_account` 중 정확히 하나만 받는다. 반환: `ok`(`member_id`, `limit_group`, `used`, `limit`, `resets_at`), `repeat`(`outcome`, `finished_at` — `running` 포함, 재실행 금지), `id_taken`, `rate_limited`(`limit_group`, `used`, `limit`, `resets_at`, 미삽입), `not_found`, `inactive`, `unknown_tool`, `forbidden`(운영자 전용 도구), `bad_request`. |
+| `ax_begin_request` | `(p_id uuid, p_channel text, p_tool text, p_slack_user_id text default null, p_linux_account text default null)` | `p_slack_user_id`와 `p_linux_account` 중 정확히 하나만 받는다. 반환: `ok`(`member_id`, `limit_group`, `used`, `limit`, `resets_at`), `repeat`(`outcome`, `finished_at`. `running`이어도 다시 실행하지 않는다), `id_taken`, `rate_limited`(`limit_group`, `used`, `limit`, `resets_at`, 미삽입), `not_found`, `inactive`, `unknown_tool`, `forbidden`(운영자 전용 도구), `bad_request`. |
 | `ax_finish_request` | `(p_id uuid, p_outcome text)` | `p_outcome`은 `'ok'`, `'error'`, `'timeout'`. 반환: `ok`(`outcome`, `finished_at`), `unchanged`(`outcome`, `finished_at`, 이미 끝난 요청), `not_found`, `bad_request`. |
 
 ## 수락 기준
 
-| ID | Given / When | Then | 검증 증거 |
-| --- | --- | --- | --- |
-| 01 | 부원이 MCP 7개 도구에 합산 100회 요청 후 101회째 요청, 이어서 `ask_bot` 10회 요청 후 11회째 요청 | MCP 100건 `ok`·101건 `rate_limited`, `ask_bot` 10건 `ok`·11건 `rate_limited` | `tests/test_requests.py` |
-| 02 | `23:59:59 KST` 요청 100건 후 다음 날 `00:00:00 KST` 요청 | 한도가 초기화되어 `ok`(`used=1`) | `tests/test_requests.py` |
-| 03 | `daily_limit = 0`으로 묶음 중지 | 첫 요청부터 `rate_limited`, `requests` 0건 삽입 | `tests/test_requests.py` |
-| 04 | 같은 `p_id`를 `running` 상태·완료 상태·한도 도달 상태에서 재전송, 다른 주체/도구로 재전송 | 동일 요청은 항상 `repeat`, 다른 주체/도구는 `id_taken` | `tests/test_requests.py` |
-| 05 | 99회 사용 상태에서 20개 동시 `ssc_ax` 연결이 `ax_begin_request` 호출 | 매 회 정확히 1건 `ok`·19건 `rate_limited`; `FOR UPDATE`를 뺀 복사본에서는 초과 통과 | `tests/test_requests.py` |
-| 06 | 91일 지난 행 150건 + 89일 지난 행 5건 상태에서 `ax_begin_request` 2회 호출 | 1회차에 100건, 2회차에 50건 삭제, 89일 행 5건 유지 | `tests/test_requests.py` |
-| 07 | PostgREST(`ssc_web`, `ssc_tcad`)로 호출 및 세 표 직접 조회 | 모두 `403`(`42501`) | `tests/test_contract.py`, `tests/test_requests.py` |
-| 08 | `requests` 1,000행 상태에서 `ax_begin_request`·`ax_finish_request` 50회 DB 실행 시간(`EXPLAIN ANALYZE`) 측정 및 지연 주입 대조군 | DB 실행 p95 <= 20 ms (25 ms 지연 복사본은 20 ms 초과 실패) | `tests/test_requests.py` |
+07의 증거는 `tests/test_contract.py`, 나머지의 증거는 `tests/test_requests.py`다. `test_requests.py`에는 이 번호가 테스트 옆에 있다.
+
+| ID | Given / When | Then |
+| --- | --- | --- |
+| 01 | 부원이 MCP 도구 일곱 개에 모두 100번 요청하고 한 번 더 요청한다. 이어서 `ask_bot`에 10번 요청하고 한 번 더 요청한다 | 100번과 10번은 `ok`이고, 101번째와 11번째는 `rate_limited`다 |
+| 02 | 한국 시각 23:59:59까지 100번 요청한 부원이 다음 날 00:00:00에 요청한다 | `ok`(`used`가 1) |
+| 03 | `daily_limit`이 0인 묶음의 도구를 요청한다 | 첫 요청부터 `rate_limited`이고 행이 생기지 않는다 |
+| 04 | 같은 `p_id`를 도는 중에, 끝난 뒤에, 한도에 닿은 뒤에 다시 보낸다. 다른 부원, 채널, 도구로도 보낸다 | 같은 요청은 언제나 `repeat`이고 다른 요청은 `id_taken`이다 |
+| 05 | 99번 쓴 부원의 요청 20건이 같은 순간에 온다. 세 번 되풀이한다 | 한 건만 `ok`이고 19건은 `rate_limited`다. 잠금을 뺀 복사본에서는 여럿이 `ok`다 |
+| 06 | 91일 지난 행 150건과 89일 지난 행 5건이 있을 때 두 번 요청한다 | 처음에 100건, 다음에 50건이 지워지고 5건은 남는다 |
+| 07 | `ssc_web`과 `ssc_tcad`의 토큰으로 함수를 부르고 세 표를 읽는다 | 모두 403, code `42501` |
+| 08 | 행 1,000건이 있는 DB에서 두 함수를 50번씩 부른다 | DB 안의 실행 시간 p95가 20 ms 이하다 |

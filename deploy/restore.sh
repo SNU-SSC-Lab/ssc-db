@@ -238,8 +238,8 @@ as_postgres createdb --host="$SOCKET" --port="$PORT" --encoding=UTF8 --locale=C.
 as_postgres pg_restore --host="$SOCKET" --port="$PORT" --exit-on-error --single-transaction \
   --dbname="$STAGE_DB" < "$DUMP_FILE"
 
-# 5. Verify migration compatibility + optional .counts, apply any pending migrations on staging,
-#    verify all security invariants, and truncate ssc.sessions BEFORE touching the live database.
+# 5. Verify migration compatibility + optional .counts, apply pending migrations and all of functions/ on
+#    staging, verify all security invariants, and truncate ssc.sessions BEFORE touching the live database.
 if [ -n "$COUNTS" ]; then
   as_postgres "$PYTHON" "$ROOT/deploy/backup_lib.py" verify-staging \
     --database "$STAGE_DB" \

@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -9,15 +10,33 @@ from unittest import mock
 
 import psycopg
 
-from ssc_db.migrate import MIGRATIONS, main, migrate, pending, transaction_control
+from ssc_db import migrate as migrate_module
+from ssc_db.migrate import MIGRATIONS, ROOT, Refused, main, migrate, pending, transaction_control
 from stack import assert_test_database, scratch_database, stack
 
+sys.path.insert(0, str(ROOT / "deploy"))
+import backup_lib  # noqa: E402
 
 ALL = [path.name for path in pending(set(), MIGRATIONS)]
+FUNCTIONS = [path.name for path in sorted((ROOT / "functions").glob("*.sql"))]
 
 
 def quiet(_line: str) -> None:
     pass
+
+
+def checkout(migrations: dict[str, str] = {}, functions: dict[str, str] = {}) -> Path:
+    """A directory like this repository, with the given files. Each argument is {name: sql}."""
+    root = Path(tempfile.mkdtemp())
+    for folder, files in (("migrations", migrations), ("functions", functions)):
+        (root / folder).mkdir()
+        for name, sql in files.items():
+            (root / folder / name).write_text(sql, encoding="utf-8")
+    return root
+
+
+def returns(value: int, name: str = "f") -> str:
+    return f"create or replace function ssc.{name}() returns int language sql as $$ select {value} $$;"
 
 
 class PendingTest(unittest.TestCase):
@@ -82,48 +101,117 @@ class MigrateTest(unittest.TestCase):
         self.assertEqual(migrate(self.url, plan=True, log=quiet), [])
 
     def test_plan_says_up_to_date_only_when_nothing_is_pending(self):
+        every_run = [f"would apply functions/{name}" for name in FUNCTIONS]
         lines: list[str] = []
         migrate(self.url, plan=True, log=lines.append)
-        self.assertEqual(lines, [f"pending {name}" for name in ALL])
+        self.assertEqual(lines, [f"pending {name}" for name in ALL] + every_run)
         migrate(self.url, log=quiet)
         lines.clear()
         migrate(self.url, plan=True, log=lines.append)
-        self.assertEqual(lines, ["migrations up to date"])
+        self.assertEqual(lines, ["migrations up to date"] + every_run)
 
-    def test_a_failing_file_leaves_no_trace(self):
-        d = Path(tempfile.mkdtemp())
-        (d / "0001_ok.sql").write_text("create table ssc.t1 (id int);", encoding="utf-8")
-        (d / "0002_bad.sql").write_text("create table ssc.t2 (id int); select 1/0;", encoding="utf-8")
-        with self.assertRaises(psycopg.Error):
-            migrate(self.url, d, log=quiet)
-        self.assertEqual(self.applied(), ["0001_ok.sql"])
-        self.assertIsNone(self.scalar("select to_regclass('ssc.t2')"))
+    def test_a_database_of_0002_gets_the_new_tables_and_functions_and_keeps_its_members(self):
+        with psycopg.connect(self.url) as conn:
+            conn.execute("create schema ssc; create table ssc.schema_migrations "
+                         "(name text primary key, applied_at timestamptz not null default now())")
+            for name in ALL[:2]:
+                conn.execute((MIGRATIONS / name).read_bytes())
+                conn.execute("insert into ssc.schema_migrations (name) values (%s)", (name,))
+            self.assertEqual(backup_lib._check_privileges(conn), [])        # a dump from then can still be checked
+            conn.execute("select ssc.ax_register_member('U0OLD01', 'old@example.com', 'Old', 'test')")
+        self.assertEqual(migrate(self.url, log=quiet), ALL[2:])
+        with psycopg.connect(self.url) as conn:
+            self.assertEqual(backup_lib._check_privileges(conn), [])
+            conn.execute("update ssc.members set linux_account = 'ssc01'")
+            self.assertEqual(conn.execute("select ssc.ax_my_reservations('ssc01') ->> 'result'").fetchone(), ("ok",))
 
-    def test_a_file_and_its_record_commit_together(self):
-        d = Path(tempfile.mkdtemp())
-        (d / "0001_breaks_the_record.sql").write_text(
-            "create table ssc.t3 (id int); drop table ssc.schema_migrations;", encoding="utf-8")
-        with self.assertRaises(psycopg.Error):
-            migrate(self.url, d, log=quiet)
-        self.assertIsNone(self.scalar("select to_regclass('ssc.t3')"))
-        self.assertEqual(self.applied(), [])
+    def test_a_second_run_changes_no_table(self):
+        columns = ("select string_agg(concat_ws(' ', attrelid::regclass, attname, atttypid::regtype, attnotnull), ', ' "
+                   "order by attrelid, attnum) from pg_attribute join pg_class c on c.oid = attrelid "
+                   "where relnamespace = 'ssc'::regnamespace and attnum > 0")
+        rows = "select jsonb_agg(r order by r.sort_order) from ssc.resources r"
+        migrate(self.url, log=quiet)
+        before = self.scalar(columns), self.scalar(rows)
+        migrate(self.url, log=quiet)
+        self.assertEqual((self.scalar(columns), self.scalar(rows)), before)
 
-    def commits_midway(self) -> Path:
-        d = Path(tempfile.mkdtemp())
-        (d / "0001_ok.sql").write_text("create table ssc.t4 (id int);", encoding="utf-8")
-        (d / "0002_commits.sql").write_text(
-            "create table ssc.t5 (id int); commit; select 1/0;", encoding="utf-8")
-        return d
+    def test_a_run_is_applied_whole_or_not_at_all(self):
+        reads = "create or replace function ssc.a() returns int language sql as $$ select {} from ssc.t1 $$;"
+        root = checkout(migrations={"0001_t1.sql": "create table ssc.t1 (old int); insert into ssc.t1 values (7);"},
+                        functions={"a.sql": reads.format("old")})
+        migrate(self.url, root, log=quiet)
+        renames = "alter table ssc.t1 rename old to fresh;"
+        for files in ({"migrations/0002_bad.sql": renames + " select 1/0;"},
+                      {"migrations/0002_ok.sql": renames},
+                      {"migrations/0002_ok.sql": renames, "functions/b.sql": "select 1/0;"},
+                      {"migrations/0002_breaks_the_record.sql": "drop table ssc.schema_migrations;"}):
+            with self.subTest(files=list(files)):
+                for name, text in files.items():
+                    (root / name).write_text(text, encoding="utf-8")
+                with self.assertRaises(psycopg.Error):
+                    migrate(self.url, root, log=quiet)
+                self.assertEqual((self.applied(), self.scalar("select ssc.a()")), (["0001_t1.sql"], 7))
+                for name in files:
+                    (root / name).unlink()
+
+    def test_a_right_that_left_the_files_is_gone(self):
+        grants = returns(1, "a") + " grant execute on function ssc.a() to {};"
+        may = "select has_function_privilege('{}', 'ssc.a()', 'execute')"
+        root = checkout(functions={"a.sql": grants.format("ssc_web, ssc_ax")})
+        migrate(self.url, root, log=quiet)
+        (root / "functions" / "a.sql").write_text(grants.format("ssc_web"), encoding="utf-8")
+        migrate(self.url, root, log=quiet)
+        self.assertEqual([self.scalar(may.format(role)) for role in ("ssc_web", "ssc_ax")], [True, False])
 
     def test_a_file_that_would_end_the_transaction_stops_the_run_before_any_file(self):
-        with self.assertRaisesRegex(ValueError, "0002_commits.sql.*commit"):
-            migrate(self.url, self.commits_midway(), log=quiet)
-        self.assertIsNone(self.scalar("select to_regclass('ssc.t5')"))
-        self.assertIsNone(self.scalar("select to_regclass('ssc.t4')"))
+        ok, commits = "create table ssc.t4 (id int);", "create table ssc.t5 (id int); commit; select 1/0;"
+        for root in (checkout(migrations={"0001_ok.sql": ok, "0002_commits.sql": commits}),
+                     checkout(migrations={"0001_ok.sql": ok}, functions={"commits.sql": commits})):
+            for plan in (True, False):
+                with self.subTest(root=root, plan=plan):
+                    with self.assertRaisesRegex(ValueError, "commits.sql.*commit"):
+                        migrate(self.url, root, plan=plan, log=quiet)
+                    self.assertIsNone(self.scalar("select to_regclass('ssc.t4')"))
+                    self.assertIsNone(self.scalar("select to_regclass('ssc.t5')"))
 
-    def test_plan_reports_such_a_file(self):
-        with self.assertRaisesRegex(ValueError, "0002_commits.sql.*commit"):
-            migrate(self.url, self.commits_midway(), plan=True, log=quiet)
+    def test_functions_are_applied_on_every_run(self):
+        root = checkout(migrations={"0001_ok.sql": "create table ssc.t6 (id int);"},
+                        functions={"a.sql": returns(1, "a"), "b.sql": returns(1, "b")})
+        migrate(self.url, root, log=quiet)
+        (root / "functions" / "b.sql").write_text(returns(2, "b"), encoding="utf-8")
+        self.assertEqual(migrate(self.url, root, plan=True, log=quiet), [])
+        self.assertEqual(self.scalar("select ssc.b()"), 1)
+        self.assertEqual(migrate(self.url, root, log=quiet), [])
+        self.assertEqual((self.scalar("select ssc.a()"), self.scalar("select ssc.b()")), (1, 2))
+
+    def test_the_function_files_commit_together(self):
+        root = checkout(functions={"a.sql": returns(1, "a"), "b.sql": returns(1, "b")})
+        migrate(self.url, root, log=quiet)
+        (root / "functions" / "a.sql").write_text(returns(2, "a"), encoding="utf-8")
+        (root / "functions" / "b.sql").write_text("select 1/0;", encoding="utf-8")
+        with self.assertRaises(psycopg.Error):
+            migrate(self.url, root, log=quiet)
+        self.assertEqual(self.scalar("select ssc.a()"), 1)
+
+    def test_a_function_may_call_one_of_a_later_file_but_not_one_of_none(self):
+        calls_b = "create or replace function ssc.a() returns int language sql as $$ select ssc.b() $$;"
+        with self.assertRaises(psycopg.errors.UndefinedFunction):
+            migrate(self.url, checkout(functions={"a.sql": calls_b}), log=quiet)
+        migrate(self.url, checkout(functions={"a.sql": calls_b, "b.sql": returns(7, "b")}), log=quiet)
+        self.assertEqual(self.scalar("select ssc.a()"), 7)
+
+    def test_a_function_that_no_file_defines_stops_the_run_until_a_migration_drops_it(self):
+        root = checkout(functions={"a.sql": returns(1, "a"), "b.sql": returns(1, "b")})
+        migrate(self.url, root, log=quiet)
+        (root / "functions" / "a.sql").write_text(returns(2, "a"), encoding="utf-8")
+        (root / "functions" / "b.sql").write_text(returns(2, "b").replace("b()", "b(n int default 0)"), encoding="utf-8")
+        with self.assertRaisesRegex(Refused, r"no file in functions/ defines ssc\.b\(\)"):
+            migrate(self.url, root, log=quiet)
+        self.assertEqual((self.scalar("select ssc.a()"), self.scalar("select ssc.b()")), (1, 1))
+        (root / "migrations" / "0001_drop_b.sql").write_text("drop function if exists ssc.b();", encoding="utf-8")
+        migrate(self.url, root, log=quiet)
+        self.assertEqual((self.scalar("select ssc.a()"), self.scalar("select ssc.b()")), (2, 2))
+        migrate(scratch_database(stack()), root, log=quiet)           # where b() never was
 
     def test_the_command_reports_a_refusal_in_one_line_and_exits_1(self):
         migrate(self.url, log=quiet)
@@ -135,6 +223,14 @@ class MigrateTest(unittest.TestCase):
                     contextlib.redirect_stderr(stderr):
                 self.assertEqual(main(argv), 1)
                 self.assertRegex(stderr.getvalue(), r"\Aapplied but missing from .*: 0000_gone\.sql\n\Z")
+
+    def test_the_command_reports_an_error_of_the_database_in_one_line(self):
+        root = checkout(functions={"a.sql": "select 1/0;"})
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {"DATABASE_URL": self.url}), contextlib.redirect_stderr(stderr), \
+                mock.patch.object(migrate_module, "migrate", lambda url, **options: migrate(url, root, log=quiet)):
+            self.assertEqual(main([]), 1)
+        self.assertEqual(stderr.getvalue(), "functions/a.sql: division by zero (nothing was changed)\n")
 
     def test_two_runners_apply_each_file_once(self):
         results, errors = [], []

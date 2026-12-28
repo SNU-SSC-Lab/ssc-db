@@ -1,9 +1,11 @@
 # ssc-db
 
-SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 네 가지가 있다.
+SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 여섯 가지가 있다.
 
-- `migrations/`: PostgreSQL 스키마 `ssc`를 만드는 SQL 파일 목록
-- `ssc_db/migrate.py`: 그 목록을 DB에 적용하는 실행기
+- `migrations/`: PostgreSQL 스키마 `ssc`의 표, 역할, 처음 넣는 행을 만드는 SQL 파일 목록. 한 번씩만 적용한다
+- `functions/`: 함수와 실행 권한. 실행기가 돌 때마다 모두 다시 넣는다
+- `ssc_db/migrate.py`: 두 폴더를 DB에 적용하는 실행기
+- `ssc_db/contract.py`: 역할마다 부를 수 있는 함수의 목록
 - `tests/`: 계약을 지키는 테스트
 - `deploy/`: DB 기계에 설치하는 스크립트
 
@@ -13,13 +15,14 @@ SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 네 �
 
 어떤 역할도 표를 직접 읽거나 쓰지 못한다. 모든 읽기와 쓰기는 `SECURITY DEFINER` 함수를 거친다. 함수 이름의 접두사가 부르는 쪽을 말한다.
 
-| 부르는 쪽 | 역할 | 부를 수 있는 함수 |
+| 부르는 쪽 | 역할 | 접두사 |
 | --- | --- | --- |
-| 사이트 | `ssc_web` | `web_login`, `web_session`, `web_logout`, `web_machines`, `web_reserve`, `web_change_end`, `web_cancel`, `web_free_seat`, `op_members`, `op_update_member`, `op_cancel`, `op_set_open`, `op_set_resource` |
-| ax-server | `ssc_ax` | `ax_register_member`, `ax_set_active`, `ax_members`, `ax_machines`, `ax_reserve`, `ax_cancel`, `ax_my_reservations`, `ax_reservation_events`, `ax_begin_request`, `ax_finish_request` |
-| TCAD 에이전트 | `ssc_tcad` | `tcad_machines`, `tcad_reserve`, `tcad_cancel`, `tcad_free_seat`, `tcad_sync` |
-| migration 실행기 | 소유자 | 전부 |
+| 사이트 | `ssc_web` | `web_`, 운영자 화면은 `op_` |
+| ax-server | `ssc_ax` | `ax_` |
+| TCAD 에이전트 | `ssc_tcad` | `tcad_` |
+| 없음. 다른 함수가 안에서 부른다 | 없음 | `_` |
 
+- 함수의 목록은 `ssc_db/contract.py`에 있고, 인자와 답은 SPEC에 있다. 테스트가 DB와 사이트 앞의 nginx를 이 목록과 비교한다.
 - `ssc_web`, `ssc_ax`, `ssc_tcad`는 로그인할 수 없는 역할이다. 로그인 역할과 비밀번호는 Git 밖에서 만든다.
 - 운영자 권한은 `members.role = 'operator'`다. `op_*` 함수가 세션에서 확인한다.
 - 캠퍼스 안의 서비스는 PostgreSQL 프로토콜로, 사이트는 PostgREST가 내보내는 HTTP로 같은 함수를 부른다.
@@ -42,16 +45,16 @@ DB에 적용할 때는 소유자 연결을 `DATABASE_URL`로 준다. 값을 화�
 
 ```bash
 uv run --frozen python -m ssc_db.migrate --plan   # 적용할 파일만 본다. DB를 바꾸지 않는다
-uv run --frozen python -m ssc_db.migrate          # 파일마다 트랜잭션 하나로 적용한다
+uv run --frozen python -m ssc_db.migrate          # 새 migration은 파일마다, functions/는 모두 한 트랜잭션으로 적용한다
 ```
 
 ## DB 기계에 설치
 
-`deploy/install.sh`가 PostgreSQL 16과 PostgREST를 설치하고 migration을 적용한다. 순서와 설치 뒤의 상태는 [deploy/README.md](deploy/README.md)에 있다.
+`deploy/install.sh`가 PostgreSQL 16과 PostgREST를 설치하고 실행기를 돌린다. 순서와 설치 뒤의 상태는 [deploy/README.md](deploy/README.md)에 있다.
 
 ## migration 규칙
 
-- 새 migration은 다음 번호의 새 파일이다. 이름은 `migrations/NNNN_이름.sql`이고 번호는 빈틈 없이 이어진다.
+- 새 migration은 다음 번호의 새 파일이다. 이름은 `migrations/NNNN_이름.sql`이고 번호는 빈틈 없이 이어진다. 함수는 넣지 않는다.
 - 적용한 파일은 고치지 않는다. `migrations.lock`이 파일마다 sha256을 적고 테스트가 비교한다.
 - 파일 안에 `begin`, `commit`, `rollback`을 쓰지 않는다. 실행기가 파일마다 트랜잭션을 열고 닫는다. 최상위에 있으면 실행기가 적용 전에 멈춘다.
 - 파일을 더하면 잠금 파일에 한 줄을 더한다.
@@ -60,4 +63,10 @@ uv run --frozen python -m ssc_db.migrate          # 파일마다 트랜잭션 �
 (cd migrations && sha256sum NNNN_이름.sql | sed 's/ \*/  /') >> migrations.lock
 ```
 
-- `0001_members.sql`은 사이트 저장소(`ssc_website`)에서 그대로 가져온 파일이다. 사이트 저장소의 사본은 동결이고, 사이트가 이 DB로 옮겨 올 때 지운다.
+- `0001_members.sql`은 사이트 저장소(`ssc_website`)에서 그대로 가져온 파일이다. 사이트 저장소의 사본은 동결이고, 사이트가 이 DB로 옮겨 올 때 지운다. 이 파일에는 함수도 들어 있다. 지금 쓰는 것은 `functions/members.sql`이다.
+
+## 함수 규칙
+
+- 함수는 `functions/`의 파일에서 바로 고친다. 형태는 `create or replace function`이다. `drop function`은 쓰지 않는다.
+- 부를 역할이 있는 함수는 같은 파일에서 `grant execute`로 권한을 주고 `ssc_db/contract.py`에 이름을 더한다. 사이트가 부르는 함수는 `deploy/nginx-ssc-db.conf`에도 더한다.
+- 함수를 없애거나 인자나 답의 모양을 바꾸면 새 migration에 옛 함수의 `drop function if exists`를 넣는다. `if exists`가 없으면 새 DB에서 실패한다. 빠뜨리면 이미 쓰던 DB에서 실행기가 멈춘다.

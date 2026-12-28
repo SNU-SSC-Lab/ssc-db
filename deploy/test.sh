@@ -247,7 +247,7 @@ fi
 in_box mv /tmp/good-nginx-ssc-db.conf "$SRC/deploy/nginx-ssc-db.conf"
 in_box nginx -t >/dev/null || fail "nginx -t failed after rollback"
 
-# 3. nginx boundary checks: 13 allowlisted RPCs reachable, 32 KiB 413, valid burst 429,
+# 3. nginx boundary checks: allowlisted RPCs reachable, 32 KiB 413, valid burst 429,
 #    400 r/s invalid-site-key fake-token flood does NOT starve 30 valid site requests,
 #    /healthz 502 when PostgREST stopped, access log leaks 0 secrets, and 200-call perf + RSS.
 # Confirm nginx strips X-SSC-Site-Key before proxying to PostgREST.
@@ -260,6 +260,7 @@ from pathlib import Path
 sys.path.insert(0, "/opt/ssc-db")
 sys.path.insert(0, "/opt/ssc-db/deploy")
 import jwt_lib
+from ssc_db.contract import CONTRACT
 from ssc_db.rest import Rest, get, rpc, token
 
 jwks = jwt_lib.parse_jwks_text(Path("/etc/ssc-db/jwt.jwks").read_text(encoding="utf-8"))
@@ -271,13 +272,9 @@ hdr = {"X-SSC-Site-Key": site_key}
 tok_seed = secrets.token_hex(32)
 arg = {"p_token_hash": "\\x" + tok_seed}
 
-# All 13 allowlisted web_*/op_* RPC paths reach PostgREST (empty args -> JSON PGRST202 from PostgREST);
+# Every web_*/op_* RPC path of the contract reaches PostgREST (empty args -> JSON PGRST202 from PostgREST);
 # ax_*/tcad_*/_* paths are rejected by nginx itself (404 HTML, never JSON from PostgREST).
-for fn in (
-    "web_login", "web_session", "web_logout",
-    "web_machines", "web_reserve", "web_change_end", "web_cancel", "web_free_seat",
-    "op_members", "op_update_member", "op_cancel", "op_set_open", "op_set_resource",
-):
+for fn in CONTRACT["ssc_web"]:
     st, body = rpc(front, fn, web, {}, headers=hdr)
     assert isinstance(body, dict) and body.get("code") == "PGRST202", f"allowlisted RPC {fn} did not reach PostgREST: {(st, body)}"
 for blocked in ("ax_members", "ax_reserve", "tcad_sync", "tcad_machines", "_session_member"):
@@ -753,7 +750,8 @@ leftover_stage=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
 [ -z "$leftover_stage" ] || fail "future-migration refusal left staging DB: $leftover_stage"
 
 # 5. Direct SHA-256 comparison rejects tampered dump even when original dump sits in the same folder;
-#    tampered .counts and broken privilege invariants in dump are refused before swap; flock -n rejects concurrent runs.
+#    tampered .counts, broken privilege invariants, and a function this checkout does not define are refused before
+#    swap; flock -n rejects concurrent runs.
 restore_stem=${restore_dump%.dump}
 in_box bash -c "
   set -euo pipefail
@@ -777,21 +775,21 @@ printf '%s\n' "$sha_neg_out" | grep -q 'checksum mismatch' || fail "expected che
 [ "$counts_neg_rc" -ne 0 ] || fail "restore.sh accepted tampered .counts"
 printf '%s\n' "$counts_neg_out" | grep -q 'ssc.members: expected 99, got 3' || fail "expected count mismatch: $counts_neg_out"
 
-in_box runuser -u postgres -- bash -c "
-  set -euo pipefail
-  createdb --encoding=UTF8 --locale=C.UTF-8 --template=template0 ssc_badpriv_src
-  pg_restore --exit-on-error --single-transaction --dbname=ssc_badpriv_src '$restore_dump'
-  psql -X -q -v ON_ERROR_STOP=1 -d ssc_badpriv_src -c 'grant select on ssc.members to ssc_web'
-  pg_dump --format=custom --file=/tmp/badpriv.dump ssc_badpriv_src
-  dropdb --force ssc_badpriv_src
-"
-set +e
-badpriv_out=$(in_box bash "$SRC/deploy/restore.sh" /tmp/badpriv.dump --replace 2>&1)
-badpriv_rc=$?
-set -e
-in_box rm -f /tmp/badpriv.dump
-[ "$badpriv_rc" -ne 0 ] || fail "restore.sh accepted dump with table grant violation"
-printf '%s\n' "$badpriv_out" | grep -q 'unexpected table privilege SELECT for ssc_web' || fail "missing privilege failure: $badpriv_out"
+refuse_dump_after() { # refuse_dump_after <sql run before the dump> <what restore.sh must say>
+  in_box runuser -u postgres -- bash -c "
+    set -euo pipefail
+    createdb --encoding=UTF8 --locale=C.UTF-8 --template=template0 ssc_bad_src
+    pg_restore --exit-on-error --single-transaction --dbname=ssc_bad_src '$restore_dump'
+    psql -X -q -v ON_ERROR_STOP=1 -d ssc_bad_src -c '$1'
+    pg_dump --format=custom --file=/tmp/bad.dump ssc_bad_src
+    dropdb --force ssc_bad_src
+  "
+  ! bad_out=$(in_box bash "$SRC/deploy/restore.sh" /tmp/bad.dump --replace 2>&1) || fail "restore.sh accepted a dump after: $1"
+  in_box rm -f /tmp/bad.dump
+  grep -qF "$2" <<<"$bad_out" || fail "restore.sh did not say '$2': $bad_out"
+}
+refuse_dump_after 'grant select on ssc.members to ssc_web' 'unexpected table privilege SELECT for ssc_web'
+refuse_dump_after 'create function ssc.web_newer() returns int return 1' 'no file in functions/ defines ssc.web_newer()'
 
 # Concurrent restore.sh fails immediately under flock -n (root-owned lock under /run/ssc-db).
 in_box bash -c '
@@ -903,7 +901,7 @@ verify >/dev/null || fail "verify.py failed after restore.sh --replace"
 in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "follow-up install.sh failed after restore"
 
 # Older dump (0002-only, with sibling .counts and .sha256): restore-check.sh must pass (no false exit 20
-# from missing 0003 role ssc_tcad), and restore.sh --replace must upgrade it through 0003 cleanly.
+# from missing 0003 role ssc_tcad), and restore.sh --replace must give it the new tables and functions.
 in_box runuser -u postgres -- bash -c "
   set -euo pipefail
   createdb --encoding=UTF8 --locale=C.UTF-8 --template=template0 ssc_older_0002
@@ -932,6 +930,22 @@ in_box rm -rf /tmp/older-0002
   || fail "0002 dump upgrade did not seed pc resources"
 in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py" verify-privileges --database ssc >/dev/null \
   || fail "upgraded 0002 dump failed privilege invariants"
+
+# The runner on that database: another run changes nothing in it, and after one changed line in functions/ only
+# that line of that function differs.
+dump_ssc() { in_box runuser -u postgres -- pg_dump --restrict-key=test ssc; }
+upgraded=$(dump_ssc)
+grep -q '^CREATE TABLE ssc.takeovers' <<<"$upgraded" || fail "0002 dump upgrade made no table takeovers"
+grep -q '^CREATE FUNCTION ssc.tcad_sync' <<<"$upgraded" || fail "0002 dump upgrade made no function tcad_sync"
+in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "install.sh failed after the 0002 dump upgrade"
+[ "$upgraded" = "$(dump_ssc)" ] || fail "another run of the migration runner changed the database"
+in_box sed -i "s/interval '90 days'/interval '91 days'/" "$SRC/functions/requests.sql"
+in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "install.sh failed after a changed function file"
+in_box sed -i "s/interval '91 days'/interval '90 days'/" "$SRC/functions/requests.sql"
+edited=$(dump_ssc)
+changed=$(diff <(echo "$upgraded") <(echo "$edited") || true)
+[ "$(grep '^>' <<<"$changed")" = ">     select id from ssc.requests where started_at < now() - interval '91 days'" ] \
+  && [ "$(grep -c '^<' <<<"$changed")" = 1 ] || fail "one changed line in functions/ changed this: $changed"
 
 # Older dump (0001-only, owned 0600 root:root in /root, no sibling .sha256/.counts): announces skipped checks and upgrades through 0003 before swap.
 in_box runuser -u postgres -- bash -c "
@@ -1321,7 +1335,7 @@ for port in 80 3000 3001 5432 8080; do
   fi
 done
 
-step "DE-P1b: PostgreSQL TLS 1.3 role-scoped access, cert hot-reload, bootstrap-operator, restore, and TLS perf"
+step "DE-P1b: PostgreSQL TLS 1.3 role-scoped access, cert hot-reload, members.sh, restore, and TLS perf"
 # 1. Generate synthetic CA, two leaf certs with SAN DNS:db-test.example.invalid, a mismatched key, and an encrypted key.
 in_box bash -c '
   set -euo pipefail
@@ -1512,18 +1526,9 @@ served_remote_fp=$(docker exec "$CLIENT" bash -c \
 [ "$served_remote_fp" = "$cert2_fp" ] \
   || fail "remote client did not observe cert2 after reload (got '$served_remote_fp', want '$cert2_fp')"
 
-# 3. Privilege invariants (backup_lib._check_privileges and test_contract.wrong_executors) report 0 errors.
+# 3. Privilege invariants (backup_lib._check_privileges) report 0 errors.
 in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py" verify-privileges --database ssc >/dev/null \
   || fail "backup_lib verify-privileges failed with ssc_ax_app/ssc_tcad_app present"
-docker exec -i "$BOX" runuser -u postgres -- "$SRC/.venv/bin/python" - <<'PY'
-import sys, psycopg
-sys.path.insert(0, "/opt/ssc-db")
-sys.path.insert(0, "/opt/ssc-db/tests")
-import test_contract
-with psycopg.connect("postgresql:///ssc?host=/run/postgresql", autocommit=True) as conn:
-    wrong = test_contract.wrong_executors(conn)
-    assert not wrong, f"wrong_executors reported errors: {wrong}"
-PY
 verify >/dev/null || fail "verify.py failed after DE-P1b configuration"
 
 # 4. members.sh: empty-operator rejection, atomic PII-safe import failure, --plan dry run,

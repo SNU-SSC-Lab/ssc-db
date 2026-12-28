@@ -1,55 +1,20 @@
 """The contract as a caller sees it over PostgREST, and the function privileges behind it.
 
-Each test pins acceptance rows of SPEC-0001.
+The numbers beside the tests are acceptance rows of SPEC-0001.
 """
-import hashlib
+import re
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
 
+from ssc_db.contract import CONTRACT, EXECUTORS, OUTSIDE, wrong_executors
+from ssc_db.migrate import ROOT
 from ssc_db.rest import get, rpc, token
-from stack import assert_test_database, stack
+from stack import assert_test_database, digest, stack, wait_for_lock
 
 MAIL = "synthetic.case@example.com"
-
-# Who may execute a function of schema ssc, by the prefix of its name.
-CALLERS = {"web_": {"ssc_web"}, "op_": {"ssc_web"}, "ax_": {"ssc_ax"}, "tcad_": {"ssc_tcad"}, "_": set()}
-# Each function of schema ssc, its prefix, and every way a role other than a superuser holds it.
-# A role that can log in counts only for a direct grant: ax-server's login is a member of ssc_ax, and that is no fault.
-# Any other role counts as soon as it is a member of a grantee, because SET ROLE needs no inheritance.
-EXECUTORS = """
-    select f.oid::regprocedure::text, substring(f.proname from '^[^_]*_'), array(
-             select 'public' where has_function_privilege('public', f.oid, 'execute')
-             union all
-             select r.rolname::text from pg_roles r
-              where not r.rolsuper and exists (
-                      select from aclexplode(f.proacl) a
-                       where a.grantee <> 0 and (a.grantee = r.oid or not r.rolcanlogin
-                                                 and pg_has_role(r.oid, a.grantee, 'member')))
-             union all
-             select a.grantee::regrole::text || ' with grant option' from aclexplode(f.proacl) a where a.is_grantable
-             union all
-             select 'owner ' || f.proowner::regrole::text
-              where f.proowner <> (select nspowner from pg_namespace where oid = f.pronamespace))
-      from pg_proc f where f.pronamespace = 'ssc'::regnamespace
-"""
-# Functions made after the database was created (OID 16384 and up), outside schema ssc, that no extension owns.
-OUTSIDE = """
-    select f.oid::regprocedure::text from pg_proc f
-     where f.pronamespace <> 'ssc'::regnamespace and f.oid >= 16384
-       and not exists (select from pg_depend
-                        where classid = 'pg_proc'::regclass and objid = f.oid and deptype = 'e')
-"""
-
-
-def wrong_executors(conn: psycopg.Connection) -> dict[str, list[str]]:
-    return {function: roles for function, prefix, roles in conn.execute(EXECUTORS)
-            if set(roles) != CALLERS.get(prefix)}
-
-
-def digest(seed: str) -> str:
-    return "\\x" + hashlib.sha256(seed.encode()).hexdigest()
 
 
 class ContractTest(unittest.TestCase):
@@ -115,8 +80,8 @@ class ContractTest(unittest.TestCase):
     def test_tables_are_not_readable(self):                                  # 07
         tables = (
             "members", "sessions", "member_events",
-            "machines", "resources", "reservations", "reservation_amounts",
-            "reservation_events", "machine_state", "machine_samples", "machine_orders",
+            "machines", "resources", "bundles", "reservations", "takeovers",
+            "stop_requests", "reservation_events", "machine_samples",
             "request_limits", "tools", "requests",
         )
         for table in tables:
@@ -183,6 +148,27 @@ class ContractTest(unittest.TestCase):
                 " and has_function_privilege('public', oid, 'execute')").fetchall()
         self.assertEqual(open_to_all, [])
 
+    def test_every_function_with_a_caller_fixes_its_schema_and_its_time_zone(self):
+        with psycopg.connect(self.stack.owner_url) as conn:
+            settings = {tuple(row[0] or ()) for row in conn.execute(
+                "select proconfig from pg_proc where pronamespace = 'ssc'::regnamespace and prosecdef")}
+        self.assertEqual(settings, {("search_path=ssc, pg_temp", "TimeZone=UTC")})
+
+    def test_a_login_and_a_deactivation_do_not_block_each_other(self):
+        self.register("U0SYNTH01", MAIL)
+        self.assertEqual(self.login(MAIL, sub="sub"), (200, "ok"))
+        url = self.stack.owner_url
+        with psycopg.connect(url) as leaving, psycopg.connect(url) as entering, ThreadPoolExecutor(1) as pool:
+            leaving.execute("update ssc.sessions set expires_at = created_at + interval '1 microsecond'")
+            leaving.commit()
+            leaving.execute("select from ssc.members for update")          # as ax_set_active does first
+            answer = pool.submit(lambda: entering.execute(
+                "select ssc.web_login(%s, 'sub', %s, interval '1 day')", (MAIL, bytes(32))).fetchone()[0])
+            wait_for_lock(leaving)
+            leaving.execute("select ssc.ax_set_active('U0SYNTH01', false, 'test')")
+            leaving.commit()
+            self.assertEqual(answer.result(30), "inactive")
+
     def test_a_new_function_starts_with_no_caller(self):                     # 18
         with psycopg.connect(self.stack.owner_url) as conn, conn.transaction(force_rollback=True):
             conn.execute("create function ssc.probe() returns int language sql as 'select 1'")
@@ -193,6 +179,21 @@ class ContractTest(unittest.TestCase):
         with psycopg.connect(self.stack.owner_url) as conn:
             self.assertEqual(wrong_executors(conn), {})
 
+    def test_each_role_may_call_exactly_the_contract(self):
+        callable_by = ("select array_agg(distinct proname::text) from pg_proc "
+                       "where pronamespace = 'ssc'::regnamespace and has_function_privilege(%s, oid, 'execute')")
+        with psycopg.connect(self.stack.owner_url) as conn:
+            for role, functions in CONTRACT.items():
+                with self.subTest(role=role):
+                    self.assertEqual(set(conn.execute(callable_by, (role,)).fetchone()[0]), functions)
+
     def test_no_function_is_outside_the_schema(self):                        # 20
         with psycopg.connect(self.stack.owner_url) as conn:
             self.assertEqual(conn.execute(OUTSIDE).fetchall(), [])
+
+
+class SiteProxyTest(unittest.TestCase):
+    def test_the_site_reaches_exactly_the_functions_of_its_role(self):
+        proxy = (ROOT / "deploy" / "nginx-ssc-db.conf").read_text(encoding="utf-8")
+        (names,) = re.findall(r"location ~ \^/rpc/\((.+)\)\$", proxy)
+        self.assertEqual(sorted(names.split("|")), sorted(CONTRACT["ssc_web"]))
