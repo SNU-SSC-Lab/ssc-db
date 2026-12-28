@@ -96,6 +96,15 @@ sudo bash /opt/ssc-db/deploy/members.sh set U0MEM01 --account ssc02 --role membe
 - 같은 플래그로 다시 실행하면 비밀번호를 바꾸지 않고 PostgreSQL도 재시작하지 않는다. 재시작·리로드·TLS 1.3 핸드셰이크에 실패하면 이전 설정으로 자동 되돌린다.
 - `ssc_ax_app`과 `ssc_tcad_app`은 각각 `ssc_ax`와 `ssc_tcad`의 `LOGIN INHERIT` 멤버이며 직접 표·함수 권한을 가지지 않는다. `deploy/backup_lib.py`의 권한 불변식과 `tests/test_contract.py`가 `ssc_db/contract.py`로 이를 유지한다.
 
+## 새 기수를 넣는다
+
+활동 기록은 날짜로 기수를 정한다([SPEC-0004](../SPEC/0004-records.md)). 새 기수가 시작하면 admin이 한 줄을 넣는다. 시작한 날을 고치면 기록의 기수가 바로 바뀐다.
+
+```bash
+sudo -u postgres psql -d ssc -c "insert into ssc.generations (number, started_on) values (3, '2027-03-01')"
+sudo -u postgres psql -d ssc -c "update ssc.generations set started_on = '2027-03-02' where number = 3"
+```
+
 ## 백업과 복구 대조
 
 `ssc-db-backup.timer` (`Persistent=true`)가 매일 03:00 KST(+ 최대 10분 무작위 지연)에 `ssc-db-backup.service` (`TimeoutStartSec=10min`)를 실행한다. 서비스는 `postgres` 사용자로 `deploy/backup.sh`를 돌려 `pg_export_snapshot()`과 `pg_dump --format=custom --lock-wait-timeout=10s --snapshot=...`으로 한 시점의 `.dump`, 표별 행 수·migration·`DEPLOYED_COMMIT` 목록(`.counts`), 체크섬(`.sha256`)을 숨겨진 스테이징 디렉터리에 기록한다. 이어서 `deploy/restore-check.sh`가 `flock`으로 직렬화한 임시 DB에 복구해 행 수·migration·스키마 권한·표 권한 0건·RLS(정책 0건)·함수 권한·`ALTER DEFAULT PRIVILEGES`를 대조한 뒤에만 `/var/backups/ssc-db/local/`로 옮긴다.

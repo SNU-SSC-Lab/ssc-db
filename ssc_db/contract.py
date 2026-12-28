@@ -8,11 +8,15 @@ CONTRACT = {
     "ssc_web": {
         "web_login", "web_session", "web_logout",
         "web_machines", "web_reserve", "web_change_end", "web_cancel", "web_take_over",
-        "op_members", "op_update_member", "op_cancel", "op_set_open", "op_set_resource", "op_stop_calculation"},
+        "web_records", "web_record",
+        "op_members", "op_update_member", "op_cancel", "op_set_open", "op_set_resource", "op_stop_calculation",
+        "op_withdraw", "op_end_team"},
     "ssc_ax": {
         "ax_register_member", "ax_set_active", "ax_members",
         "ax_machines", "ax_reserve", "ax_change_end", "ax_cancel", "ax_take_over",
-        "ax_my_reservations", "ax_reservation_events", "ax_begin_request", "ax_finish_request"},
+        "ax_my_reservations", "ax_reservation_events", "ax_begin_request", "ax_finish_request",
+        "ax_open_source", "ax_save_record", "ax_save_file_part", "ax_close_source", "ax_drop_source",
+        "ax_find_records", "ax_read_record"},
     "ssc_tcad": {
         "tcad_machines", "tcad_reserve", "tcad_change_end", "tcad_cancel", "tcad_take_over",
         "tcad_stop_calculation", "tcad_sync"},
