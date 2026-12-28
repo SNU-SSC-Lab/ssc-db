@@ -6,15 +6,16 @@
 
 ## 사용자 시나리오·범위·제외 범위
 
-- AX 서버(Slack 질문 봇과 부원 AI 세션 MCP 서버)는 도구를 실행하기 전에 `ax_begin_request`를 불러 부원 활성 여부·권한·하루 한도를 검사하고 요청을 기록한 뒤, 실행이 끝나면 `ax_finish_request`로 결과를 남긴다.
+- AX 서버는 부원의 AI가 부른 도구를 실행하기 전에 `ax_begin_request`를 불러 부원 활성 여부·권한·하루 한도를 검사하고 요청을 기록한 뒤, 실행이 끝나면 `ax_finish_request`로 결과를 남긴다.
 - 범위: 표 세 개(`request_limits`, `tools`, `requests`. `migrations/0004_requests_and_limits.sql`), 함수 두 개(`ax_begin_request`, `ax_finish_request`. `functions/requests.sql`).
-- 제외: MCP 서버·Slack 봇 구현, 별도 정리 타이머, `op_*` 한도 관리 함수(필요하면 `functions/`에 더한다).
+- 제외: 도구의 구현, Slack 질문 봇의 한도, 별도 정리 타이머, `op_*` 한도 관리 함수(필요하면 `functions/`에 더한다).
 
 ## 규칙
 
 1. **한도는 묶음 단위다.** `request_limits`가 묶음별 하루 한도를 갖고, `tools`가 각 도구를 묶음에 연결한다.
-   - `mcp` 묶음(하루 100회): `machine_status`, `my_reservations`, `reserve`, `cancel_reservation`, `notion_search`, `github_repo`, `slack_search`, `records_search`, `record_read` 아홉 도구가 부원 한 명의 하루 100회를 함께 쓴다.
-   - `ask` 묶음(하루 10회): `ask_bot`이 따로 하루 10회를 쓴다.
+   - 묶음은 `mcp`(하루 100회) 하나다. `notion_search`, `slack_search`, `records_search`, `record_read` 네 도구가 부원 한 명의 하루 100회를 함께 쓴다.
+   - 예약과 기계의 상태는 PC의 명령이, GitHub는 부원 자신의 로그인이 맡는다. Slack 질문 봇은 자기 한도를 스스로 센다. 그래서 그 도구들은 `0007_tools_in_use.sql`이 지웠다.
+   - **owner 이상은 세기만 하고 막지 않는다.** `used`가 `limit`을 넘을 수 있다. 묶음을 끄면 owner도 쓰지 못한다.
    - 별도 `enabled` 열은 두지 않는다. 묶음을 끄려면 `daily_limit`을 `0`으로 둔다.
 2. **하루의 경계는 한국 시각(`Asia/Seoul`) 자정**이다. 쓴 횟수는 별도 카운터 표를 두지 않고 `ssc.requests`의 당일 행을 센다.
 3. **활성 여부는 매 요청마다 DB에서 직접 본다.** 캐시를 쓰지 않는다.
@@ -33,7 +34,7 @@
 
 | 함수 | 인자 | `result`와 부가 필드 |
 | --- | --- | --- |
-| `ax_begin_request` | `(p_id uuid, p_channel text, p_tool text, p_slack_user_id text default null, p_linux_account text default null)` | `p_slack_user_id`와 `p_linux_account` 중 정확히 하나만 받는다. 반환: `ok`(`member_id`, `limit_group`, `used`, `limit`, `resets_at`), `repeat`(`outcome`, `finished_at`. `running`이어도 다시 실행하지 않는다), `id_taken`, `rate_limited`(`limit_group`, `used`, `limit`, `resets_at`, 미삽입), `not_found`, `inactive`, `unknown_tool`, `forbidden`(운영자 전용 도구), `bad_request`. |
+| `ax_begin_request` | `(p_id uuid, p_channel text, p_tool text, p_slack_user_id text default null, p_linux_account text default null)` | `p_slack_user_id`와 `p_linux_account` 중 정확히 하나만 받는다. 반환: `ok`(`member_id`, `limit_group`, `used`, `limit`, `resets_at`), `repeat`(`outcome`, `finished_at`. `running`이어도 다시 실행하지 않는다), `id_taken`, `rate_limited`(`limit_group`, `used`, `limit`, `resets_at`, 미삽입), `not_found`, `inactive`, `unknown_tool`, `forbidden`(owner 전용 도구), `bad_request`. |
 | `ax_finish_request` | `(p_id uuid, p_outcome text)` | `p_outcome`은 `'ok'`, `'error'`, `'timeout'`. 반환: `ok`(`outcome`, `finished_at`), `unchanged`(`outcome`, `finished_at`, 이미 끝난 요청), `not_found`, `bad_request`. |
 
 ## 수락 기준
@@ -42,7 +43,7 @@
 
 | ID | Given / When | Then |
 | --- | --- | --- |
-| 01 | 부원이 MCP 도구 아홉 개에 모두 100번 요청하고 한 번 더 요청한다. 이어서 `ask_bot`에 10번 요청하고 한 번 더 요청한다 | 100번과 10번은 `ok`이고, 101번째와 11번째는 `rate_limited`다 |
+| 01 | 부원과 owner가 도구 네 개에 모두 100번 요청하고 한 번 더 요청한다 | 부원의 101번째는 `rate_limited`다. owner의 101번째는 `ok`이고 기록은 101줄이다 |
 | 02 | 한국 시각 23:59:59까지 100번 요청한 부원이 다음 날 00:00:00에 요청한다 | `ok`(`used`가 1) |
 | 03 | `daily_limit`이 0인 묶음의 도구를 요청한다 | 첫 요청부터 `rate_limited`이고 행이 생기지 않는다 |
 | 04 | 같은 `p_id`를 도는 중에, 끝난 뒤에, 한도에 닿은 뒤에 다시 보낸다. 다른 부원, 채널, 도구로도 보낸다 | 같은 요청은 언제나 `repeat`이고 다른 요청은 `id_taken`이다 |

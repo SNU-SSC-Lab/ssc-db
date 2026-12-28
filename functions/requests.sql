@@ -68,7 +68,8 @@ begin
    where r.member_id = v_member.id and t.request_limit = v_tool.request_limit and r.started_at >= v_today;
   v_quota := jsonb_build_object('limit_group', v_tool.request_limit, 'limit', v_limit,
                                 'resets_at', v_today + interval '24 hours');
-  if v_used >= v_limit then
+  -- An owner is counted, but only a limit of 0, which turns the tools off, stops an owner.
+  if v_used >= v_limit and (v_member.role < 'owner' or v_limit = 0) then
     return v_quota || jsonb_build_object('result', 'rate_limited', 'used', v_used);
   end if;
 
