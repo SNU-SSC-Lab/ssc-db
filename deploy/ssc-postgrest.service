@@ -11,6 +11,11 @@ Environment=PGRST_DB_SCHEMAS=ssc
 Environment=PGRST_DB_ANON_ROLE=web_anon
 Environment=PGRST_SERVER_HOST=127.0.0.1
 Environment=PGRST_SERVER_PORT=3000
+Environment=PGRST_OPENAPI_MODE=disabled
+Environment=PGRST_ADMIN_SERVER_HOST=127.0.0.1
+Environment=PGRST_ADMIN_SERVER_PORT=3001
+Environment=PGRST_DB_MAX_ROWS=500
+Environment=PGRST_DB_POOL_ACQUISITION_TIMEOUT=5
 EnvironmentFile=/etc/ssc-db/postgrest.env
 ExecStart=/usr/local/bin/postgrest
 ExecReload=/bin/kill -USR1 $MAINPID

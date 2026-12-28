@@ -121,6 +121,11 @@ class ContractTest(unittest.TestCase):
                 self.assertEqual(status, 403, f"{table} answered {body}")
                 self.assertEqual(body["code"], "42501", table)
 
+    def test_openapi_root_is_disabled(self):
+        for bearer in (None, self.web, self.ax, self.tcad):
+            status, _ = get(self.stack, "/", bearer)
+            self.assertEqual(status, 404)
+
     def test_requests_without_a_valid_token_are_refused(self):               # 08, 09, 10, 11
         self.assertEqual(self.session(bearer=None)[0], 401)
         status, body = self.session(bearer=token("ssc_web", "x" * 48))

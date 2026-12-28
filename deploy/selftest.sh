@@ -12,6 +12,7 @@ TEST_DATABASE=ssc_test # tests/stack.py refuses a database whose name does not s
 TEST_ROLE=ssc_selftest
 SOCKET=/run/postgresql
 PORT=3999
+ADMIN_PORT=3998
 POSTGREST=/usr/local/bin/postgrest
 
 die() { printf 'selftest: %s\n' "$*" >&2; exit 1; }
@@ -51,14 +52,18 @@ grant ssc_web, ssc_ax, ssc_tcad, web_anon to $TEST_ROLE;
 SQL
 
 export SSC_DB_TEST_REST="http://127.0.0.1:$PORT"
+export SSC_DB_TEST_REST_ADMIN="http://127.0.0.1:$ADMIN_PORT"
 SSC_DB_TEST_JWT_SECRET=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 export SSC_DB_TEST_JWT_SECRET SSC_DB_TEST_STRICT=1
 PGRST_DB_URI="postgres:///$TEST_DATABASE?host=$SOCKET" PGRST_DB_SCHEMAS=ssc PGRST_DB_ANON_ROLE=web_anon \
-  PGRST_SERVER_HOST=127.0.0.1 PGRST_SERVER_PORT=$PORT PGRST_JWT_SECRET=$SSC_DB_TEST_JWT_SECRET \
+  PGRST_SERVER_HOST=127.0.0.1 PGRST_SERVER_PORT=$PORT \
+  PGRST_OPENAPI_MODE=disabled PGRST_ADMIN_SERVER_HOST=127.0.0.1 PGRST_ADMIN_SERVER_PORT=$ADMIN_PORT \
+  PGRST_DB_MAX_ROWS=500 PGRST_DB_POOL_ACQUISITION_TIMEOUT=5 \
+  PGRST_JWT_SECRET=$SSC_DB_TEST_JWT_SECRET \
   setpriv --reuid "$TEST_ROLE" --regid "$TEST_ROLE" --init-groups "$POSTGREST" >"$log" 2>&1 &
 rest_pid=$!
 for _ in $(seq 1 60); do
-  [ "$(curl -s -o /dev/null -w '%{http_code}' "$SSC_DB_TEST_REST/")" != 200 ] || break
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "$SSC_DB_TEST_REST_ADMIN/ready")" != 200 ] || break
   sleep 0.5
 done
 

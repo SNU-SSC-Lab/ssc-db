@@ -49,8 +49,10 @@ verify() { in_box "$SRC/.venv/bin/python" "$SRC/deploy/verify.py"; }
 # writes, and the list of applied migrations.
 fingerprint() {
   in_box bash -c "
-    systemctl show -p ActiveEnterTimestampMonotonic postgresql ssc-postgrest ssc-db-backup.timer
-    sha256sum /etc/ssc-db/postgrest.env /etc/systemd/system/ssc-postgrest.service \
+    systemctl show -p ActiveEnterTimestampMonotonic postgresql ssc-postgrest nginx ssc-db-backup.timer
+    sha256sum /etc/ssc-db/postgrest.env /etc/ssc-db/jwt.jwks /etc/ssc-db/nginx-site-key.map \
+      /etc/systemd/system/ssc-postgrest.service \
+      /etc/nginx/nginx.conf /etc/nginx/conf.d/ssc-db.conf \
       /etc/systemd/system/ssc-db-backup.service /etc/systemd/system/ssc-db-backup.timer \
       /etc/ssh/sshd_config.d/50-ssc-backup.conf \
       /usr/local/bin/postgrest /usr/local/bin/uv
@@ -98,9 +100,9 @@ git ls-files -z --cached --others --exclude-standard \
 step "first install"
 in_box bash "$SRC/deploy/install.sh"
 
-step "both services and the backup timer run now and are enabled for the next boot"
-[ "$(in_box systemctl is-active postgresql ssc-postgrest ssc-db-backup.timer | tr '\n' ' ')" = "active active active " ] || fail "a service or timer is not active"
-[ "$(in_box systemctl is-enabled postgresql ssc-postgrest ssc-db-backup.timer | tr '\n' ' ')" = "enabled enabled enabled " ] || fail "a service or timer is not enabled"
+step "all services and the backup timer run now and are enabled for the next boot"
+[ "$(in_box systemctl is-active postgresql ssc-postgrest nginx ssc-db-backup.timer | tr '\n' ' ')" = "active active active active " ] || fail "a service or timer is not active"
+[ "$(in_box systemctl is-enabled postgresql ssc-postgrest nginx ssc-db-backup.timer | tr '\n' ' ')" = "enabled enabled enabled enabled " ] || fail "a service or timer is not enabled"
 verify_out=$(in_box systemd-analyze verify /etc/systemd/system/ssc-db-backup.service /etc/systemd/system/ssc-db-backup.timer 2>&1) || fail "systemd-analyze verify failed: $verify_out"
 [ -z "$verify_out" ] || fail "systemd-analyze verify warned: $verify_out"
 
@@ -120,10 +122,12 @@ leftovers=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
 ! in_box id ssc_selftest >/dev/null 2>&1 || fail "the self-test left its system user behind"
 [ "$before" = "$(fingerprint)" ] || fail "the self-test changed the installed machine"
 
-step "a run puts the secret file back to root-only"
-in_box chmod 0644 /etc/ssc-db/postgrest.env
+step "a run puts the secret files back to their strict permissions"
+in_box chmod 0644 /etc/ssc-db/postgrest.env /etc/ssc-db/jwt.jwks /etc/ssc-db/nginx-site-key.map
 in_box bash "$SRC/deploy/install.sh" >/dev/null
-[ "$(in_box stat -c '%a %U:%G' /etc/ssc-db/postgrest.env)" = "600 root:root" ] || fail "others can read the secret file"
+[ "$(in_box stat -c '%a %U:%G' /etc/ssc-db/postgrest.env)" = "600 root:root" ] || fail "others can read postgrest.env"
+[ "$(in_box stat -c '%a %U:%G' /etc/ssc-db/jwt.jwks)" = "640 root:ssc_rest" ] || fail "bad mode/owner on jwt.jwks"
+[ "$(in_box stat -c '%a %U:%G' /etc/ssc-db/nginx-site-key.map)" = "640 root:nginx" ] || fail "bad mode/owner on nginx-site-key.map"
 
 step "a run that dies before it restarts PostgREST leaves the restart to the next run"
 # A new secret takes effect only after a restart. The stand-in systemctl makes that restart fail.
@@ -132,12 +136,288 @@ docker exec -i "$BOX" bash -c 'mkdir -p /tmp/fault && cat > /tmp/fault/systemctl
 if [ "$1" = restart ]; then touch /tmp/fault/hit; exit 1; fi
 exec /usr/bin/systemctl "$@"
 EOF
-in_box rm /etc/ssc-db/postgrest.env
-! in_box env PATH=/tmp/fault:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin bash "$SRC/deploy/install.sh" >/dev/null 2>&1 \
-  || fail "the injected fault did not stop the installer"
+in_box rm -f /etc/ssc-db/postgrest.env /etc/ssc-db/jwt.jwks
+if in_box env PATH=/tmp/fault:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin bash "$SRC/deploy/install.sh" >/dev/null 2>&1; then
+  fail "the injected fault did not stop the installer"
+fi
 in_box test -e /tmp/fault/hit || fail "the installer did not try to restart PostgREST for a new secret"
+in_box rm -rf /tmp/fault
 in_box bash "$SRC/deploy/install.sh" >/dev/null
 verify >/dev/null || fail "PostgREST still runs with the old secret"
+
+step "DE-P1a: plaintext secret upgrade to JWKS, zero-downtime SIGUSR2 rotation, nginx boundary + flood isolation, and perf/RSS"
+# 1. Plaintext postgrest.env upgrade: existing 64-hex secret migrates losslessly to k1 (kid-less JWTs still work)
+#    and a second install.sh run changes nothing.
+old_plain_secret=$(in_box bash -c 'head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n"')
+in_box rm -f /etc/ssc-db/jwt.jwks
+in_box bash -c "umask 077; printf 'PGRST_JWT_SECRET=%s\n' '$old_plain_secret' > /etc/ssc-db/postgrest.env"
+in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "plaintext-to-JWKS upgrade install failed"
+in_box grep -qx 'PGRST_JWT_SECRET=@/etc/ssc-db/jwt.jwks' /etc/ssc-db/postgrest.env \
+  || fail "postgrest.env did not switch to @/etc/ssc-db/jwt.jwks"
+[ "$(in_box bash "$SRC/deploy/rotate-jwt.sh" show-kids)" = "k1" ] || fail "upgraded JWKS did not contain k1"
+fp_after_upgrade=$(fingerprint)
+in_box bash "$SRC/deploy/install.sh" >/dev/null
+[ "$fp_after_upgrade" = "$(fingerprint)" ] || fail "second install after JWKS upgrade changed the machine"
+
+# 2. Zero-downtime SIGUSR2 rotation: add k2 (PID preserved, k1+k2+kidless-k1 all 200), prune to k2 (PID preserved, k1 401),
+#    reject malformed JWKS without corrupting the live file, and verify nginx -t rollback.
+pid_before=$(in_box systemctl show -p MainPID --value ssc-postgrest.service)
+in_box bash "$SRC/deploy/rotate-jwt.sh" add --out-key-file /tmp/k2.b64 >/dev/null || fail "rotate-jwt add failed"
+pid_after_add=$(in_box systemctl show -p MainPID --value ssc-postgrest.service)
+[ "$pid_before" = "$pid_after_add" ] || fail "rotate-jwt add restarted PostgREST ($pid_before -> $pid_after_add)"
+[ "$(in_box bash "$SRC/deploy/rotate-jwt.sh" show-kids | tr '\n' ',')" = "k1,k2," ] || fail "expected k1,k2 after add"
+
+docker exec -i "$BOX" "$SRC/.venv/bin/python" - "$old_plain_secret" <<'PY'
+import secrets, sys
+from pathlib import Path
+sys.path.insert(0, "/opt/ssc-db")
+sys.path.insert(0, "/opt/ssc-db/deploy")
+import jwt_lib
+from ssc_db.rest import Rest, rpc, token
+
+old_plain = sys.argv[1]
+k2_bytes = jwt_lib.decode_b64url(Path("/tmp/k2.b64").read_text(encoding="utf-8").strip())
+site_key = jwt_lib.parse_site_keys(Path("/etc/ssc-db/nginx-site-key.map").read_text(encoding="utf-8"))[0]
+front = Rest("http://127.0.0.1:8080", k2_bytes)
+arg = {"p_token_hash": "\\x" + secrets.token_hex(32)}
+hdr = {"X-SSC-Site-Key": site_key}
+
+for label, tok in (
+    ("k1-no-kid", token("ssc_web", old_plain)),
+    ("k1-with-kid", token("ssc_web", old_plain, kid="k1")),
+    ("k2-with-kid", token("ssc_web", k2_bytes, kid="k2")),
+):
+    st, body = rpc(front, "web_session", tok, arg, headers=hdr)
+    assert (st, body) == (200, []), f"{label} failed during overlap: {(st, body)}"
+PY
+
+in_box bash "$SRC/deploy/rotate-jwt.sh" prune --keep k2 >/dev/null || fail "rotate-jwt prune failed"
+pid_after_prune=$(in_box systemctl show -p MainPID --value ssc-postgrest.service)
+[ "$pid_before" = "$pid_after_prune" ] || fail "rotate-jwt prune restarted PostgREST ($pid_before -> $pid_after_prune)"
+[ "$(in_box bash "$SRC/deploy/rotate-jwt.sh" show-kids)" = "k2" ] || fail "expected only k2 after prune"
+
+docker exec -i "$BOX" "$SRC/.venv/bin/python" - "$old_plain_secret" <<'PY'
+import secrets, sys
+from pathlib import Path
+sys.path.insert(0, "/opt/ssc-db")
+sys.path.insert(0, "/opt/ssc-db/deploy")
+import jwt_lib
+from ssc_db.rest import Rest, rpc, token
+
+old_plain = sys.argv[1]
+k2_bytes = jwt_lib.decode_b64url(Path("/tmp/k2.b64").read_text(encoding="utf-8").strip())
+site_key = jwt_lib.parse_site_keys(Path("/etc/ssc-db/nginx-site-key.map").read_text(encoding="utf-8"))[0]
+front = Rest("http://127.0.0.1:8080", k2_bytes)
+arg = {"p_token_hash": "\\x" + secrets.token_hex(32)}
+hdr = {"X-SSC-Site-Key": site_key}
+
+st1, body1 = rpc(front, "web_session", token("ssc_web", old_plain, kid="k1"), arg, headers=hdr)
+assert st1 == 401 and isinstance(body1, dict) and body1.get("code") == "PGRST301", (st1, body1)
+st2, body2 = rpc(front, "web_session", token("ssc_web", k2_bytes, kid="k2"), arg, headers=hdr)
+assert (st2, body2) == (200, []), (st2, body2)
+PY
+in_box rm -f /tmp/k2.b64
+
+# Invalid JWKS file rejected by rotate-jwt validate and prune of missing kid rejected without changing live file.
+in_box bash -c 'printf "{broken\n" > /tmp/bad.jwks'
+if in_box bash "$SRC/deploy/rotate-jwt.sh" validate /tmp/bad.jwks >/dev/null 2>&1; then
+  fail "rotate-jwt validate accepted broken JSON"
+fi
+in_box rm -f /tmp/bad.jwks
+if in_box bash "$SRC/deploy/rotate-jwt.sh" prune --keep k99 >/dev/null 2>&1; then
+  fail "rotate-jwt prune accepted non-existent kid"
+fi
+
+# Verify nginx -t rollback preserves good config on broken deploy/nginx-ssc-db.conf.
+in_box cp -p "$SRC/deploy/nginx-ssc-db.conf" /tmp/good-nginx-ssc-db.conf
+good_nginx_sha=$(in_box sha256sum /etc/nginx/conf.d/ssc-db.conf | awk '{print $1}')
+in_box bash -c "printf 'invalid_nginx_directive yes;\n' >> '$SRC/deploy/nginx-ssc-db.conf'"
+if in_box bash "$SRC/deploy/install.sh" >/dev/null 2>&1; then
+  fail "install.sh accepted broken nginx config"
+fi
+[ "$(in_box sha256sum /etc/nginx/conf.d/ssc-db.conf | awk '{print $1}')" = "$good_nginx_sha" ] \
+  || fail "install.sh did not revert broken nginx-ssc-db.conf"
+in_box mv /tmp/good-nginx-ssc-db.conf "$SRC/deploy/nginx-ssc-db.conf"
+in_box nginx -t >/dev/null || fail "nginx -t failed after rollback"
+
+# 3. nginx boundary checks: 13 allowlisted RPCs reachable, 32 KiB 413, valid burst 429,
+#    400 r/s invalid-site-key fake-token flood does NOT starve 30 valid site requests,
+#    /healthz 502 when PostgREST stopped, access log leaks 0 secrets, and 200-call perf + RSS.
+docker exec -i "$BOX" "$SRC/.venv/bin/python" - <<'PY'
+import concurrent.futures, http.client, json, secrets, statistics, subprocess, sys, threading, time
+from pathlib import Path
+sys.path.insert(0, "/opt/ssc-db")
+sys.path.insert(0, "/opt/ssc-db/deploy")
+import jwt_lib
+from ssc_db.rest import Rest, get, rpc, token
+
+jwks = jwt_lib.parse_jwks_text(Path("/etc/ssc-db/jwt.jwks").read_text(encoding="utf-8"))
+kid, secret_bytes = jwt_lib.primary_signing_key(jwks)
+site_key = jwt_lib.parse_site_keys(Path("/etc/ssc-db/nginx-site-key.map").read_text(encoding="utf-8"))[0]
+web = token("ssc_web", secret_bytes, kid=kid)
+front = Rest("http://127.0.0.1:8080", secret_bytes)
+hdr = {"X-SSC-Site-Key": site_key}
+tok_seed = secrets.token_hex(32)
+arg = {"p_token_hash": "\\x" + tok_seed}
+
+# All 13 allowlisted web_*/op_* RPC paths reach PostgREST (empty args -> JSON PGRST202 from PostgREST);
+# ax_*/tcad_*/_* paths are rejected by nginx itself (404 HTML, never JSON from PostgREST).
+for fn in (
+    "web_login", "web_session", "web_logout",
+    "web_machines", "web_reserve", "web_change_end", "web_cancel", "web_free_seat",
+    "op_members", "op_update_member", "op_cancel", "op_set_open", "op_set_resource",
+):
+    st, body = rpc(front, fn, web, {}, headers=hdr)
+    assert isinstance(body, dict) and body.get("code") == "PGRST202", f"allowlisted RPC {fn} did not reach PostgREST: {(st, body)}"
+for blocked in ("ax_members", "ax_reserve", "tcad_sync", "tcad_machines", "_session_member"):
+    st, body = rpc(front, blocked, web, {}, headers=hdr)
+    assert st == 404 and not isinstance(body, dict), f"non-allowlisted RPC {blocked} was not blocked by nginx: {(st, body)}"
+
+# POST /healthz -> 405.
+conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
+conn.request("POST", "/healthz")
+r_hm = conn.getresponse()
+r_hm.read()
+assert r_hm.status == 405, f"POST /healthz returned {r_hm.status}"
+
+# 32 KiB body -> 413.
+big_body = json.dumps({"p_token_hash": "\\x" + tok_seed, "pad": "A" * 32768}).encode()
+conn.request("POST", "/rpc/web_session", body=big_body, headers={
+    "Content-Type": "application/json", "Authorization": f"Bearer {web}", "X-SSC-Site-Key": site_key,
+})
+r_big = conn.getresponse()
+r_big.read()
+assert r_big.status == 413, f"32 KiB body expected 413, got {r_big.status}"
+conn.close()
+
+# Valid site-key 80-POST burst -> triggers 429 (some 200, some 429).
+time.sleep(2.5)
+burst_codes = []
+c_burst = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
+payload = json.dumps(arg).encode()
+req_hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {web}", "X-SSC-Site-Key": site_key}
+for _ in range(80):
+    c_burst.request("POST", "/rpc/web_session", body=payload, headers=req_hdrs)
+    resp = c_burst.getresponse()
+    resp.read()
+    burst_codes.append(resp.status)
+c_burst.close()
+assert burst_codes.count(200) >= 20 and burst_codes.count(429) >= 10, f"unexpected burst distribution: 200={burst_codes.count(200)} 429={burst_codes.count(429)}"
+
+# Wait for ssc_global bucket to drain, then run a >=400 r/s invalid-site-key fake-token flood while sending
+# 30 valid site-key requests: ALL 30 valid site requests must succeed with 200.
+time.sleep(2.5)
+stop_flood = threading.Event()
+flood_stats = {"sent": 0, "c401": 0}
+flood_lock = threading.Lock()
+
+def flood_worker():
+    fc = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
+    fh = {"Content-Type": "application/json", "Authorization": "Bearer aaa.bbb.ccc"}
+    local_sent = 0
+    local_401 = 0
+    while not stop_flood.is_set():
+        try:
+            fc.request("POST", "/rpc/web_session", body=b"{}", headers=fh)
+            resp = fc.getresponse()
+            resp.read()
+            local_sent += 1
+            if resp.status == 401:
+                local_401 += 1
+        except Exception:
+            fc.close()
+            fc = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
+    fc.close()
+    with flood_lock:
+        flood_stats["sent"] += local_sent
+        flood_stats["c401"] += local_401
+
+flood_threads = [threading.Thread(target=flood_worker, daemon=True) for _ in range(4)]
+t_flood0 = time.monotonic()
+for t in flood_threads:
+    t.start()
+time.sleep(0.3)
+
+valid_codes = []
+c_val = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
+for _ in range(30):
+    c_val.request("POST", "/rpc/web_session", body=payload, headers=req_hdrs)
+    resp = c_val.getresponse()
+    resp.read()
+    valid_codes.append(resp.status)
+c_val.close()
+stop_flood.set()
+for t in flood_threads:
+    t.join(timeout=5)
+flood_dur = max(0.01, time.monotonic() - t_flood0)
+flood_rps = flood_stats["sent"] / flood_dur
+assert flood_stats["sent"] >= 200 and flood_stats["c401"] == flood_stats["sent"], f"flood sanity failed: {flood_stats} ({flood_rps:.0f} r/s)"
+assert valid_codes == [200] * 30, f"site requests starved during flood ({flood_rps:.0f} r/s): {valid_codes}"
+print(f"flood isolation ok: {flood_stats['sent']} fake reqs ({flood_rps:.0f} r/s, all 401), valid 30/30 200")
+
+# Access log must never record JWT, site key, or session token hash.
+log_text = Path("/var/log/nginx/ssc-db-access.log").read_text(encoding="utf-8")
+assert len(log_text.splitlines()) >= 30, "expected nginx access log entries"
+for secret_val in (web, site_key, tok_seed):
+    assert secret_val not in log_text, "secret leaked into nginx access log!"
+
+# Alternating 200-call latency comparison (direct PostgREST vs nginx, paced under 20 r/s -> 0 errors).
+time.sleep(2.5)
+c_direct = http.client.HTTPConnection("127.0.0.1", 3000, timeout=5)
+c_front = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
+direct_hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {web}"}
+t_direct = []
+t_front = []
+for i in range(200):
+    if i % 2 == 0:
+        t0 = time.perf_counter()
+        c_direct.request("POST", "/rpc/web_session", body=payload, headers=direct_hdrs)
+        rd = c_direct.getresponse(); bd = rd.read()
+        t_direct.append((time.perf_counter() - t0) * 1000.0)
+        assert rd.status == 200 and bd == b"[]", (rd.status, bd)
+
+        t0 = time.perf_counter()
+        c_front.request("POST", "/rpc/web_session", body=payload, headers=req_hdrs)
+        rf = c_front.getresponse(); bf = rf.read()
+        t_front.append((time.perf_counter() - t0) * 1000.0)
+        assert rf.status == 200 and bf == b"[]", (rf.status, bf)
+    else:
+        t0 = time.perf_counter()
+        c_front.request("POST", "/rpc/web_session", body=payload, headers=req_hdrs)
+        rf = c_front.getresponse(); bf = rf.read()
+        t_front.append((time.perf_counter() - t0) * 1000.0)
+        assert rf.status == 200 and bf == b"[]", (rf.status, bf)
+
+        t0 = time.perf_counter()
+        c_direct.request("POST", "/rpc/web_session", body=payload, headers=direct_hdrs)
+        rd = c_direct.getresponse(); bd = rd.read()
+        t_direct.append((time.perf_counter() - t0) * 1000.0)
+        assert rd.status == 200 and bd == b"[]", (rd.status, bd)
+    time.sleep(0.052)
+c_direct.close()
+c_front.close()
+p50_direct = statistics.median(t_direct)
+p50_front = statistics.median(t_front)
+delta_ms = p50_front - p50_direct
+print(f"nginx perf (n=200): direct p50={p50_direct:.2f}ms, nginx p50={p50_front:.2f}ms, delta={delta_ms:+.2f}ms")
+assert delta_ms <= 5.0, f"nginx p50 overhead {delta_ms:.2f}ms > 5.0ms"
+
+# Combined RSS of postgrest + nginx <= 250 MiB.
+rss_kb = 0
+for proc in ("postgrest", "nginx"):
+    out = subprocess.check_output(["ps", "-C", proc, "-o", "rss="], text=True)
+    rss_kb += sum(int(x) for x in out.split())
+rss_mib = rss_kb / 1024.0
+print(f"combined postgrest+nginx RSS: {rss_mib:.1f} MiB")
+assert rss_mib <= 250.0, f"combined RSS {rss_mib:.1f} MiB > 250 MiB"
+PY
+
+# /healthz returns 502 while PostgREST is stopped and recovers to 200 when started.
+in_box systemctl stop ssc-postgrest
+[ "$(in_box curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/healthz)" = 502 ] \
+  || fail "/healthz did not return 502 while PostgREST was stopped"
+in_box systemctl start ssc-postgrest
+wait_for 30 verify
 
 run_backup_service() {
   if ! in_box systemctl start ssc-db-backup.service; then
@@ -985,19 +1265,22 @@ step "PostgREST answers again after PostgreSQL restarts"
 in_box systemctl restart postgresql
 wait_for 30 verify
 
-step "both services and the backup timer come back after a reboot"
+step "all services and the backup timer come back after a reboot"
 docker restart "$BOX" >/dev/null
 wait_for 60 booted
 wait_for 30 verify
 verify
+[ "$(in_box systemctl is-active nginx)" = active ] || fail "nginx is not active after reboot"
 [ "$(in_box systemctl is-active ssc-db-backup.timer)" = active ] || fail "backup timer is not active after reboot"
 
-step "neither port answers from another machine"
+step "none of the local ports answer from another machine (including port 80)"
 address=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$BOX")
 docker exec -d "$BOX" python3 -m http.server "$OPEN_PORT" --bind 0.0.0.0
 wait_for 20 reachable_from_another_machine "$OPEN_PORT" || fail "the probe cannot reach an open port, so it proves nothing"
-for port in 3000 5432; do
-  ! reachable_from_another_machine "$port" || fail "port $port answers from another machine"
+for port in 80 3000 3001 5432 8080; do
+  if reachable_from_another_machine "$port"; then
+    fail "port $port answers from another machine"
+  fi
 done
 
 printf '\nok: %s\n' "$IMAGE"

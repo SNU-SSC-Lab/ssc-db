@@ -43,7 +43,7 @@ wait_for() { # wait_for <tries> <command...>
   return 1
 }
 published_port() { docker port "$1" "$2" | head -1 | sed 's/.*://'; }
-postgrest_is_ready() { [ "$(curl -s -o /dev/null -w '%{http_code}' "$SSC_DB_TEST_REST/")" = 200 ]; }
+postgrest_is_ready() { [ "$(curl -s -o /dev/null -w '%{http_code}' "$SSC_DB_TEST_REST_ADMIN/ready")" = 200 ]; }
 
 owner_password=$(secret)
 rest_password=$(secret)
@@ -82,9 +82,12 @@ create role authenticator login noinherit password '${rest_password}';
 grant ssc_web, ssc_ax, ssc_tcad, web_anon to authenticator;
 SQL
 
-if ! rest_err=$(docker create --name "$REST" --network "$NET" -p 127.0.0.1::3000 \
+if ! rest_err=$(docker create --name "$REST" --network "$NET" -p 127.0.0.1::3000 -p 127.0.0.1::3001 \
   -e PGRST_DB_URI="postgres://authenticator:${rest_password}@${PG}:5432/ssc_test" \
   -e PGRST_DB_SCHEMAS=ssc -e PGRST_DB_ANON_ROLE=web_anon \
+  -e PGRST_OPENAPI_MODE=disabled \
+  -e PGRST_ADMIN_SERVER_HOST=0.0.0.0 -e PGRST_ADMIN_SERVER_PORT=3001 \
+  -e PGRST_DB_MAX_ROWS=500 -e PGRST_DB_POOL_ACQUISITION_TIMEOUT=5 \
   -e PGRST_JWT_SECRET="$SSC_DB_TEST_JWT_SECRET" "$POSTGREST_IMAGE" 2>&1); then
   if docker container inspect "$REST" >/dev/null 2>&1; then
     echo "a container or network for prefix ${PREFIX} already exists; not touching it" >&2
@@ -96,9 +99,10 @@ fi
 rest_created=1
 docker start "$REST" >/dev/null
 SSC_DB_TEST_REST="http://127.0.0.1:$(published_port "$REST" 3000/tcp)"
+SSC_DB_TEST_REST_ADMIN="http://127.0.0.1:$(published_port "$REST" 3001/tcp)"
 wait_for 60 postgrest_is_ready
 
-export SSC_DB_TEST_URL SSC_DB_TEST_REST SSC_DB_TEST_JWT_SECRET SSC_DB_TEST_STRICT=1
+export SSC_DB_TEST_URL SSC_DB_TEST_REST SSC_DB_TEST_REST_ADMIN SSC_DB_TEST_JWT_SECRET SSC_DB_TEST_STRICT=1
 rc=0
 "$@" || rc=$?
 if [ "$rc" -ne 0 ]; then
