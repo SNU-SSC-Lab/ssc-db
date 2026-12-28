@@ -122,17 +122,19 @@ sudo journalctl -u ssc-db-files.service -n 20
 | --- | --- |
 | `came with another content and is wanted again` | 없다. 다음 밤에 다시 온다. 밤마다 나오면 보내는 쪽의 잘못이다 |
 | `file(s) wait in the database: 20 GB stay free` | 디스크를 늘리거나 비운다. 파일은 DB에서 기다린다 |
-| `is not on the disk`, `is damaged` | 백업에서 그 파일을 가져와 `files.py restore`를 돌린다. 아래 "파일을 복구한다"와 같다 |
-| `the database does not know it` | 옛 덤프로 돌아간 뒤에 나온다. `files.py restore`를 돌린다 |
+| `is not on the disk`, `is damaged`, `is neither on the disk nor in` | 백업에서 그 파일을 가져와 `files.py restore`를 돌린다. 아래 "파일을 복구한다"와 같다 |
+| `the database does not know it` | 옛 덤프로 돌아간 뒤에 나온다. `files.py restore`를 돌린다. 그 뒤에도 나오면 암호문이 없는 파일이다. 인증서를 확인한다 |
 
 - **사이트에 서명 열쇠를 준다.** `/etc/ssc-db/nginx-files-key.map`의 64자를 사이트의 환경변수로 옮긴다. 열쇠를 바꾸려면 이 파일을 지우고 `install.sh`를 돌린 뒤 사이트를 고친다. 그사이에는 파일이 열리지 않는다. 전에 만든 주소도 열리지 않는다.
 - **SELinux가 켜져 있으면** `install.sh`가 `/srv/ssc/files`에 `httpd_sys_content_t` 라벨을 붙인다. 라벨이 없으면 nginx가 `/srv` 아래를 읽지 못한다. 라벨을 적는 명령 `semanage`가 없으면 패키지 `policycoreutils-python-utils`를 설치한다.
-- 백업의 인증서를 바꿔도 이미 만든 암호문은 그대로다. 옛 개인키를 함께 보관한다. 새 인증서로 모두 다시 만들려면 `export/files/`의 `.cms`와 `.cms.sha256`을 지운다.
+- 백업의 인증서를 바꿔도 이미 만든 암호문은 그대로다. 옛 개인키를 함께 보관한다. 새 인증서로 모두 다시 만들려면 먼저 `files.py run --compare`가 0으로 끝나는지 본다. 상한 파일은 지금의 암호문이 하나뿐인 성한 사본이다. 그다음 `export/files/`의 `.cms`와 `.cms.sha256`을 지운다.
 
 ## 백업과 복구 대조
 
 `ssc-db-backup.timer` (`Persistent=true`)가 매일 03:00 KST(+ 최대 10분 무작위 지연)에 `ssc-db-backup.service` (`TimeoutStartSec=30min`)를 실행한다. 서비스는 `postgres` 사용자로 `deploy/backup.sh`를 돌린다. 먼저 `deploy/files.py run --compare`가 활동 기록의 파일을 정리하고 모두 다시 읽어 DB의 목록과 견준다. 20분이 지나면 멈춘다. 이것이 실패해도 덤프는 만들고, 서비스는 실패로 끝난다. 그다음 `pg_export_snapshot()`과 `pg_dump --format=custom --lock-wait-timeout=10s --snapshot=...`으로 한 시점의 `.dump`, 표별 행 수·migration·`DEPLOYED_COMMIT` 목록(`.counts`), 체크섬(`.sha256`)을 숨겨진 스테이징 디렉터리에 기록한다. 이어서 `deploy/restore-check.sh`가 `flock`으로 직렬화한 임시 DB에 복구해 행 수·migration·스키마 권한·표 권한 0건·RLS(정책 0건)·함수 권한·`ALTER DEFAULT PRIVILEGES`를 대조한 뒤에만 `/var/backups/ssc-db/local/`로 옮긴다.
 
+- 덤프에는 디스크를 기다리는 파일의 조각(`ssc.file_parts`)이 없다. `.counts`에는 0행으로 적는다.
+- 다른 DB(`SSC_DB_NAME`)를 백업하거나 `files` 폴더가 없는 곳(`SSC_DB_BACKUP_EXPORT_DIR`)으로 반출하면 활동 기록의 파일은 건드리지 않는다.
 - 내용·체크섬·행 수·migration 검사 실패 또는 복구 중단(종료 코드 1) 시 미검증 덤프 묶음을 `/var/backups/ssc-db/local/failed/`로 격리하고 이전 정상 덤프를 건드리지 않는다(`failed/`는 손상뿐 아니라 중간에 끊긴 검사 결과도 포함한다).
 - 내용 검사는 통과했으나 권한 불변식만 실패하면(종료 코드 20) 데이터 보존을 위해 덤프를 `local/`에 남기고 이전 덤프 정리를 건너뛴 채 실패로 끝난다.
 - 모두 통과하면 방금 쓴 파일을 제외한 오래된 덤프를 정리해 최근 14개를 남긴다.
@@ -163,7 +165,7 @@ sudo -u postgres bash /opt/ssc-db/deploy/restore-check.sh /var/backups/ssc-db/lo
 
 1. 운영 DB `ssc`를 먼저 지우지 않는다. 새 스테이징 DB `ssc_restore_<시각>_<pid>` (`UTF8`, `C.UTF-8`, `template0`)에 `pg_restore --exit-on-error --single-transaction`으로 복구한다. 덤프 손상이나 오류 시 운영 `ssc`와 `ssc-postgrest`는 그대로 남고 임시 스테이징 DB만 삭제된다.
 2. 스테이징 DB에서 체크아웃의 `migrations/`와 스키마 버전을 대조한다. 체크아웃에 없는 **더 새 migration**이 든 덤프는 교체 전에 거절한다. 형제 `.sha256`과 `.counts`가 있으면 덤프 파일의 해시·행 수·migration·`DEPLOYED_COMMIT`을 확인한다(체크아웃과 `DEPLOYED_COMMIT`이 다르더라도 migration이 호환되면 안내만 출력하고 진행한다. 형제 파일이 없으면 생략 사실을 출력한다). 더 오래된 덤프면 스테이징 DB에 밀린 migration을 먼저 적용한다. 함수는 덤프의 것을 쓰지 않고 체크아웃의 `functions/`를 언제나 다시 넣는다. 체크아웃에 없는 함수가 덤프에 있으면 교체 전에 멈춘다. 그다음 전체 권한 불변식을 검사한 뒤 **교체 전에 스테이징 DB에서 `TRUNCATE TABLE ssc.sessions`**로 과거 세션을 비운다.
-3. 검증을 통과한 뒤에만 `ssc-postgrest`를 멈추고 단일 트랜잭션으로 기존 `ssc`를 `ssc_old_<시각>`으로 보존하면서 스테이징 DB를 `ssc`로 교체한다(`--replace` 없이 기존 `ssc`가 있으면 거절, 동시 실행은 `flock -n`으로 즉시 거절). 교체 직후 옛 DB 이름과 끝날 때 남아 있는 모든 `ssc_old_*` 목록을 출력하고 `deploy/install.sh`로 PostgREST 재시작과 `deploy/verify.py`를 마무리한다.
+3. 검증을 통과한 뒤에만 `ssc-postgrest`를 멈춘다. 그다음 지금의 `ssc`로 `files.py run --only-withdrawn`을 돌려, owner가 방금 내린 파일까지 디스크에서 지우고 `removed`에 적는다. 지금의 `ssc`가 쓰지 않는 파일은 덤프가 쓸 수 있으므로 남긴다. 적지 못하면 DB를 바꾸지 않고 멈춘다. 지금의 `ssc`가 고칠 수 없게 망가졌으면 `--live-is-broken`을 준다. 이때는 마지막으로 `files.py`가 돈 뒤에 내린 파일이 돌아올 수 있으므로 사이트에서 다시 내린다. 그다음 단일 트랜잭션으로 기존 `ssc`를 `ssc_old_<시각>`으로 보존하면서 스테이징 DB를 `ssc`로 교체한다(`--replace` 없이 기존 `ssc`가 있으면 거절, 동시 실행은 `flock -n`으로 즉시 거절). 교체 직후 옛 DB 이름과 끝날 때 남아 있는 모든 `ssc_old_*` 목록을 출력하고 `deploy/install.sh`로 PostgREST 재시작과 `deploy/verify.py`를 마무리한다.
 4. 덤프에는 JWT 비밀키(`/etc/ssc-db/jwt.jwks`)와 사이트의 키(`/etc/ssc-db/nginx-site-key.map`)가 들어 있지 않으므로 새 기계에서 `install.sh`가 새로 만든 비밀키를 시크릿 저장소와 사이트에 맞춘다. 덤프 시점 이후의 부원 비활성화·역할 변경은 운영진이 다시 적용하고, 확인이 끝나면 보존된 `ssc_old_<시각>`을 수동으로 `DROP DATABASE`한다.
 
 ```bash
@@ -195,7 +197,7 @@ sudo systemctl start ssc-postgrest
 
 ### 파일을 복구한다
 
-`restore.sh`는 DB만 되돌린다. 파일은 그 뒤에 `files.py restore`가 맞춘다. DB가 쓰는 파일 가운데 없거나 상한 것을 폴더에서 채우고, 덤프 뒤에 내리거나 뺀 파일은 돌려놓지 않는다. 암호문은 다시 만든다. 새 기계라면 사이트와 ax-server를 붙이기 전에 한다.
+`restore.sh`는 DB만 되돌린다. 파일은 그 뒤에 `files.py restore`가 맞춘다. DB가 쓰는 파일 가운데 없거나 상한 것을 폴더에서 채운다. 덤프 뒤에 페이지에서 뺀 파일도 덤프의 DB가 쓰면 돌아온다. 덤프 뒤에 내린 파일과 내린 기록의 파일은 돌려놓지 않는다. 암호문은 다시 만든다. 새 기계라면 사이트와 ax-server를 붙이기 전에 한다.
 
 ```bash
 # 1. 개인키가 있는 관리자 기계에서 푼다. files/는 백업의 export/files/다. 이름은 해시만 남긴다
@@ -216,10 +218,11 @@ ssh <ssh host> "sudo -u postgres /opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy
 ssh <ssh host> "sudo rm -rf /var/lib/pgsql/plain"; rm -rf plain
 ```
 
-- 같은 기계에서 덤프로만 돌아갔고 디스크의 파일이 멀쩡하면 폴더 대신 `/var/backups/ssc-db/export/files`를 준다. 채울 파일은 없지만 목록 `removed`가 그 안에 있다.
-- 폴더에도 디스크에도 없는 파일은 이름을 말하고 실패로 끝난다. 그 파일은 다시 `wanted`가 되고, Notion이나 Slack에 남아 있으면 ax-server가 다시 보낸다.
-- 틀린 덤프로 복구했으면 맞는 덤프로 `restore.sh`를 다시 돌리고 이 명령도 다시 돌린다.
-- **덤프 뒤에 내린 기록과 줄은 다시 보인다.** 파일만 `removed`에 남는다. 그 기록과 줄은 owner가 사이트에서 다시 내린다.
+- 같은 기계에서 덤프로만 돌아갔고 디스크의 파일이 멀쩡하면 폴더 대신 `/var/backups/ssc-db/export/files`를 준다. 목록 `removed`가 그 안에 있다. 평문이 없으므로 없는 파일을 채우지는 못한다.
+- DB가 쓰는데 채우지 못한 파일은 모두 이름을 말하고 1로 끝난다. 그 파일은 다시 `wanted`가 되고, Notion이나 Slack에 남아 있으면 ax-server가 다시 보낸다. 백업에 있으면 그 파일을 풀어 이 명령을 다시 돌린다. 이름 옆에 `its ciphertext is in`이 나오면 DB 기계의 그 폴더에도 암호문이 있다.
+- 덤프가 모르는 파일은 디스크에서 나가고, 그 수를 화면에 말한다. 암호문은 `export/files/`에 30일 남는다.
+- **틀린 덤프로 복구했으면** 맞는 덤프로 `restore.sh`를 다시 돌린다. 나간 파일은 저절로 돌아오지 않는다. `export/files/`의 암호문을 위의 1부터 풀어 폴더로 준다. 30일 안에 한다.
+- **덤프 뒤에 내린 기록과 줄은 다시 보인다.** 파일만 `removed`에 남아 돌아오지 않는다. 그 기록과 줄은 owner가 사이트에서 다시 내린다.
 
 ## 이 스크립트가 하지 않는 것
 

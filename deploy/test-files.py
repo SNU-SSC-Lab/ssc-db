@@ -42,6 +42,7 @@ PART = 8 * 1024 * 1024
 
 SLIDES, PAGE, DRAWING = b"%PDF-1.4 slides", b"<script>alert(1)</script>", b"<svg onload='alert(1)'/>"
 PHOTO, VIEW = b"a photo and where it was taken", b"RIFF a small view"
+LATE, WAITING = b"it comes by itself", os.urandom(12 * 1024 * 1024)
 KOREAN = "3주차 발표 (1) \"초안\"; it's.pdf"
 
 
@@ -67,11 +68,11 @@ def shell(*command: str, expect: int = 0, **options) -> str:
     return done.stdout + done.stderr
 
 
-def connect() -> psycopg.Connection:
+def connect(database: str = "ssc") -> psycopg.Connection:
     """The database knows its owner by the system user who opens the socket."""
     os.seteuid(pwd.getpwnam("postgres").pw_uid)
     try:
-        return psycopg.connect("postgresql:///ssc?host=/run/postgresql", autocommit=True)
+        return psycopg.connect(f"postgresql:///{database}?host=/run/postgresql", autocommit=True)
     finally:
         os.seteuid(0)
 
@@ -86,7 +87,7 @@ def attach(name: str, content: bytes, media_type: str, view: bytes | None = None
                view=view and {"sha256": sha(view), "bytes": len(view)})
 
 
-def send(source_id: str, contents: list[bytes], files: list[dict]) -> int:
+def send(source_id: str, contents: list[bytes], files: list[dict], *, parts_sent: int = 1000) -> int:
     """Saves a record and sends the files that it wants, as ax-server does. Returns its ID."""
     by_hash = {sha(content): content for content in contents}
     given = Jsonb(record(source_id, files=files))
@@ -95,7 +96,7 @@ def send(source_id: str, contents: list[bytes], files: list[dict]) -> int:
         for sha256 in wanted:
             content = by_hash[sha256]
             parts = range(0, len(content), PART)
-            for number, start in enumerate(parts, 1):
+            for number, start in enumerate(parts[:parts_sent], 1):
                 sent = conn.execute("select ssc.ax_save_file_part(%s, %s, %s, %s) ->> 'result'",
                                     (sha256, number, len(parts), content[start:start + PART])).fetchone()[0]
                 check("a part", sent, "ok")
@@ -157,13 +158,12 @@ def check_the_timer() -> None:
     step("the timer runs the service")
     timer = Path("/etc/systemd/system/ssc-db-files.timer.d/test.conf")
     before = timer.read_text()
-    late = b"it comes by itself"
-    send("late", [late], [attach("late.txt", late, "text/plain")])
+    send("late", [LATE], [attach("late.txt", LATE, "text/plain")])
     timer.write_text("[Timer]\nOnCalendar=\nOnCalendar=*:*:0/2\n")
     shell("systemctl", "daemon-reload")
     try:
         deadline = time.monotonic() + 30
-        while status(address(late)) != 200:
+        while status(address(LATE)) != 200:
             check("the timer is late", time.monotonic() < deadline, True)
             time.sleep(0.2)
     finally:
@@ -280,8 +280,7 @@ def check_the_limits() -> None:                                                 
     logs = "".join(path.read_text() for path in Path("/var/log/nginx").glob("*.log"))
     check("the log has the files", f"/files/{sha(SLIDES)} 200" in logs, True)
     for private in ("signature=", "name=", KEY):
-        lines = [line for line in logs.splitlines() if private in line and "Permission denied" not in line]
-        check(f"{private} in the logs", lines, [])
+        check(f"{private} in the logs", [line for line in logs.splitlines() if private in line], [])
 
 
 def check_the_backup(key: str, certificate: str, plain: Path) -> None:                      # 44
@@ -315,12 +314,14 @@ def dumps() -> set[Path]:
 
 def check_a_backup_with_a_damaged_file() -> Path:                                           # 44
     step("a damaged file makes the backup fail, and the dump is there all the same")
+    send("waiting", [WAITING], [attach("large.zip", WAITING, "application/zip")], parts_sent=1)
     path = DISK / sha(PAGE)[:2] / sha(PAGE)
     before = dumps()
     path.write_bytes(b"damaged")
     run_service("ssc-db-backup.service", expect=1)
     dump, = dumps() - before
     check("its ciphertext", (EXPORT / f"{dump.name}.cms").exists(), True)
+    check("a dump without the 8 MB that wait for the rest of their file", dump.stat().st_size < 4_000_000, True)
     log = shell("journalctl", "-u", "ssc-db-backup.service", "-n", "30")
     check("the reason", f"{sha(PAGE)} is damaged" in log, True)
     check("verify.py", "the last run of ssc-db-backup.service failed" in shell(
@@ -333,32 +334,76 @@ def check_a_backup_with_a_damaged_file() -> Path:                               
     return dump
 
 
+def log_in() -> None:
+    """A restoration ends every session."""
+    call("select ssc.web_login('files@example.com', 'sub-files', %s, '7 days') is null", SESSION)
+
+
+def withdraw(source_id: str, sha256: str | None = None) -> None:
+    page = call("select id from ssc.records where source_id = %s", source_id)
+    answer = call("select ssc.op_withdraw(%s, %s, %s, null, 'asked for') ->> 'result'", SESSION, page, sha256)
+    check("a withdrawal", answer, "withdrawn")
+
+
 def check_a_restoration(dump: Path, plain: Path) -> None:                                   # 45
-    step("a file that was withdrawn after the dump stays away after a restoration")
+    step("what was withdrawn after the dump stays away after a restoration")
     newer = b"it came after the dump"
     send("newer", [newer], [attach("newer.txt", newer, "text/plain")])
-    page = call("select id from ssc.records where source_id = 'page'")
-    withdrawn = call("select ssc.op_withdraw(%s, %s, %s, null, 'asked for') ->> 'result'", SESSION, page, sha(VIEW))
-    check("a withdrawal", withdrawn, "withdrawn")
+    withdraw("page", sha(VIEW))
     given = address(VIEW, media_type="image/webp")
     check("its address before the service ran", status(given), 200)
     run_service("ssc-db-files.service")
     check("the same address afterwards", status(given), 404)
     check("a file that is newer than the dump", status(address(newer)), 200)
 
-    shell("bash", str(DEPLOY / "restore.sh"), str(dump), "--replace")
-    shutil.copy(EXPORT / "files" / "removed", plain)
+    step("restore.sh stops when it cannot write down what was withdrawn last")
+    restore_database = ("bash", str(DEPLOY / "restore.sh"), str(dump), "--replace")
+    withdraw("late")
+    removed = EXPORT / "files" / "removed"
+    before = removed.read_text()
+    removed.write_text("damaged\n")
+    check("the reason", "--live-is-broken" in shell(*restore_database, expect=1), True)
+    check("the live database", call("select count(*) from ssc.records where source_id = 'newer'"), 1)
+    shell("systemctl", "is-active", "ssc-postgrest")
+    check("the warning", "may come back" in shell(*restore_database, "--live-is-broken"), True)
+    removed.write_text(before)
+
+    step("a withdrawal a moment before restore.sh is not forgotten")
+    log_in()
+    withdraw("late")
+    send("page", [], [])
+    shell(*restore_database)
+    check("the withdrawn record's file", status(address(LATE)), 404)
+    check("a file that was dropped a moment before", status(address(PAGE)), 200)
+    shutil.copy(removed, plain)
     (DISK / sha(SLIDES)[:2] / sha(SLIDES)).unlink()
-    restore = ("runuser", "-u", "postgres", "--", sys.executable, str(DEPLOY / "files.py"), "restore", str(plain))
     shell("chown", "-R", "postgres:", str(plain))
-    shell(*restore, env={**os.environ, "SSC_DB_FILES_KEEP_FREE_GB": "0"})
-    check("the withdrawn photo", (status(given), status(address(PHOTO))), (404, 404))
+    said = shell("runuser", "-u", "postgres", "--", sys.executable, str(DEPLOY / "files.py"), "restore", str(plain),
+                 env={**os.environ, "SSC_DB_FILES_KEEP_FREE_GB": "0"}, expect=1)
+    check("the file that had not come when the dump was made", sha(WAITING) in said, True)
+    check("the withdrawn files", [status(path) for path in (given, address(PHOTO), address(LATE))], [404] * 3)
     check("the missing file is back", ask(address(SLIDES))[2], SLIDES)
     check("a file that the dump does not know", status(address(newer)), 404)
-    check("what nobody sends again", call(
-        "select ssc.ax_save_record('sessions', %s) ->> 'wanted'",
-        Jsonb(record("again", files=[attach("party.jpg", PHOTO, "image/jpeg", VIEW)]))), "[]")
+    check("its ciphertext", (EXPORT / "files" / f"{sha(newer)}.cms").exists(), True)
+    check("what nobody sends again", call("select ssc.ax_save_record('sessions', %s) ->> 'wanted'", Jsonb(record(
+        "again", files=[attach("party.jpg", PHOTO, "image/jpeg", VIEW), attach("late.txt", LATE, "text/plain")]))), "[]")
+    send("waiting", [WAITING], [attach("large.zip", WAITING, "application/zip")])
     run_service("ssc-db-backup.service")
+    check("the file that was wanted again", status(address(WAITING)), 200)
+
+
+def check_other_backups() -> None:                                                          # 47
+    step("a backup of another database or into another folder leaves the files alone")
+    old = call("select datname from pg_database where datname like 'ssc_old_%%' order by datname desc limit 1")
+    with connect(old) as conn:
+        conn.execute("delete from ssc.records")
+    before = sorted(DISK.glob("??/*")), sorted((EXPORT / "files").iterdir())
+    backup = ("runuser", "-u", "postgres", "--", "env", "SSC_DB_FILES_KEEP_FREE_GB=0")
+    shell(*backup, f"SSC_DB_NAME={old}", "bash", str(DEPLOY / "backup.sh"))
+    with tempfile.TemporaryDirectory() as other:
+        shell("chown", "postgres:", other)
+        shell(*backup, f"SSC_DB_BACKUP_EXPORT_DIR={other}", "bash", str(DEPLOY / "backup.sh"))
+    check("the files", (sorted(DISK.glob("??/*")), sorted((EXPORT / "files").iterdir())), before)
 
 
 def check_the_speed() -> None:                                                              # 46
@@ -399,7 +444,7 @@ def main() -> None:
     shell("systemctl", "daemon-reload")
     call("select ssc._change_members(null, 'test', %s)::text", Jsonb([
         {"slack_user_id": "U0FILES01", "email": "files@example.com", "display_name": "Files", "role": "superadmin"}]))
-    call("select ssc.web_login('files@example.com', 'sub-files', %s, '7 days') is null", SESSION)
+    log_in()
     check("a source", call("select ssc.ax_open_source(%s) ->> 'result'", Jsonb(
         {"name": "sessions", "kind": "notion", "title": "Sessions"})), "ok")
     with tempfile.TemporaryDirectory() as folder:
@@ -414,6 +459,7 @@ def main() -> None:
         check_the_backup(key, certificate, plain)
         dump = check_a_backup_with_a_damaged_file()
         check_a_restoration(dump, plain)
+        check_other_backups()
         check_the_speed()
 
 
