@@ -10,7 +10,7 @@ SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 일곱
 - `tests/`: 계약을 지키는 테스트
 - `deploy/`: DB 기계에 설치하는 스크립트
 
-결정의 배경은 [ADR-0001](ADR/0001-sql-functions-are-the-contract.md), 수락 기준은 [SPEC-0001](SPEC/0001-club-record-db.md), [SPEC-0002](SPEC/0002-machine-reservations.md), [SPEC-0003](SPEC/0003-requests-and-limits.md), [SPEC-0004](SPEC/0004-records.md)에 있다.
+결정의 배경은 [ADR-0001](ADR/0001-sql-functions-are-the-contract.md), 수락 기준은 [SPEC-0001](SPEC/0001-club-record-db.md), [SPEC-0002](SPEC/0002-machine-reservations.md), [SPEC-0003](SPEC/0003-requests-and-limits.md), [SPEC-0004](SPEC/0004-records.md), [SPEC-0005](SPEC/0005-equipment.md)에 있다.
 
 ## 계약
 

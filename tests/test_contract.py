@@ -70,6 +70,8 @@ class ContractTest(unittest.TestCase):
             ("ax_begin_request", self.tcad, {"p_id": "00000000-0000-0000-0000-000000000001", "p_channel": "mcp", "p_tool": "notion_search", "p_linux_account": "ssc01"}),
             ("web_machines", self.tcad, {"p_token_hash": digest("s1"), **window}),
             ("op_members", self.tcad, {"p_token_hash": digest("s1")}),
+            ("ax_equipment_events", self.web, {"p_after": 0, "p_limit": 1}),
+            ("web_equipment", self.ax, {"p_token_hash": digest("s1"), "p_from": "2026-01-01", "p_to": "2026-01-02"}),
         ):
             with self.subTest(fn=fn):
                 status, body = rpc(self.stack, fn, bearer, args)
@@ -83,6 +85,7 @@ class ContractTest(unittest.TestCase):
             "request_limits", "tools", "requests",
             "generations", "teams", "team_members", "sources", "records", "files", "record_files", "file_parts",
             "withdrawals", "record_events",
+            "equipment_lockers", "equipment_items", "equipment_reservations", "equipment_events",
         )
         for table in tables:
             for bearer in (self.web, self.ax, self.tcad):
