@@ -126,6 +126,20 @@ class MigrateTest(unittest.TestCase):
             self.assertEqual(conn.execute("select ssc.ax_my_reservations('ssc01') ->> 'result'").fetchone(), ("ok",))
             self.assertEqual(conn.execute("select role::text from ssc.ax_members()").fetchall(), [("owner",)])
 
+    def test_requests_of_a_tool_that_goes_go_with_it(self):
+        with psycopg.connect(self.url) as conn:
+            conn.execute("create schema ssc; create table ssc.schema_migrations "
+                         "(name text primary key, applied_at timestamptz not null default now())")
+            for name in ALL[:ALL.index("0007_tools_in_use.sql")]:
+                conn.execute((MIGRATIONS / name).read_bytes())
+                conn.execute("insert into ssc.schema_migrations (name) values (%s)", (name,))
+            conn.execute("insert into ssc.members (slack_user_id, email, updated_by) values ('U0OLD01', 'old@example.com', 'test')")
+            conn.execute("insert into ssc.requests (id, member_id, channel, tool) "
+                         "select gen_random_uuid(), m.id, 'mcp', t from ssc.members m, unnest(array['reserve', 'slack_search']) t")
+        migrate(self.url, log=quiet)
+        with psycopg.connect(self.url) as conn:
+            self.assertEqual(conn.execute("select tool from ssc.requests").fetchall(), [("slack_search",)])
+
     def test_a_second_run_changes_no_table(self):
         columns = ("select string_agg(concat_ws(' ', attrelid::regclass, attname, atttypid::regtype, attnotnull), ', ' "
                    "order by attrelid, attnum) from pg_attribute join pg_class c on c.oid = attrelid "
