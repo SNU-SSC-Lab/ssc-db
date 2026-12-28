@@ -77,8 +77,7 @@ sudo bash /opt/ssc-db/deploy/set-certificate.sh /path/to/server.crt /path/to/ser
 #    첫 생성이나 --rotate-*-password 시에만 --*-password-out <파일>에 0600으로 비밀번호를 기록한다.
 sudo bash /opt/ssc-db/deploy/set-pg-access.sh \
   --ax-listen-ip <DB_AX_IP> --ax-client-ip <AX_CLIENT_IP> --ax-password-out /root/ax-app.pw \
-  --tcad-listen-ip <DB_TCAD_IP> --tcad-client-ip <TCAD_CLIENT_IP> --tcad-password-out /root/tcad-app.pw \
-  --wait-tailscale
+  --tcad-listen-ip <DB_TCAD_IP> --tcad-client-ip <TCAD_CLIENT_IP> --tcad-password-out /root/tcad-app.pw
 
 # 3. 유닉스 소켓 peer 인증으로 부원 명단 관리 (명단 파일은 Git에 넣지 않음; 개인정보는 표준 입력으로만 전달)
 #    TSV 열: slack_user_id<TAB>email<TAB>display_name[<TAB>linux_account[<TAB>role]]
@@ -91,7 +90,7 @@ sudo bash /opt/ssc-db/deploy/members.sh set U0MEM01 --account ssc02 --role membe
 
 - `members.sh import`는 단일 트랜잭션으로 동작하며 한 줄이라도 틀리면 아무것도 바꾸지 않고 줄 번호와 이유만 출력한다(줄 내용·이메일·이름 미출력). 같은 파일을 두 번 넣으면 두 번째는 모두 `unchanged`이고, 파일에 없는 부원은 건드리지 않는다. 운영자가 0명인 DB에는 운영자가 없는 명단을 넣을 수 없다.
 - `members.sh set`은 `op_update_member`와 같은 규칙을 따른다(마지막 활성 운영자 보호, 서버 계정 중복 거절, 비활성화 시 `ssc.sessions` 삭제, `member_events`에 `cli:<실행한 Linux 계정>` 기록).
-- `set-pg-access.sh`는 `conf.d/ssc-pg-access.conf` (`ssl = on`, `ssl_min_protocol_version = 'TLSv1.3'`, `password_encryption = 'scram-sha-256'`), 역할별 `/32` `hostssl`만 허용하고 나머지 TCP를 전부 `reject`하는 `pg_hba.conf`, 부팅 시 바인딩 IP를 기다리는 `postgresql.service.d/ssc-network-wait.conf`를 선언적으로 관리한다.
+- `set-pg-access.sh`는 `conf.d/ssc-pg-access.conf` (`ssl = on`, `ssl_min_protocol_version = 'TLSv1.3'`, `password_encryption = 'scram-sha-256'`), 역할별 `/32` `hostssl`만 허용하고 나머지 TCP를 전부 `reject`하는 `pg_hba.conf`, `/etc/sysctl.d/60-ssc-db-nonlocal-bind.conf` (`net.ipv4.ip_nonlocal_bind = 1`)을 선언적으로 관리한다. 부팅 시 사설망 주소가 아직 없어도 PostgreSQL이 정상 기동하고, 주소가 붙는 순간 재시작 없이 원격 TLS 연결을 받는다.
 - 같은 플래그로 다시 실행하면 비밀번호를 바꾸지 않고 PostgreSQL도 재시작하지 않는다. 재시작·리로드·TLS 1.3 핸드셰이크에 실패하면 이전 설정으로 자동 되돌린다.
 - `ssc_ax_app`과 `ssc_tcad_app`은 각각 `ssc_ax`와 `ssc_tcad`의 `LOGIN INHERIT` 멤버이며 직접 표·함수 권한을 가지지 않는다. `deploy/backup_lib.py`의 권한 불변식과 `tests/test_contract.py`가 이를 유지한다.
 

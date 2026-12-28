@@ -84,21 +84,21 @@ class PgAccessRenderingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             entrance_lib.render_pg_hba()
 
-    def test_systemd_dropin_with_and_without_tailscale(self):
-        plain = entrance_lib.render_systemd_wait_dropin(["192.0.2.10"], wait_tailscale=False)
-        self.assertIn("After=network-online.target\n", plain)
-        self.assertNotIn("tailscaled.service", plain)
-        self.assertIn("ExecStartPre=/opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy/entrance_lib.py wait-ips --timeout 30 192.0.2.10\n", plain)
-        self.assertNotIn("$", plain)
+    def test_renders_nonlocal_bind_sysctl_and_parses_fib_trie_local_ips(self):
+        sysctl = entrance_lib.render_nonlocal_bind_sysctl()
+        self.assertIn("net.ipv4.ip_nonlocal_bind = 1\n", sysctl)
 
-        ts = entrance_lib.render_systemd_wait_dropin(["192.0.2.10", "198.51.100.10"], wait_tailscale=True)
-        self.assertIn("After=network-online.target tailscaled.service\n", ts)
-        self.assertIn("Wants=network-online.target tailscaled.service\n", ts)
-        self.assertIn("wait-ips --timeout 30 192.0.2.10 198.51.100.10\n", ts)
-
-    def test_wait_ips_fails_immediately_for_unassigned_test_net_ip(self):
-        rc = entrance_lib.main(["wait-ips", "--timeout", "0", "192.0.2.254"])
-        self.assertEqual(rc, 1)
+        sample_trie = (
+            "Local:\n"
+            "  |-- 127.0.0.1\n"
+            "     /32 host LOCAL\n"
+            "  |-- 192.0.2.10\n"
+            "     /32 host LOCAL\n"
+            "  |-- 192.0.2.255\n"
+            "     /32 link BROADCAST\n"
+        )
+        local_ips = entrance_lib.parse_local_ipv4_from_fib_trie(sample_trie)
+        self.assertEqual(local_ips, {"127.0.0.1", "192.0.2.10"})
 
     def test_cli_render_requires_paired_listen_and_client_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -108,7 +108,7 @@ class PgAccessRenderingTest(unittest.TestCase):
                 "--ax-listen-ip", "192.0.2.10",
                 "--conf-out", str(root / "c.conf"),
                 "--hba-out", str(root / "h.conf"),
-                "--dropin-out", str(root / "d.conf"),
+                "--sysctl-out", str(root / "s.conf"),
             ])
             self.assertEqual(rc, 1)
 

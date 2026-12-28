@@ -1,15 +1,13 @@
 """Pure helpers for DE-P1b PostgreSQL TLS 1.3 access control.
 
-Pure functions handle IPv4 validation, postgresql.conf/pg_hba.conf/systemd drop-in rendering,
+Pure functions handle IPv4 validation, postgresql.conf/pg_hba.conf/sysctl rendering,
 and login-role allowlist validation without requiring Docker, systemd, or PostgreSQL.
 """
 import argparse
 import ipaddress
 import shutil
-import socket
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 ALLOWED_LOGIN_ROLES: dict[str, str] = {
@@ -59,31 +57,45 @@ def validate_login_role_pair(login_role: str, group_role: str) -> tuple[str, str
     return login_role, group_role
 
 
-def ip_is_local(ip: str) -> bool:
-    """Return True if concrete IPv4 address ip is currently assigned to a local interface."""
+def parse_local_ipv4_from_fib_trie(text: str) -> set[str]:
+    """Extract /32 host LOCAL IPv4 addresses from Linux /proc/net/fib_trie text."""
+    local_ips: set[str] = set()
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if "/32 host LOCAL" in line and i > 0:
+            prev = lines[i - 1].strip()
+            parts = prev.split()
+            if parts:
+                cand = parts[-1]
+                try:
+                    local_ips.add(str(ipaddress.IPv4Address(cand)))
+                except ValueError:
+                    pass
+    return local_ips
+
+
+def ip_is_assigned_locally(ip: str) -> bool:
+    """Return True iff concrete IPv4 address ip is currently assigned to a local interface.
+
+    Never relies on socket.bind(), because net.ipv4.ip_nonlocal_bind = 1 makes bind()
+    succeed for arbitrary non-local addresses.
+    """
     ip_bin = shutil.which("ip") or ("/usr/sbin/ip" if Path("/usr/sbin/ip").exists() else None)
     if ip_bin:
         res = subprocess.run([ip_bin, "-4", "-o", "addr", "show"], capture_output=True, text=True, check=False)
         if res.returncode == 0:
             return f"inet {ip}/" in res.stdout
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        try:
-            sock.bind((ip, 0))
-            return True
-        except OSError:
-            return False
+    fib = Path("/proc/net/fib_trie")
+    if fib.exists():
+        return ip in parse_local_ipv4_from_fib_trie(fib.read_text(encoding="utf-8", errors="ignore"))
+    raise ValueError("cannot inspect local interface addresses (neither iproute nor /proc/net/fib_trie available)")
 
 
-def wait_for_ips(ips: list[str], *, timeout_seconds: float = 30.0, poll_interval: float = 1.0) -> None:
-    """Block until every IPv4 listen address is assigned locally, or raise ValueError on timeout."""
-    validated = unique_listen_ips(*ips)
-    deadline = time.monotonic() + max(0.0, timeout_seconds)
-    for ip in validated:
-        while not ip_is_local(ip):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ValueError(f"listen IP {ip} is not assigned to any local interface")
-            time.sleep(min(poll_interval, remaining))
+def check_local_ips(ips: list[str]) -> None:
+    """Verify every concrete IPv4 listen address is assigned to this host to catch typos."""
+    for ip in unique_listen_ips(*ips):
+        if not ip_is_assigned_locally(ip):
+            raise ValueError(f"listen IP {ip} is not assigned to any interface on this host")
 
 
 def render_pg_tls_conf(
@@ -141,28 +153,11 @@ def render_pg_hba(
     return "\n".join(lines) + "\n"
 
 
-def render_systemd_wait_dropin(
-    listen_ips: list[str],
-    *,
-    wait_tailscale: bool = False,
-    python_bin: str = "/opt/ssc-db/.venv/bin/python",
-    script_path: str = "/opt/ssc-db/deploy/entrance_lib.py",
-) -> str:
-    """Render a postgresql.service systemd drop-in waiting for configured listen IPs on boot."""
-    for label, path in (("python_bin", python_bin), ("script_path", script_path)):
-        if not path or any(c.isspace() for c in path):
-            raise ValueError(f"invalid {label}: {path!r}")
-    validated = unique_listen_ips(*listen_ips)
-    deps = "network-online.target tailscaled.service" if wait_tailscale else "network-online.target"
-    ip_args = " ".join(validated)
+def render_nonlocal_bind_sysctl() -> str:
+    """Allow PostgreSQL to start even if a secondary/VPN listen IP is not yet assigned at boot."""
     return (
         "# Managed by deploy/set-pg-access.sh. Do not edit by hand.\n"
-        "[Unit]\n"
-        f"After={deps}\n"
-        f"Wants={deps}\n"
-        "\n"
-        "[Service]\n"
-        f"ExecStartPre={python_bin} {script_path} wait-ips --timeout 30 {ip_args}\n"
+        "net.ipv4.ip_nonlocal_bind = 1\n"
     )
 
 
@@ -175,16 +170,12 @@ def main(argv: list[str] | None = None) -> int:
     p_render.add_argument("--ax-client-ip", default=None)
     p_render.add_argument("--tcad-listen-ip", default=None)
     p_render.add_argument("--tcad-client-ip", default=None)
-    p_render.add_argument("--wait-tailscale", action="store_true")
-    p_render.add_argument("--python-bin", default="/opt/ssc-db/.venv/bin/python")
-    p_render.add_argument("--script-path", default="/opt/ssc-db/deploy/entrance_lib.py")
     p_render.add_argument("--conf-out", required=True, type=Path)
     p_render.add_argument("--hba-out", required=True, type=Path)
-    p_render.add_argument("--dropin-out", required=True, type=Path)
+    p_render.add_argument("--sysctl-out", required=True, type=Path)
 
-    p_wait = sub.add_parser("wait-ips")
-    p_wait.add_argument("--timeout", type=float, default=30.0)
-    p_wait.add_argument("ips", nargs="+")
+    p_check = sub.add_parser("check-local-ips")
+    p_check.add_argument("ips", nargs="+")
 
     p_role = sub.add_parser("ensure-login-role")
     p_role.add_argument("--socket", default="/run/postgresql")
@@ -206,19 +197,11 @@ def main(argv: list[str] | None = None) -> int:
                 render_pg_hba(ax_client_ip=args.ax_client_ip, tcad_client_ip=args.tcad_client_ip),
                 encoding="utf-8",
             )
-            args.dropin_out.write_text(
-                render_systemd_wait_dropin(
-                    listen_ips,
-                    wait_tailscale=args.wait_tailscale,
-                    python_bin=args.python_bin,
-                    script_path=args.script_path,
-                ),
-                encoding="utf-8",
-            )
+            args.sysctl_out.write_text(render_nonlocal_bind_sysctl(), encoding="utf-8")
             return 0
 
-        if args.cmd == "wait-ips":
-            wait_for_ips(args.ips, timeout_seconds=args.timeout)
+        if args.cmd == "check-local-ips":
+            check_local_ips(args.ips)
             return 0
 
         if args.cmd == "ensure-login-role":
