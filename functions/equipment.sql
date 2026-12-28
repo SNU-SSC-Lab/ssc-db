@@ -389,6 +389,133 @@ begin
   return ssc._answer(v_result);
 end $$;
 
+-- ---------------------------------------------------------------- owners
+
+-- Sets everything that can change on a board. An empty note or asset code removes the old one. While a member has the
+-- board, its condition stays.
+create or replace function ssc.op_equipment_update_item(p_token_hash bytea, p_item bigint, p_condition text,
+                                                        p_has_cable boolean, p_note text, p_asset_code text)
+returns jsonb
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare
+  v_owner ssc.members := ssc._require_owner(ssc._session_member(p_token_hash));
+  v_note text := ssc._reason(p_note);
+  v_asset_code text := ssc._reason(p_asset_code);
+  i ssc.equipment_items;
+begin
+  perform ssc._equipment_lock('{}', array[p_item]);
+  select * into i from ssc.equipment_items where id = p_item;
+  if not found then
+    return ssc._answer('not_found');
+  end if;
+  if (i.condition, i.has_cable, i.note, i.asset_code)
+     is not distinct from (p_condition, p_has_cable, v_note, v_asset_code) then
+    return ssc._answer('unchanged');
+  end if;
+  if i.condition is distinct from p_condition and (ssc._equipment_holder(p_item)).id is not null then
+    return ssc._answer('has_active_loan');
+  end if;
+  update ssc.equipment_items set has_cable = p_has_cable, note = v_note, asset_code = v_asset_code, updated_at = now()
+   where id = p_item;
+  insert into ssc.equipment_events (event, item_id, actor_id, detail)
+  values ('item_updated', p_item, v_owner.id, jsonb_build_object('condition', p_condition, 'has_cable', p_has_cable));
+  if i.condition is distinct from p_condition then
+    if p_condition = 'lost' then
+      insert into ssc.equipment_events (event, item_id, actor_id, detail)
+      values ('marked_lost', p_item, v_owner.id, jsonb_build_object('reason', v_note));
+    end if;
+    perform ssc._equipment_set_condition(p_item, p_condition, v_owner.id);
+  end if;
+  return ssc._answer('updated');
+end $$;
+
+-- Gives a member a board beside the one of their own. Every other rule of a reservation holds.
+create or replace function ssc.op_equipment_reserve(p_token_hash bytea, p_id uuid, p_member_id bigint, p_item bigint,
+                                                    p_starts_on date, p_ends_on date, p_reason text)
+returns jsonb
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare
+  v_owner ssc.members := ssc._require_owner(ssc._session_member(p_token_hash));
+  v_reason text := ssc._reason(p_reason);
+begin
+  if v_reason is null then
+    return ssc._answer('reason_required');
+  end if;
+  perform ssc._equipment_lock(array[p_member_id], array[p_item]);
+  if not exists (select from ssc.members where id = p_member_id and active) then
+    return ssc._answer('not_found');
+  end if;
+  return ssc._equipment_reserve(v_owner.id, p_member_id, p_id, p_item, p_starts_on, p_ends_on, v_reason);
+end $$;
+
+-- 'cancel' ends a reservation that waits, 'return' takes a board back for its member, 'lost' gives it up.
+create or replace function ssc.op_equipment_resolve(p_token_hash bytea, p_id uuid, p_action text, p_has_cable boolean,
+                                                    p_reason text)
+returns jsonb
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare
+  v_owner ssc.members := ssc._require_owner(ssc._session_member(p_token_hash));
+  v_reason text := ssc._reason(p_reason);
+  v_before text := case p_action when 'cancel' then 'reserved' when 'return' then 'picked_up' when 'lost' then 'picked_up' end;
+  v_after text := case p_action when 'cancel' then 'cancelled' when 'return' then 'returned' when 'lost' then 'lost' end;
+  r ssc.equipment_reservations;
+begin
+  if v_after is null or (p_action = 'return' and p_has_cable is null) then
+    raise exception 'p_action must be cancel, return or lost, and return needs p_has_cable' using errcode = '22023';
+  end if;
+  if v_reason is null then
+    return ssc._answer('reason_required');
+  end if;
+  perform ssc._equipment_lock(array(select member_id from ssc.equipment_reservations where id = p_id), '{}');
+  select * into r from ssc.equipment_reservations where id = p_id;
+  if r.status is distinct from v_before then
+    return ssc._answer(case when r.id is null then 'not_found' when r.status = v_after then 'unchanged'
+                            else 'not_allowed' end);
+  end if;
+  case p_action
+    when 'cancel' then
+      perform ssc._equipment_close(r, 'cancelled', 'cancelled_by_club', v_owner.id,
+                                   jsonb_build_object('cause', 'operator', 'reason', v_reason));
+    when 'return' then
+      perform ssc._equipment_take_back(r, p_has_cable, v_reason, v_owner.id);
+    when 'lost' then
+      perform ssc._equipment_close(r, 'lost', 'marked_lost', v_owner.id, jsonb_build_object('reason', v_reason));
+      perform ssc._equipment_set_condition(r.item_id, 'lost', v_owner.id);
+  end case;
+  return ssc._answer('resolved');
+end $$;
+
+-- Sets where the boards are and the code that opens it, for an admin or above. The event says only who and when.
+create or replace function ssc.op_equipment_set_locker(p_token_hash bytea, p_locker text, p_location text,
+                                                       p_passcode text)
+returns jsonb
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare
+  v_admin ssc.members := ssc._session_member(p_token_hash);
+  v_location text := btrim(p_location);
+  v_passcode text := btrim(p_passcode);
+begin
+  if (v_admin.role >= 'admin') is not true then
+    raise exception 'admin or above only' using errcode = '42501';
+  end if;
+  if (length(v_location) between 1 and 200 and length(v_passcode) between 1 and 200) is not true then
+    return ssc._answer('bad_request');
+  end if;
+  perform ssc._equipment_lock('{}', array(select id from ssc.equipment_items));
+  update ssc.equipment_lockers
+     set location = v_location, passcode = v_passcode, updated_at = now(), updated_by = 'web:' || v_admin.id
+   where id = p_locker;
+  if not found then
+    return ssc._answer('not_found');
+  end if;
+  insert into ssc.equipment_events (event, actor_id) values ('locker_updated', v_admin.id);
+  return ssc._answer('updated');
+end $$;
+
 -- ---------------------------------------------------------------- privileges
 
 grant execute on function ssc.web_equipment(bytea, date, date),
@@ -396,5 +523,9 @@ grant execute on function ssc.web_equipment(bytea, date, date),
                           ssc.web_equipment_cancel(bytea, uuid),
                           ssc.web_equipment_pickup(bytea, uuid),
                           ssc.web_equipment_extend(bytea, uuid, date),
-                          ssc.web_equipment_return(bytea, uuid, boolean, boolean, text)
+                          ssc.web_equipment_return(bytea, uuid, boolean, boolean, text),
+                          ssc.op_equipment_update_item(bytea, bigint, text, boolean, text, text),
+                          ssc.op_equipment_reserve(bytea, uuid, bigint, bigint, date, date, text),
+                          ssc.op_equipment_resolve(bytea, uuid, text, boolean, text),
+                          ssc.op_equipment_set_locker(bytea, text, text, text)
    to ssc_web;

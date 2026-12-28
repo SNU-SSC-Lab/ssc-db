@@ -73,6 +73,28 @@ class EquipmentTest(DatabaseTest):
         self.assertEqual(self.pickup(member, reservation), "picked_up")
         return reservation
 
+    # ---------------------------------------------------------------- what an owner does
+
+    def assign(self, member_id: int, board: str, starts: int, ends: int, reason: str | None = "a second board for a team",
+               *, asker: int = OWNER, reservation: str | None = None) -> str:
+        return self.ask(asker, "op_equipment_reserve", p_id=reservation or uuid.uuid4(), p_member_id=member_id,
+                        p_item=self.boards.get(board, 0), p_starts_on=day(starts), p_ends_on=day(ends), p_reason=reason)["result"]
+
+    def resolve(self, reservation: str, action: str, *, cable: bool | None = None, reason: str | None = "seen at the locker",
+                asker: int = OWNER) -> str:
+        return self.ask(asker, "op_equipment_resolve", p_id=reservation, p_action=action, p_has_cable=cable,
+                        p_reason=reason)["result"]
+
+    def update_board(self, board: str, condition: str = "available", *, cable: bool = True, note: str | None = None,
+                     asset_code: str | None = None, asker: int = OWNER) -> str:
+        return self.ask(asker, "op_equipment_update_item", p_item=self.boards.get(board, 0), p_condition=condition,
+                        p_has_cable=cable, p_note=note, p_asset_code=asset_code)["result"]
+
+    def set_locker(self, location: str | None, passcode: str | None, *, asker: int = ADMIN, locker: str = "main",
+                   expect: int = 200) -> dict:
+        return self.ask(asker, "op_equipment_set_locker", expect=expect, p_locker=locker, p_location=location,
+                        p_passcode=passcode)
+
     # ---------------------------------------------------------------- what is there
 
     def page(self, member: int, starts: int = 0, ends: int = 28) -> dict:
@@ -96,6 +118,9 @@ class EquipmentTest(DatabaseTest):
             "select e.event, i.case_label, m.display_name, e.detail from ssc.equipment_events e "
             "left join ssc.equipment_items i on i.id = e.item_id left join ssc.members m on m.id = e.member_id "
             "where e.event = any(%s) or %s order by e.id", (list(names), not names)).fetchall()
+
+    def id_of(self, member: int) -> int:
+        return self.one("select id from ssc.members where slack_user_id = %s", f"U0M{member:02}")
 
     def status(self, reservation: str) -> str:
         return self.one("select status from ssc.equipment_reservations where id = %s", reservation)
@@ -420,3 +445,114 @@ class LockerTest(EquipmentTest):
         self.assertEqual(self.lockers(1), [self.LOCKER])
         self.cancel(1, held)
         self.assertEqual(self.lockers(1), [])
+
+
+class OwnerTest(EquipmentTest):
+    def test_an_owner_gives_a_member_a_second_board(self):                                      # 20
+        self.reserve(1, "8", 0, 3)
+        second = str(uuid.uuid4())
+        self.assertEqual([self.assign(1, "9", 0, 3, reason) for reason in (None, " ")], ["reason_required"] * 2)
+        self.assertEqual([self.assign(1, "9", 0, 3, reservation=second) for _ in range(2)], ["booked", "unchanged"])
+        self.assertEqual(self.assign(1, "9", 0, 3, "another reason", reservation=second), "id_conflict")
+        self.assertEqual(self.assign(1, "10", 0, 3), "booked")
+        self.assertEqual([r["item_id"] for r in self.mine(1)], [self.boards[board] for board in ("8", "9", "10")])
+        self.assertEqual(self.pickup(1, second), "picked_up")
+        self.assertEqual(self.one("select array_agg(actor_id) from ssc.equipment_events where reservation_id = %s", second),
+                         [self.id_of(OWNER), self.id_of(1)])
+
+    def test_only_the_one_board_rule_yields_to_an_owner(self):                                  # 20
+        self.borrow(1, "8", 0, 1)
+        self.update_board("9", "broken")
+        for changed, result in (((2, "8", 1, 3), "overlap"), ((2, "9", 0, 1), "unavailable"), ((2, "10", 0, 7), "out_of_range"),
+                                ((2, "10", 29, 29), "out_of_range"), ((77, "10", 0, 1), "not_found"),
+                                ((2, "no such board", 0, 1), "not_found")):
+            with self.subTest(changed=changed):
+                self.assertEqual(self.assign(*changed), result)
+        self.go_to(2)
+        self.assertEqual((self.assign(2, "8", 5, 6), self.assign(1, "10", 5, 6)), ("item_overdue", "has_overdue"))
+        self.owner.execute("update ssc.members set active = false where id = 3")
+        self.assertEqual(self.assign(3, "10", 5, 6), "not_found")
+
+    def test_a_condition_that_changes_cancels_what_is_reserved(self):                           # 21
+        for condition in ("broken", "lost", "retired"):
+            with self.subTest(condition=condition):
+                self.owner.execute("truncate ssc.equipment_reservations cascade")
+                waiting = [self.reserve(1, "8", 0, 2), self.reserve(2, "8", 9, 10)]
+                self.assertEqual([self.update_board("8", condition, note="as told") for _ in range(2)], ["updated", "unchanged"])
+                self.assertEqual([self.status(r) for r in waiting], ["cancelled"] * 2)
+                self.assertEqual(self.events("cancelled_by_club"),
+                                 [("cancelled_by_club", "8", f"Member {member}", {"cause": condition}) for member in (1, 2)])
+                self.assertEqual(self.events("marked_lost"),
+                                 [("marked_lost", "8", None, {"reason": "as told"})] if condition == "lost" else [])
+                self.assertEqual(self.update_board("8"), "updated")
+                self.reserve(1, "8", 0, 2)
+
+    def test_a_board_that_somebody_has_keeps_its_condition(self):                               # 21
+        held = self.borrow(1, "8", 0, 2)
+        self.assertEqual(self.update_board("8", "retired", note="to the department"), "has_active_loan")
+        self.assertIsNone(self.board(OWNER, "8")["note"])
+        self.assertEqual(self.update_board("8", cable=False, note="bent pin", asset_code="synthetic-1"), "updated")
+        board = self.board(OWNER, "8")
+        self.assertEqual((board["condition"], board["has_cable"], board["note"], board["asset_code"]),
+                         ("available", False, "bent pin", "synthetic-1"))
+        self.assertEqual(self.update_board("8", cable=True), "updated")
+        self.assertEqual((self.board(OWNER, "8")["note"], self.board(OWNER, "8")["asset_code"]), (None, None))
+        self.assertEqual(self.update_board("no such board"), "not_found")
+        self.assertEqual(self.status(held), "picked_up")
+
+    def test_an_owner_cancels_returns_and_gives_up(self):                                       # 22
+        waiting, held, gone = self.reserve(1, "8", 5, 6), self.borrow(2, "9", 0, 1), self.borrow(3, "10", 0, 1)
+        after = self.reserve(4, "10", 5, 6)
+        returned = self.borrow(OWNER, "11", 0, 1)
+        self.give_back(OWNER, returned)
+        for reason in (None, " "):
+            self.assertEqual(self.resolve(waiting, "cancel", reason=reason), "reason_required")
+        for reservation, action in ((waiting, "return"), (waiting, "lost"), (held, "cancel"), (returned, "cancel"),
+                                    (returned, "lost")):
+            with self.subTest(action=action):
+                self.assertEqual(self.resolve(reservation, action, cable=True), "not_allowed")
+        for reservation, action, status in ((waiting, "cancel", "cancelled"), (held, "return", "returned"), (gone, "lost", "lost")):
+            with self.subTest(action=action):
+                self.assertEqual([self.resolve(reservation, action, cable=False) for _ in range(2)], ["resolved", "unchanged"])
+                self.assertEqual(self.status(reservation), status)
+        self.assertEqual(self.resolve(str(uuid.uuid4()), "cancel"), "not_found")
+        seen = {"reason": "seen at the locker"}
+        self.assertEqual(self.events("cancelled_by_club", "cable_missing", "marked_lost"),
+                         [("cancelled_by_club", "8", "Member 1", {"cause": "operator", **seen}), ("cable_missing", "9", "Member 2", {}),
+                          ("marked_lost", "10", "Member 3", seen), ("cancelled_by_club", "10", "Member 4", {"cause": "lost"})])
+        self.assertEqual((self.board(1, "10")["condition"], self.status(after)), ("lost", "cancelled"))
+        self.assertEqual(self.one("select return_note from ssc.equipment_reservations where id = %s", held), seen["reason"])
+        for action, cable in (("return", None), ("sell", True), (None, True)):
+            self.assertEqual(self.ask(OWNER, "op_equipment_resolve", expect=400, p_id=held, p_action=action, p_has_cable=cable,
+                                      p_reason="no")["code"], "22023")
+
+    def test_an_admin_sets_the_locker(self):                                                    # 23
+        self.reserve(1, "8", 0, 1)
+        self.assertEqual(self.set_locker(" shelf two ", " 2222 "), {"result": "updated"})
+        self.assertEqual(self.lockers(1), [{"location": "shelf two", "passcode": "2222"}])
+        self.assertEqual(self.set_locker("x", "y", locker="other"), {"result": "not_found"})
+        for wrong in ((None, "1"), ("a", None), (" ", "1"), ("a", ""), ("a" * 201, "1"), ("a", "1" * 201)):
+            with self.subTest(wrong=wrong):
+                self.assertEqual(self.set_locker(*wrong), {"result": "bad_request"})
+        self.assertEqual(self.lockers(1), [{"location": "shelf two", "passcode": "2222"}])
+        self.assertEqual(self.owner.execute("select event, item_id, reservation_id, member_id, actor_id, detail "
+                                            "from ssc.equipment_events where event <> 'booked'").fetchall(),
+                         [("locker_updated", None, None, None, self.id_of(ADMIN), {})])
+        self.assertEqual(self.one("select updated_by from ssc.equipment_lockers"), f"web:{self.id_of(ADMIN)}")
+
+    def test_which_tier_may_do_what(self):                                                      # 24
+        self.member(7, role="superadmin")
+        held = self.reserve(1, "8", 0, 1)
+        calls = {"op_equipment_update_item": {"p_item": 0, "p_condition": "available", "p_has_cable": True, "p_note": None,
+                                              "p_asset_code": None},
+                 "op_equipment_reserve": {"p_id": uuid.uuid4(), "p_member_id": 1, "p_item": 0, "p_starts_on": day(0),
+                                          "p_ends_on": day(1), "p_reason": "team"},
+                 "op_equipment_resolve": {"p_id": uuid.uuid4(), "p_action": "cancel", "p_has_cable": None, "p_reason": "no"},
+                 "op_equipment_set_locker": {"p_locker": "none", "p_location": "a", "p_passcode": "b"}}
+        for function, arguments in calls.items():
+            may = (ADMIN, 7) if function == "op_equipment_set_locker" else (OWNER, ADMIN, 7)
+            for asker in (1, OWNER, ADMIN, 7, 77):
+                with self.subTest(function=function, asker=asker):
+                    answer = self.ask(asker, function, expect=200 if asker in may else 403, **arguments)
+                    self.assertEqual(answer.get("result", answer.get("code")), "not_found" if asker in may else "42501")
+        self.assertEqual(self.status(held), "reserved")
