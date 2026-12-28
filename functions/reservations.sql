@@ -82,7 +82,7 @@ create or replace function ssc._waiting(p_member_id bigint, out my_waiting int, 
 language sql stable
 as $$
   select count(*)::int, 2 from ssc.reservations
-   where member_id = p_member_id and state = 'booked' and starts_at > now()
+   where member_id = p_member_id and state = 'booked' and starts_at > now() and ends_at > now()  -- ends_at has the index
 $$;
 
 -- The bundle with exactly these seats, if the memory is a whole number. Compared as text, because jsonb
@@ -146,8 +146,7 @@ $$;
 
 -- 'overlaps' with the member's own reservation on this machine, or null. An open takeover counts as the
 -- reservation that it will become.
-create or replace function ssc._overlaps(p_member_id bigint, p_machine text, p_from timestamptz, p_to timestamptz,
-                                         p_skip uuid default null)
+create or replace function ssc._overlaps(p_member_id bigint, p_machine text, p_from timestamptz, p_to timestamptz)
 returns jsonb
 language sql stable
 as $$
@@ -158,7 +157,7 @@ as $$
           select t.new_id, t.requested_at, t.ends_at
             from ssc.takeovers t join ssc.reservations r on r.id = t.reservation_id
            where t.member_id = p_member_id and r.machine_id = p_machine and t.state = 'open') own
-   where own.starts_at < p_to and own.ends_at > p_from and own.id is distinct from p_skip
+   where own.starts_at < p_to and own.ends_at > p_from
    order by own.starts_at
    limit 1
 $$;
@@ -304,7 +303,7 @@ declare
     when v_end = r.ends_at then ssc._answer('unchanged')
     when v_end > r.ends_at then coalesce(
       ssc._closed(r.machine_id),
-      ssc._overlaps(r.member_id, r.machine_id, r.ends_at, v_end, r.id),
+      ssc._overlaps(r.member_id, r.machine_id, r.ends_at, v_end),
       ssc._short(r.machine_id, r.ends_at, v_end, r.amounts, r.id)) end;
 begin
   if v_refusal is not null then

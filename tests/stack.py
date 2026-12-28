@@ -5,6 +5,7 @@ import math
 import os
 import re
 import threading
+import time
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -143,6 +144,13 @@ MOMENTS = {
     "stop_requests": ("requested_at", "finished_at"),
     "machine_samples": ("sampled_at",),
 }
+
+
+def wait_for_lock(conn: psycopg.Connection) -> None:
+    """Return when some connection waits for a lock."""
+    until = time.monotonic() + 30
+    while not conn.execute("select exists (select from pg_stat_activity where wait_event_type = 'Lock')").fetchone()[0]:
+        assert time.monotonic() < until, "nobody waits"
 
 
 class TcadTest(DatabaseTest):

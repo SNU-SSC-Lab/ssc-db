@@ -1,5 +1,7 @@
 """Apply the numbered SQL files in migrations/ to one database, each file once, and functions/ on every run.
 
+One run is one transaction: the database gets all of it or stays as it was.
+
 The tracking table has the same name and shape as the one the website's runner
 created, so a database that runner migrated is read as already migrated.
 """
@@ -11,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import psycopg
+from psycopg import sql
 
 ROOT = Path(__file__).resolve().parent.parent
 MIGRATIONS = ROOT / "migrations"
@@ -56,12 +59,12 @@ def pending(applied: set[str], directory: Path) -> list[Path]:
     return [p for p in files if p.name not in applied]
 
 
-def transaction_control(sql: str) -> str | None:
+def transaction_control(text: str) -> str | None:
     """Name the first top-level statement that starts or ends a transaction, or None.
 
     A `begin atomic ... end` function body is reported too; write such a body dollar-quoted.
     """
-    for statement in _NOT_STATEMENTS.sub(" ", sql).split(";"):
+    for statement in _NOT_STATEMENTS.sub(" ", text).split(";"):
         found = _ENDS_THE_TRANSACTION.match(statement)
         if found:
             return " ".join(found.group(1).lower().split())
@@ -82,47 +85,66 @@ def _read(conn: psycopg.Connection, root: Path) -> tuple[list[Path], list[Path]]
         found = transaction_control(path.read_text(encoding="utf-8"))
         if found:
             raise Refused(
-                f"{path.name} has a top-level '{found}': the runner opens and closes the transactions, "
+                f"{path.name} has a top-level '{found}': the runner opens and closes the transaction, "
                 "so a file must not start or end one")
     return todo, functions
 
 
-def _refuse_leftovers(conn: psycopg.Connection) -> None:
-    """Fail if schema ssc has a function that this transaction did not write.
+def _functions(conn: psycopg.Connection) -> set[tuple[str, str]]:
+    """Every function of schema ssc with the place of its row, which changes whenever the function is written."""
+    return set(conn.execute(
+        "select oid::regprocedure::text, ctid::text from pg_proc where pronamespace = 'ssc'::regnamespace"))
 
-    `create or replace` keeps a function that left the files, and makes a second one when the arguments change.
+
+def _forget_grants(conn: psycopg.Connection) -> None:
+    """Take every right to execute away, so that only what functions/ grants remains.
+
+    `create or replace` keeps the rights that a function had.
     """
-    leftovers = conn.execute(
-        "select string_agg(oid::regprocedure::text, ', ') from pg_proc "
-        "where pronamespace = 'ssc'::regnamespace and xmin <> pg_current_xact_id()::xid").fetchone()[0]
-    if leftovers:
-        raise Refused(f"no file in functions/ defines {leftovers}; drop it in a new migration, "
-                      "or run the checkout that defines it")
+    roles = conn.execute(
+        "select distinct rolname from pg_proc, aclexplode(proacl) right_of join pg_roles r on r.oid = right_of.grantee "
+        "where pronamespace = 'ssc'::regnamespace and r.oid <> proowner").fetchall()
+    for name in [sql.SQL("public"), *(sql.Identifier(role) for role, in roles)]:
+        conn.execute(sql.SQL("revoke execute on all functions in schema ssc from {}").format(name))
+
+
+def _run_file(conn: psycopg.Connection, path: Path) -> None:
+    try:
+        conn.execute(path.read_bytes())
+    except psycopg.Error as error:
+        error.add_note(f"{path.parent.name}/{path.name}")
+        raise
 
 
 def _apply(conn: psycopg.Connection, root: Path, log: Callable[[str], None]) -> list[Path]:
-    # Session lock first: two runners that both reach `create schema if not exists` can collide.
-    conn.execute("select pg_advisory_lock(hashtext('ssc.schema_migrations'))")
-    conn.execute("create schema if not exists ssc")
-    conn.execute(
-        "create table if not exists ssc.schema_migrations "
-        "(name text primary key, applied_at timestamptz not null default now())"
-    )
-    conn.execute("revoke all on ssc.schema_migrations from public")
-    todo, functions = _read(conn, root)
-    for path in todo:
-        with conn.transaction():
-            conn.execute(path.read_bytes())
-            conn.execute("insert into ssc.schema_migrations (name) values (%s)", (path.name,))
-        log(f"applied {path.name}")
-    log("migrations up to date")
     with conn.transaction():
+        # The lock first: two runners that both reach `create schema if not exists` can collide.
+        conn.execute("select pg_advisory_xact_lock(hashtext('ssc.schema_migrations'))")
+        conn.execute("create schema if not exists ssc")
+        conn.execute(
+            "create table if not exists ssc.schema_migrations "
+            "(name text primary key, applied_at timestamptz not null default now())"
+        )
+        conn.execute("revoke all on ssc.schema_migrations from public")
+        todo, functions = _read(conn, root)
+        for path in todo:
+            _run_file(conn, path)
+            conn.execute("insert into ssc.schema_migrations (name) values (%s)", (path.name,))
+        _forget_grants(conn)
+        before = _functions(conn)
         # A function may call one of a later file, so the bodies are checked once all of them exist.
         for check in ("off", "on"):
             conn.execute(f"set local check_function_bodies = {check}")
             for path in functions:
-                conn.execute(path.read_bytes())
-        _refuse_leftovers(conn)
+                _run_file(conn, path)
+        # `create or replace` keeps a function that left the files, and makes a second one when the arguments change.
+        leftovers = sorted(name for name, _ in before & _functions(conn))
+        if leftovers:
+            raise Refused(f"no file in functions/ defines {', '.join(leftovers)}; drop it in a new migration "
+                          "with drop function if exists, or run the checkout that defines it")
+    for path in todo:
+        log(f"applied {path.name}")
+    log("migrations up to date")
     for path in functions:
         log(f"applied functions/{path.name}")
     return todo
@@ -161,6 +183,10 @@ def main(argv: list[str] | None = None) -> int:
         migrate(url, plan=args.plan)
     except (CannotConnect, Refused) as error:
         print(error, file=sys.stderr)
+        return 1
+    except psycopg.Error as error:
+        said = [*getattr(error, "__notes__", ()), error.diag.message_primary or type(error).__name__, error.diag.message_hint]
+        print(": ".join(part for part in said if part), "(nothing was changed)", file=sys.stderr)
         return 1
     return 0
 

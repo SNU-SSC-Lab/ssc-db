@@ -1335,7 +1335,7 @@ for port in 80 3000 3001 5432 8080; do
   fi
 done
 
-step "DE-P1b: PostgreSQL TLS 1.3 role-scoped access, cert hot-reload, bootstrap-operator, restore, and TLS perf"
+step "DE-P1b: PostgreSQL TLS 1.3 role-scoped access, cert hot-reload, members.sh, restore, and TLS perf"
 # 1. Generate synthetic CA, two leaf certs with SAN DNS:db-test.example.invalid, a mismatched key, and an encrypted key.
 in_box bash -c '
   set -euo pipefail

@@ -5,13 +5,14 @@ The numbers beside the tests are acceptance rows of SPEC-0001.
 import re
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
 
 from ssc_db.contract import CONTRACT, EXECUTORS, OUTSIDE, wrong_executors
 from ssc_db.migrate import ROOT
 from ssc_db.rest import get, rpc, token
-from stack import assert_test_database, digest, stack
+from stack import assert_test_database, digest, stack, wait_for_lock
 
 MAIL = "synthetic.case@example.com"
 
@@ -146,6 +147,27 @@ class ContractTest(unittest.TestCase):
                 "select oid::regprocedure::text from pg_proc where pronamespace = 'ssc'::regnamespace"
                 " and has_function_privilege('public', oid, 'execute')").fetchall()
         self.assertEqual(open_to_all, [])
+
+    def test_every_function_with_a_caller_fixes_its_schema_and_its_time_zone(self):
+        with psycopg.connect(self.stack.owner_url) as conn:
+            settings = {tuple(row[0] or ()) for row in conn.execute(
+                "select proconfig from pg_proc where pronamespace = 'ssc'::regnamespace and prosecdef")}
+        self.assertEqual(settings, {("search_path=ssc, pg_temp", "TimeZone=UTC")})
+
+    def test_a_login_and_a_deactivation_do_not_block_each_other(self):
+        self.register("U0SYNTH01", MAIL)
+        self.assertEqual(self.login(MAIL, sub="sub"), (200, "ok"))
+        url = self.stack.owner_url
+        with psycopg.connect(url) as leaving, psycopg.connect(url) as entering, ThreadPoolExecutor(1) as pool:
+            leaving.execute("update ssc.sessions set expires_at = created_at + interval '1 microsecond'")
+            leaving.commit()
+            leaving.execute("select from ssc.members for update")          # as ax_set_active does first
+            answer = pool.submit(lambda: entering.execute(
+                "select ssc.web_login(%s, 'sub', %s, interval '1 day')", (MAIL, bytes(32))).fetchone()[0])
+            wait_for_lock(leaving)
+            leaving.execute("select ssc.ax_set_active('U0SYNTH01', false, 'test')")
+            leaving.commit()
+            self.assertEqual(answer.result(30), "inactive")
 
     def test_a_new_function_starts_with_no_caller(self):                     # 18
         with psycopg.connect(self.stack.owner_url) as conn, conn.transaction(force_rollback=True):

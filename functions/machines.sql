@@ -130,7 +130,7 @@ as $$
     select jsonb_build_object('id', r.id, 'name', m.display_name, 'starts_at', r.starts_at, 'ends_at', r.ends_at,
                               'resource', p_resource)
       from ssc.reservations r join ssc.members m on m.id = r.member_id
-     where r.machine_id = p_machine and r.state = 'booked' and r.amounts ? p_resource
+     where r.machine_id = p_machine and r.state = 'booked' and r.ends_at > now() and r.amounts ? p_resource
        and exists (select from too_much where too_much.starts_at < r.ends_at and too_much.ends_at > r.starts_at)
      order by r.starts_at, r.id))
 $$;

@@ -69,4 +69,4 @@ uv run --frozen python -m ssc_db.migrate          # 새 migration은 파일마�
 
 - 함수는 `functions/`의 파일에서 바로 고친다. 형태는 `create or replace function`이다. `drop function`은 쓰지 않는다.
 - 부를 역할이 있는 함수는 같은 파일에서 `grant execute`로 권한을 주고 `ssc_db/contract.py`에 이름을 더한다. 사이트가 부르는 함수는 `deploy/nginx-ssc-db.conf`에도 더한다.
-- 함수를 없애거나 인자나 답의 모양을 바꾸면 새 migration에 옛 함수의 `drop function`을 넣는다. 빠뜨리면 이미 쓰던 DB에서 실행기가 멈춘다.
+- 함수를 없애거나 인자나 답의 모양을 바꾸면 새 migration에 옛 함수의 `drop function if exists`를 넣는다. `if exists`가 없으면 새 DB에서 실패한다. 빠뜨리면 이미 쓰던 DB에서 실행기가 멈춘다.

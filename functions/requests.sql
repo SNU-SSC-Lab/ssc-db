@@ -11,7 +11,7 @@ create or replace function ssc.ax_begin_request(
   p_linux_account text default null
 )
 returns jsonb
-language plpgsql volatile security definer set search_path = ssc, pg_temp
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$
 declare
   v_today timestamptz := date_trunc('day', now(), 'Asia/Seoul');
@@ -79,7 +79,7 @@ end $$;
 -- Result: 'ok' | 'unchanged' | 'not_found' | 'bad_request'.
 create or replace function ssc.ax_finish_request(p_id uuid, p_outcome text)
 returns jsonb
-language plpgsql volatile security definer set search_path = ssc, pg_temp
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$
 declare v_request ssc.requests;
 begin

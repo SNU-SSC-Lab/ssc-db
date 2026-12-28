@@ -13,7 +13,7 @@ bash deploy/push.sh <ssh host> <commit>   # 다른 커밋을 보낸다
 
 `push.sh`는 그 커밋의 파일을 기계에 다 받은 뒤에 `/opt/ssc-db`와 바꾼다. 전송이 끊기면 예전 파일이 그대로 남는다. 그다음 기계에서 `sudo bash /opt/ssc-db/deploy/install.sh`를 실행한다. 설치와 확인이 끝나면 커밋 ID를 `/opt/ssc-db/DEPLOYED_COMMIT`에 적는다. 기계에는 git이 없어도 된다.
 
-끝에 확인 일곱 줄(`ok` 또는 오래된 백업 시 `WARN`)이 찍히고 `installed:`로 시작하는 줄이 나온다.
+끝에 확인마다 한 줄(`ok` 또는 오래된 백업 시 `WARN`)이 찍히고 `installed:`로 시작하는 줄이 나온다.
 
 같은 명령을 다시 실행해도 된다. 이미 맞는 것은 건드리지 않고 서비스를 다시 시작하지 않는다. 새 migration이 있으면 적용한다. `functions/`의 함수는 매번 다시 넣고, PostgREST가 스키마를 다시 읽게 한다.
 
@@ -22,7 +22,7 @@ bash deploy/push.sh <ssh host> <commit>   # 다른 커밋을 보낸다
 ## 확인한다
 
 ```bash
-# 설치된 PostgREST에 읽기 요청 여섯 개와 백업 신선도(48시간) 확인을 보낸다
+# 설치된 PostgREST와 nginx에 읽기 요청을 보내고 백업 신선도(48시간)와 sshd의 설정을 확인한다
 sudo /opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy/verify.py
 
 # 이 기계의 PostgreSQL과 PostgREST로 전체 테스트를 돌린다
@@ -128,7 +128,7 @@ sudo -u postgres bash /opt/ssc-db/deploy/restore-check.sh /var/backups/ssc-db/lo
 1. 운영 DB `ssc`를 먼저 지우지 않는다. 새 스테이징 DB `ssc_restore_<시각>_<pid>` (`UTF8`, `C.UTF-8`, `template0`)에 `pg_restore --exit-on-error --single-transaction`으로 복구한다. 덤프 손상이나 오류 시 운영 `ssc`와 `ssc-postgrest`는 그대로 남고 임시 스테이징 DB만 삭제된다.
 2. 스테이징 DB에서 체크아웃의 `migrations/`와 스키마 버전을 대조한다. 체크아웃에 없는 **더 새 migration**이 든 덤프는 교체 전에 거절한다. 형제 `.sha256`과 `.counts`가 있으면 덤프 파일의 해시·행 수·migration·`DEPLOYED_COMMIT`을 확인한다(체크아웃과 `DEPLOYED_COMMIT`이 다르더라도 migration이 호환되면 안내만 출력하고 진행한다. 형제 파일이 없으면 생략 사실을 출력한다). 더 오래된 덤프면 스테이징 DB에 밀린 migration을 먼저 적용한다. 함수는 덤프의 것을 쓰지 않고 체크아웃의 `functions/`를 언제나 다시 넣는다. 체크아웃에 없는 함수가 덤프에 있으면 교체 전에 멈춘다. 그다음 전체 권한 불변식을 검사한 뒤 **교체 전에 스테이징 DB에서 `TRUNCATE TABLE ssc.sessions`**로 과거 세션을 비운다.
 3. 검증을 통과한 뒤에만 `ssc-postgrest`를 멈추고 단일 트랜잭션으로 기존 `ssc`를 `ssc_old_<시각>`으로 보존하면서 스테이징 DB를 `ssc`로 교체한다(`--replace` 없이 기존 `ssc`가 있으면 거절, 동시 실행은 `flock -n`으로 즉시 거절). 교체 직후 옛 DB 이름과 끝날 때 남아 있는 모든 `ssc_old_*` 목록을 출력하고 `deploy/install.sh`로 PostgREST 재시작과 `deploy/verify.py`를 마무리한다.
-4. 덤프에는 `/etc/ssc-db/postgrest.env`의 JWT 비밀키가 들어 있지 않으므로 새 기계에서 `install.sh`가 새로 만든 비밀키를 시크릿 저장소와 사이트에 맞춘다. 덤프 시점 이후의 부원 비활성화·역할 변경은 운영진이 다시 적용하고, 확인이 끝나면 보존된 `ssc_old_<시각>`을 수동으로 `DROP DATABASE`한다.
+4. 덤프에는 JWT 비밀키(`/etc/ssc-db/jwt.jwks`)와 사이트의 키(`/etc/ssc-db/nginx-site-key.map`)가 들어 있지 않으므로 새 기계에서 `install.sh`가 새로 만든 비밀키를 시크릿 저장소와 사이트에 맞춘다. 덤프 시점 이후의 부원 비활성화·역할 변경은 운영진이 다시 적용하고, 확인이 끝나면 보존된 `ssc_old_<시각>`을 수동으로 `DROP DATABASE`한다.
 
 ```bash
 # 로컬 평문 덤프로 복구

@@ -1,6 +1,5 @@
 """Reserving a machine, changing it, and what an operator sets (SPEC-0002)."""
 import json
-import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -10,7 +9,7 @@ from psycopg.types.json import Jsonb
 
 from ssc_db.migrate import migrate
 from stack import (ALL, EDIT, TcadTest, digest, measure_db_call_ms, p95_ms, race, scratch_database, utc,
-                   without_locks)
+                   wait_for_lock, without_locks)
 
 RESERVE = ("select ssc.ax_reserve(%s, gen_random_uuid(), 'pc', now() + interval '1 day', now() + interval '2 days', %s)"
            " ->> 'result'")
@@ -84,6 +83,19 @@ class ReservationsTest(TcadTest):
         self.assertEqual(self.try_to_reserve(2, 0, 0, **now), {"result": "id_taken"})
         self.assertEqual(self.one("select count(*) from ssc.reservations"), 1)
         self.assertGreaterEqual(utc(self.mine(1)[0]["starts_at"]), now["p_starts_at"] + timedelta(minutes=12))
+        later = {"p_id": str(uuid.uuid4()), "p_ends_at": self.at(9)}
+        self.assertEqual([self.try_to_reserve(1, 0, 0, **later, p_starts_at=self.at(starts))["result"] for starts in (7, 8)],
+                         ["booked", "id_taken"])
+
+    def test_every_machine_has_its_own_calendar(self):
+        book = "select ssc.ax_reserve('ssc01', gen_random_uuid(), %s, now(), now() + interval '1 day', %s) ->> 'result'"
+        with self.owner.transaction(force_rollback=True):
+            self.owner.execute("insert into ssc.machines select (jsonb_populate_record(m, '{\"id\": \"pc2\"}')).* from ssc.machines m")
+            for table in ("resources", "bundles"):
+                self.owner.execute(f"insert into ssc.{table} select (jsonb_populate_record(t, "
+                                   f"'{{\"machine_id\": \"pc2\"}}')).* from ssc.{table} t")
+            self.assertEqual([self.one(book, machine, Jsonb(ALL)) for machine in ("pc", "pc2", "pc2")],
+                             ["booked", "booked", "overlaps"])
 
     def test_short_names_the_first_moment_that_does_not_fit(self):
         self.reserve(1, 2, 6, ram(20))
@@ -175,6 +187,10 @@ class ReservationsTest(TcadTest):
             return self.call("op_set_resource", p_token_hash=digest("9"), p_machine="pc", p_resource=resource,
                              p_capacity=capacity, p_per_reservation=per_reservation)
 
+        self.reserve(1, 0, 1, ram(20))
+        self.reserve(3, 0, 1, ram(10))
+        self.pass_time(2)                                                  # over, though it met what comes next
+        self.owner.execute("update ssc.reservations set starts_at = starts_at - interval '9 hours'")
         self.reserve(1, 0, 3, ram(20))
         meeting = [self.reserve(2, 4, 6, ram(20)), self.reserve(3, 5, 7, ram(16))]
         self.assertEqual(set_ram(36, 12), {"result": "updated", "over": []})
@@ -282,9 +298,7 @@ class ReservationsTest(TcadTest):
             extending.execute("select now()")          # so its now() is before the end that the deactivation writes
             deactivating.execute("select ssc.ax_set_active('U0M01', false, 'test')")
             answer = pool.submit(lambda: extending.execute(EXTEND, ("ssc01", held)).fetchone()[0])
-            waited = time.monotonic() + 30
-            while not self.one("select count(*) from pg_stat_activity where wait_event_type = 'Lock'"):
-                self.assertLess(time.monotonic(), waited)
+            wait_for_lock(self.owner)
             deactivating.commit()
             self.assertEqual(answer.result(30), "no_account")
         self.assertEqual(self.one("select count(*) from ssc.reservations where ends_at > now()"), 0)
