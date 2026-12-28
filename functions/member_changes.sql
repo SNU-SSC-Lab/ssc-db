@@ -4,7 +4,8 @@
 -- A Slack ID that nobody has yet is a new member. A list names each member once.
 --
 -- Every change locks the machines first, like every writer of reservations: a member who leaves loses them. The same
--- lock lets one change at a time look at the other members, for a taken email or the last superadmin.
+-- lock lets one change at a time look at the other members, for a taken email or the last superadmin. The FPGA boards
+-- are locked last, once every member of the list is written.
 
 -- The member of each change as it is and as it will be. before is null for a new one. A tab or a line break in a name
 -- would break the table of members.sh list, so every white space becomes one space.
@@ -105,6 +106,7 @@ language plpgsql volatile set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$
 declare
   v_tier ssc.member_role := 'superadmin';
+  v_left bigint[];
   c record;
 begin
   if (select count(distinct change ->> 'slack_user_id') < count(*) from jsonb_array_elements(p_changes) change) then
@@ -126,8 +128,12 @@ begin
                      where result = 'updated' and value is distinct from to_jsonb(c.after) -> key);
     if result <> 'unchanged' and not c.one_is_refused then
       perform ssc._write_member(member, fields, p_actor);
+      if 'active' = any(fields) and not member.active then
+        v_left := v_left || member.id;
+      end if;
     end if;
     return next;
   end loop;
+  perform ssc._equipment_leave(v_left, p_by) where v_left is not null;
   set constraints ssc.members_email_key, ssc.members_linux_account_key immediate;
 end $$;

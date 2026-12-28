@@ -516,6 +516,70 @@ begin
   return ssc._answer('updated');
 end $$;
 
+-- ---------------------------------------------------------------- members who leave
+
+-- _change_members calls this for the members that it has deactivated, after it has written all of them: the boards are
+-- locked after the last member. What waits is cancelled. A board that is out stays with the member, and the owners
+-- hear of it.
+create or replace function ssc._equipment_leave(p_members bigint[], p_actor_id bigint)
+returns void
+language sql volatile
+as $$
+  select ssc._equipment_lock(p_members, '{}');
+  select ssc._equipment_log('inactive_holder', r, p_actor_id)
+    from ssc.equipment_reservations r where r.member_id = any(p_members) and r.status = 'picked_up';
+  select ssc._equipment_close(r, 'cancelled', 'cancelled', p_actor_id, '{"cause": "member_inactive"}')
+    from ssc.equipment_reservations r where r.member_id = any(p_members) and r.status = 'reserved'
+$$;
+
+-- ---------------------------------------------------------------- the control
+
+-- The daily notices of today. Those that are there already stay as they are.
+create or replace function ssc._equipment_remind()
+returns void
+language sql volatile
+as $$
+  insert into ssc.equipment_events (event, item_id, reservation_id, member_id, on_date)
+  select notice.event, r.item_id, r.id, r.member_id, ssc._today()
+    from ssc._equipment_live() r
+   cross join lateral (select case
+           when r.status = 'reserved' and ssc._equipment_pickup_refusal(r) = 'previous_not_returned' then 'previous_overdue'
+           when r.status = 'picked_up' and r.ends_on = ssc._today() + 1 then 'due_tomorrow'
+           when r.status = 'picked_up' and r.ends_on < ssc._today() then 'overdue' end) notice (event)
+   where notice.event is not null
+   order by r.starts_on
+  on conflict (reservation_id, event, on_date) do nothing
+$$;
+
+-- Closes what is past on every board, writes the notices of the day from nine o'clock on, and answers the events after
+-- p_after. It locks all boards, so no writer still holds back an event that is older than one of these. No emails and
+-- no Google IDs.
+create or replace function ssc.ax_equipment_events(p_after bigint, p_limit int)
+returns jsonb
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+begin
+  if p_limit is null or p_limit not between 1 and 500 then
+    raise exception 'p_limit must be between 1 and 500' using errcode = '22023';
+  end if;
+  perform ssc._equipment_lock('{}', array(select id from ssc.equipment_items));
+  if ssc._equipment_now()::time >= '09:00' then
+    perform ssc._equipment_remind();
+  end if;
+  return ssc._answer('ok', jsonb_build_object('events', to_jsonb(array(
+    select jsonb_build_object(
+             'id', e.id, 'at', e.at, 'event', e.event, 'on_date', e.on_date, 'model', i.model, 'case_label', i.case_label,
+             'reservation_id', e.reservation_id, 'starts_on', r.starts_on, 'ends_on', r.ends_on,
+             'slack_user_id', m.slack_user_id, 'display_name', m.display_name, 'detail', e.detail)
+      from ssc.equipment_events e
+      left join ssc.equipment_items i on i.id = e.item_id
+      left join ssc.equipment_reservations r on r.id = e.reservation_id
+      left join ssc.members m on m.id = e.member_id
+     where e.id > coalesce(p_after, 0)
+     order by e.id
+     limit p_limit))));
+end $$;
+
 -- ---------------------------------------------------------------- privileges
 
 grant execute on function ssc.web_equipment(bytea, date, date),
@@ -529,3 +593,4 @@ grant execute on function ssc.web_equipment(bytea, date, date),
                           ssc.op_equipment_resolve(bytea, uuid, text, boolean, text),
                           ssc.op_equipment_set_locker(bytea, text, text, text)
    to ssc_web;
+grant execute on function ssc.ax_equipment_events(bigint, int) to ssc_ax;

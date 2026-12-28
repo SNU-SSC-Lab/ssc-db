@@ -1,13 +1,18 @@
 """Reserving an FPGA board by the day (SPEC-0005). The numbers beside the tests are its acceptance rows."""
 import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
-from stack import DatabaseTest, digest
+import psycopg
+from psycopg.types.json import Jsonb
+
+from stack import DatabaseTest, digest, wait_for_lock
 
 MONDAY = date(2026, 3, 2)
 OWNER, ADMIN = 8, 9
 SHELF, CODE = "synthetic-shelf-4711", "synthetic-code-0815"
+RESERVE = "select ssc.web_equipment_reserve(%s, gen_random_uuid(), %s, %s, %s) ->> 'result'"
 
 
 def day(number) -> str | None:
@@ -555,4 +560,117 @@ class OwnerTest(EquipmentTest):
                 with self.subTest(function=function, asker=asker):
                     answer = self.ask(asker, function, expect=200 if asker in may else 403, **arguments)
                     self.assertEqual(answer.get("result", answer.get("code")), "not_found" if asker in may else "42501")
+        self.assertEqual(self.status(held), "reserved")
+
+
+class NoticesTest(EquipmentTest):
+    def ax(self, after: int | None = 0, limit: int = 500, **changed) -> list[dict]:
+        return self.call("ax_equipment_events", p_after=after, p_limit=limit)["events"]
+
+    def daily(self) -> list[tuple]:
+        """What a call of the control writes of the three daily notices, as (event, member, day)."""
+        last = self.one("select coalesce(max(id), 0) from ssc.equipment_events")
+        return [(e["event"], e["display_name"], e["on_date"]) for e in self.ax(last) if e["on_date"]]
+
+    def test_the_daily_notices_come_once_a_day_from_nine_on(self):                              # 25
+        late = self.borrow(1, "8", 0, 3)
+        self.reserve(2, "8", 4, 8)
+        self.reserve(3, "9", 0, 6)                          # never picked up, so nothing is due tomorrow
+        for today, notices in ((1, []), (2, [("due_tomorrow", "Member 1", day(2))]), (3, []),
+                               (4, [("overdue", "Member 1", day(4)), ("previous_overdue", "Member 2", day(4))]),
+                               (5, [("overdue", "Member 1", day(5)), ("previous_overdue", "Member 2", day(5))])):
+            for clock, expected in (("00:00", []), ("08:59:59", []), ("09:00", notices), ("09:01", []), ("23:59:59", [])):
+                with self.subTest(today=today, clock=clock):
+                    self.go_to(today, clock)
+                    self.assertEqual(self.daily(), expected)
+        self.give_back(1, late)
+        self.go_to(6, "09:00")
+        self.assertEqual(self.daily(), [])
+
+    def test_a_day_that_the_control_missed_is_not_told_later(self):                             # 25
+        self.borrow(1, "8", 0, 3)
+        self.go_to(6, "10:00")
+        self.assertEqual(self.daily(), [("overdue", "Member 1", day(6))])
+
+    def test_who_extends_is_reminded_again(self):                                               # 25
+        held = self.borrow(1, "8", 0, 1)
+        self.assertEqual(self.daily(), [("due_tomorrow", "Member 1", day(0))])
+        self.extend(1, held, 2)
+        self.assertEqual(self.daily(), [])
+        self.go_to(1)
+        self.assertEqual(self.daily(), [("due_tomorrow", "Member 1", day(1))])
+
+    def test_the_control_closes_what_is_past(self):                                             # 26
+        missed, late = self.reserve(3, "9", 0, 6), self.borrow(1, "8", 0, 3)
+        waiting = self.reserve(2, "8", 4, 5)
+        self.go_to(6, "00:01")
+        self.assertEqual([(e["event"], e["display_name"], e["detail"]) for e in self.ax()][-2:],
+                         [("no_show", "Member 3", {}), ("cancelled_by_club", "Member 2", {"cause": "previous_not_returned"})])
+        self.assertEqual([self.status(r) for r in (missed, late, waiting)], ["no_show", "picked_up", "cancelled"])
+        self.assertEqual(len(self.ax()), len(self.events()))
+
+    def test_the_events_can_be_read_piece_by_piece(self):                                       # 27
+        held = self.borrow(1, "8", 0, 3)
+        self.set_locker("shelf two", "2222")
+        first = self.ax(None, 1)
+        self.assertEqual({key: value for key, value in first[0].items() if key not in ("id", "at")},
+                         {"event": "booked", "on_date": None, "detail": {}, "model": "Arty A7-100T", "case_label": "8",
+                          "reservation_id": held, "starts_on": day(0), "ends_on": day(3), "slack_user_id": "U0M01",
+                          "display_name": "Member 1"})
+        rest = self.ax(first[0]["id"])
+        self.assertEqual([(e["event"], e["case_label"], e["slack_user_id"]) for e in rest],
+                         [("picked_up", "8", "U0M01"), ("locker_updated", None, None)])
+        self.assertEqual(self.ax(rest[-1]["id"]), [])
+        self.assertNotIn("example.com", json.dumps(first + rest))
+        for limit in (None, 0, 501):
+            self.assertEqual(self.call("ax_equipment_events", expect=400, p_after=0, p_limit=limit)["code"], "22023")
+
+    def test_an_event_of_a_slow_writer_is_not_skipped(self):                                    # 27
+        url = self.stack.owner_url
+        with psycopg.connect(url) as slow, ThreadPoolExecutor(1) as pool:
+            slow.execute(RESERVE, (digest("1"), self.boards["n13"], day(0), day(1)))
+            self.reserve(2, "8", 0, 1)                      # its event is newer, and there before the other one
+            answer = pool.submit(self.ax)
+            wait_for_lock(self.owner)
+            slow.commit()
+            self.assertEqual([(e["event"], e["display_name"]) for e in answer.result(30)],
+                             [("booked", "Member 1"), ("booked", "Member 2")])
+
+
+class LeavingTest(EquipmentTest):
+    def test_who_leaves_loses_what_waits_and_the_owners_hear_of_what_is_out(self):              # 28
+        deactivations = (lambda: self.call("ax_set_active", p_slack_user_id="U0M01", p_active=False, p_actor="U0M08"),
+                         lambda: self.ask(OWNER, "op_update_member", p_member_id=self.id_of(1), p_role="member",
+                                          p_linux_account="", p_active=False, p_division="", p_generation=None))
+        for deactivate in deactivations:
+            self.owner.execute("truncate ssc.equipment_reservations cascade")
+            self.owner.execute("update ssc.members set active = true, linux_account = 'ssc01' where slack_user_id = 'U0M01'")
+            held = self.borrow(1, "8", 0, 3)
+            self.assertEqual([self.assign(1, "9", 0, 3), self.assign(1, "9", 9, 9)], ["booked"] * 2)
+            others = self.reserve(2, "9", 5, 6)
+            self.assertEqual([deactivate(), deactivate()], ["updated", "unchanged"])
+            self.assertEqual(self.owner.execute("select status, count(*) from ssc.equipment_reservations where member_id = %s "
+                                                "group by 1 order by 1", (self.id_of(1),)).fetchall(),
+                             [("cancelled", 2), ("picked_up", 1)])
+            self.assertEqual((self.status(held), self.status(others)), ("picked_up", "reserved"))
+            self.assertEqual(sorted(self.events("cancelled", "inactive_holder", "cancelled_by_club"), key=str),
+                             [("cancelled", "9", "Member 1", {"cause": "member_inactive"})] * 2
+                             + [("inactive_holder", "8", "Member 1", {})])
+            self.owner.execute("insert into ssc.sessions (token_hash, member_id, expires_at) values (%s, %s, now() + interval '1 day') "
+                               "on conflict do nothing", (digest("1"), self.id_of(1)))
+
+    def test_a_list_of_changes_takes_every_member_who_leaves(self):                             # 28
+        self.member(7, role="superadmin")
+        held = [self.reserve(number, board, 0, 2) for number, board in ((1, "8"), (2, "9"), (3, "10"))]
+        results = self.owner.execute("select result from ssc._change_members(null, 'cli:test', %s)", (Jsonb(
+            [{"slack_user_id": "U0M02", "active": False}, {"slack_user_id": "U0M01", "active": False},
+             {"slack_user_id": "U0M03", "division": "Digital"}]),)).fetchall()
+        self.assertEqual(results, [("updated",)] * 3)
+        self.assertEqual([self.status(r) for r in held], ["cancelled", "cancelled", "reserved"])
+
+    def test_the_account_on_the_pc_does_not_matter(self):                                       # 28
+        self.owner.execute("update ssc.members set linux_account = 'ssc01' where slack_user_id = 'U0M01'")
+        held = self.reserve(1, "8", 0, 2)
+        self.ask(OWNER, "op_update_member", p_member_id=self.id_of(1), p_role="member", p_linux_account="", p_active=True,
+                 p_division="", p_generation=None)
         self.assertEqual(self.status(held), "reserved")
