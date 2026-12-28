@@ -10,7 +10,7 @@ from unittest import mock
 
 import psycopg
 
-from ssc_db.migrate import MIGRATIONS, ROOT, main, migrate, pending, transaction_control
+from ssc_db.migrate import MIGRATIONS, ROOT, Refused, main, migrate, pending, transaction_control
 from stack import assert_test_database, scratch_database, stack
 
 sys.path.insert(0, str(ROOT / "deploy"))
@@ -110,9 +110,12 @@ class MigrateTest(unittest.TestCase):
         self.assertEqual(lines, ["migrations up to date"] + every_run)
 
     def test_a_database_of_0002_gets_the_new_tables_and_functions_and_keeps_its_members(self):
-        old = checkout(migrations={name: (MIGRATIONS / name).read_text(encoding="utf-8") for name in ALL[:2]})
-        migrate(self.url, old, log=quiet)
         with psycopg.connect(self.url) as conn:
+            conn.execute("create schema ssc; create table ssc.schema_migrations "
+                         "(name text primary key, applied_at timestamptz not null default now())")
+            for name in ALL[:2]:
+                conn.execute((MIGRATIONS / name).read_bytes())
+                conn.execute("insert into ssc.schema_migrations (name) values (%s)", (name,))
             self.assertEqual(backup_lib._check_privileges(conn), [])        # a dump from then can still be checked
             conn.execute("select ssc.ax_register_member('U0OLD01', 'old@example.com', 'Old', 'test')")
         self.assertEqual(migrate(self.url, log=quiet), ALL[2:])
@@ -183,6 +186,18 @@ class MigrateTest(unittest.TestCase):
             migrate(self.url, checkout(functions={"a.sql": calls_b}), log=quiet)
         migrate(self.url, checkout(functions={"a.sql": calls_b, "b.sql": returns(7, "b")}), log=quiet)
         self.assertEqual(self.scalar("select ssc.a()"), 7)
+
+    def test_a_function_that_no_file_defines_stops_the_run_until_a_migration_drops_it(self):
+        root = checkout(functions={"a.sql": returns(1, "a"), "b.sql": returns(1, "b")})
+        migrate(self.url, root, log=quiet)
+        (root / "functions" / "a.sql").write_text(returns(2, "a"), encoding="utf-8")
+        (root / "functions" / "b.sql").write_text(returns(2, "b").replace("b()", "b(n int default 0)"), encoding="utf-8")
+        with self.assertRaisesRegex(Refused, r"no file in functions/ defines ssc\.b\(\)"):
+            migrate(self.url, root, log=quiet)
+        self.assertEqual((self.scalar("select ssc.a()"), self.scalar("select ssc.b()")), (1, 1))
+        (root / "migrations" / "0001_drop_b.sql").write_text("drop function ssc.b();", encoding="utf-8")
+        migrate(self.url, root, log=quiet)
+        self.assertEqual((self.scalar("select ssc.a()"), self.scalar("select ssc.b()")), (2, 2))
 
     def test_the_command_reports_a_refusal_in_one_line_and_exits_1(self):
         migrate(self.url, log=quiet)

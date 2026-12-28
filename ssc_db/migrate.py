@@ -36,7 +36,7 @@ class CannotConnect(Exception):
 
 
 class Refused(ValueError):
-    """One of this runner's checks failed before any file was applied. main() prints the message."""
+    """One of this runner's checks failed. main() prints the message."""
 
 
 def _connect(url: str) -> psycopg.Connection:
@@ -87,6 +87,19 @@ def _read(conn: psycopg.Connection, root: Path) -> tuple[list[Path], list[Path]]
     return todo, functions
 
 
+def _refuse_leftovers(conn: psycopg.Connection) -> None:
+    """Fail if schema ssc has a function that this transaction did not write.
+
+    `create or replace` keeps a function that left the files, and makes a second one when the arguments change.
+    """
+    leftovers = conn.execute(
+        "select string_agg(oid::regprocedure::text, ', ') from pg_proc "
+        "where pronamespace = 'ssc'::regnamespace and xmin <> pg_current_xact_id()::xid").fetchone()[0]
+    if leftovers:
+        raise Refused(f"no file in functions/ defines {leftovers}; drop it in a new migration, "
+                      "or run the checkout that defines it")
+
+
 def _apply(conn: psycopg.Connection, root: Path, log: Callable[[str], None]) -> list[Path]:
     # Session lock first: two runners that both reach `create schema if not exists` can collide.
     conn.execute("select pg_advisory_lock(hashtext('ssc.schema_migrations'))")
@@ -109,6 +122,7 @@ def _apply(conn: psycopg.Connection, root: Path, log: Callable[[str], None]) -> 
             conn.execute(f"set local check_function_bodies = {check}")
             for path in functions:
                 conn.execute(path.read_bytes())
+        _refuse_leftovers(conn)
     for path in functions:
         log(f"applied functions/{path.name}")
     return todo
