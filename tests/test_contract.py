@@ -83,6 +83,7 @@ class ContractTest(unittest.TestCase):
             "request_limits", "tools", "requests",
             "generations", "teams", "team_members", "sources", "records", "files", "record_files", "file_parts",
             "withdrawals", "record_events",
+            "equipment_lockers", "equipment_items", "equipment_reservations", "equipment_events",
         )
         for table in tables:
             for bearer in (self.web, self.ax, self.tcad):

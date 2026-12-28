@@ -89,6 +89,14 @@ class MigrateTest(unittest.TestCase):
         with psycopg.connect(self.url) as conn:
             return [r[0] for r in conn.execute("select name from ssc.schema_migrations order by name")]
 
+    def apply_before(self, conn: psycopg.Connection, name: str) -> None:
+        """Give the empty database the migrations before this one, and no functions of functions/."""
+        conn.execute("create schema ssc; create table ssc.schema_migrations "
+                     "(name text primary key, applied_at timestamptz not null default now())")
+        for earlier in ALL[:ALL.index(name)]:
+            conn.execute((MIGRATIONS / earlier).read_bytes())
+            conn.execute("insert into ssc.schema_migrations (name) values (%s)", (earlier,))
+
     def test_second_run_applies_nothing(self):
         self.assertEqual(migrate(self.url, log=quiet), ALL)
         self.assertEqual(migrate(self.url, log=quiet), [])
@@ -112,11 +120,7 @@ class MigrateTest(unittest.TestCase):
 
     def test_a_database_of_0002_gets_the_new_tables_and_functions_and_keeps_its_members(self):
         with psycopg.connect(self.url) as conn:
-            conn.execute("create schema ssc; create table ssc.schema_migrations "
-                         "(name text primary key, applied_at timestamptz not null default now())")
-            for name in ALL[:2]:
-                conn.execute((MIGRATIONS / name).read_bytes())
-                conn.execute("insert into ssc.schema_migrations (name) values (%s)", (name,))
+            self.apply_before(conn, "0003_machine_reservations.sql")
             self.assertEqual(backup_lib._check_privileges(conn), [])        # a dump from then can still be checked
             conn.execute("select ssc.ax_register_member('U0OLD01', 'old@example.com', 'Old', 'test')")
             conn.execute("update ssc.members set role = 'operator', linux_account = 'ssc01'")
@@ -128,17 +132,31 @@ class MigrateTest(unittest.TestCase):
 
     def test_requests_of_a_tool_that_goes_go_with_it(self):
         with psycopg.connect(self.url) as conn:
-            conn.execute("create schema ssc; create table ssc.schema_migrations "
-                         "(name text primary key, applied_at timestamptz not null default now())")
-            for name in ALL[:ALL.index("0007_tools_in_use.sql")]:
-                conn.execute((MIGRATIONS / name).read_bytes())
-                conn.execute("insert into ssc.schema_migrations (name) values (%s)", (name,))
+            self.apply_before(conn, "0007_tools_in_use.sql")
             conn.execute("insert into ssc.members (slack_user_id, email, updated_by) values ('U0OLD01', 'old@example.com', 'test')")
             conn.execute("insert into ssc.requests (id, member_id, channel, tool) "
                          "select gen_random_uuid(), m.id, 'mcp', t from ssc.members m, unnest(array['reserve', 'slack_search']) t")
         migrate(self.url, log=quiet)
         with psycopg.connect(self.url) as conn:
             self.assertEqual(conn.execute("select tool from ssc.requests").fetchall(), [("slack_search",)])
+
+    def test_a_database_of_0007_gets_the_ten_boards_once(self):
+        rows = ("select jsonb_agg(i order by i.id)::text || (select jsonb_agg(l)::text from ssc.equipment_lockers l) "
+                "from ssc.equipment_items i")
+        with psycopg.connect(self.url) as conn:
+            self.apply_before(conn, "0008_equipment.sql")
+        self.assertEqual(migrate(self.url, log=quiet), ALL[ALL.index("0008_equipment.sql"):])
+        with psycopg.connect(self.url) as conn:
+            self.assertEqual(conn.execute("select model, case_label, has_cable, condition from ssc.equipment_items "
+                                          "order by sort_order").fetchall(),
+                             [("Arty A7-100T", label, label != "36", "available") for label in ("8", "9", "10", "11", "14", "36")]
+                             + [("Nexys A7-100T", label, True, "available") for label in ("n3", "n4", "n12", "n13")])
+            self.assertEqual(conn.execute("select id, location, passcode from ssc.equipment_lockers").fetchall(),
+                             [("main", None, None)])
+            self.assertEqual(backup_lib._check_privileges(conn), [])
+        before = self.scalar(rows)
+        self.assertEqual(migrate(self.url, log=quiet), [])
+        self.assertEqual(self.scalar(rows), before)
 
     def test_a_second_run_changes_no_table(self):
         columns = ("select string_agg(concat_ws(' ', attrelid::regclass, attname, atttypid::regtype, attnotnull), ', ' "
