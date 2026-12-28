@@ -648,6 +648,48 @@ def verify_staging_privileges(database: str, socket_dir: str, *, port: int = 543
     return errors
 
 
+def parse_sshd_backup_directives(conf_text: str) -> list[str]:
+    """Parse expected lowercase-key directive lines after the Match User header in 50-ssc-backup.conf."""
+    directives: list[str] = []
+    in_match = False
+    for raw in conf_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if parts[0].lower() == "match":
+            if in_match:
+                break
+            in_match = True
+            continue
+        if in_match:
+            directives.append(f"{parts[0].lower()} {' '.join(parts[1:])}")
+    if not directives:
+        raise ValueError("no directives found under Match block in sshd backup config")
+    return directives
+
+
+def check_sshd_backup_effective(conf_text: str, sshd_t_output: str) -> list[str]:
+    """Return missing directives from `conf_text` that are not active in `sshd -T` output."""
+    expected = parse_sshd_backup_directives(conf_text)
+    applied = {line.strip() for line in sshd_t_output.splitlines() if line.strip()}
+    return [f"sshd effective config for ssc-backup missing: {item}" for item in expected if item not in applied]
+
+
+def verify_sshd_backup_effective(conf_path: Path, *, user: str = "ssc-backup") -> list[str]:
+    """Run `sshd -T -C user=<user>,host=localhost,addr=127.0.0.1` and verify all backup directives apply."""
+    conf_text = conf_path.read_text(encoding="utf-8")
+    proc = subprocess.run(
+        ["sshd", "-T", "-C", f"user={user},host=localhost,addr=127.0.0.1"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        return [f"sshd -T failed (exit {proc.returncode}): {detail}"]
+    return check_sshd_backup_effective(conf_text, proc.stdout)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="backup_lib.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -693,6 +735,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p_clean = sub.add_parser("cleanup-stale-check-dbs")
     p_clean.add_argument("--socket", default="/run/postgresql")
+
+    p_sshd = sub.add_parser("check-sshd-effective")
+    p_sshd.add_argument("--conf", required=True, type=Path)
+    p_sshd.add_argument("--user", default="ssc-backup")
 
     args = parser.parse_args(argv)
     if args.cmd == "snapshot-dump":
@@ -770,6 +816,14 @@ def main(argv: list[str] | None = None) -> int:
         dropped = cleanup_stale_check_dbs(args.socket)
         if dropped:
             print(f"cleaned stale scratch DBs: {', '.join(dropped)}")
+        return 0
+    if args.cmd == "check-sshd-effective":
+        errors = verify_sshd_backup_effective(args.conf, user=args.user)
+        if errors:
+            for err in errors:
+                print(f"FAIL(sshd): {err}", file=sys.stderr)
+            return 1
+        print("check-sshd-effective ok")
         return 0
     return 1
 

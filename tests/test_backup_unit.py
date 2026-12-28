@@ -310,5 +310,41 @@ class ExportRetentionTest(unittest.TestCase):
             self.assertTrue(fresh_tmp.exists())
 
 
+class SshdEffectiveConfigTest(unittest.TestCase):
+    def test_parses_real_50_ssc_backup_conf_and_matches_sshd_t(self):
+        conf = (ROOT / "deploy" / "50-ssc-backup.conf").read_text(encoding="utf-8")
+        directives = backup_lib.parse_sshd_backup_directives(conf)
+        self.assertIn("chrootdirectory /var/backups/ssc-db", directives)
+        self.assertIn("forcecommand internal-sftp -R", directives)
+        self.assertIn("disableforwarding yes", directives)
+        self.assertIn("allowagentforwarding no", directives)
+        self.assertIn("x11forwarding no", directives)
+        self.assertEqual(backup_lib.check_sshd_backup_effective(conf, "\n".join(directives) + "\n"), [])
+
+    def test_detects_missing_or_shadowed_directive(self):
+        conf = (ROOT / "deploy" / "50-ssc-backup.conf").read_text(encoding="utf-8")
+        # Simulate Include removed or AllowAgentForwarding overridden to yes.
+        sshd_out = "\n".join([
+            "authorizedkeysfile /etc/ssh/authorized_keys/%u",
+            "chrootdirectory none",
+            "forcecommand none",
+            "disableforwarding no",
+            "allowagentforwarding yes",
+            "x11forwarding no",
+            "permittty no",
+            "passwordauthentication no",
+        ])
+        errors = backup_lib.check_sshd_backup_effective(conf, sshd_out)
+        joined = "\n".join(errors)
+        self.assertIn("chrootdirectory /var/backups/ssc-db", joined)
+        self.assertIn("forcecommand internal-sftp -R", joined)
+        self.assertIn("disableforwarding yes", joined)
+        self.assertIn("allowagentforwarding no", joined)
+
+    def test_rejects_empty_config_without_directives(self):
+        with self.assertRaises(ValueError):
+            backup_lib.check_sshd_backup_effective("# comment only\n", "disableforwarding yes\n")
+
+
 if __name__ == "__main__":
     unittest.main()
