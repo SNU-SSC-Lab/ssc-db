@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import unittest
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -131,3 +132,77 @@ def measure_db_call_ms(conn: psycopg.Connection, call: str, parameters: tuple, *
     with psycopg.ClientCursor(conn) as cursor:
         plan = cursor.execute(sql, (*parameters, expected_result)).fetchone()[0]
     return float(plan[0]["Execution Time"])
+
+
+ALL = {"swb": 1, "sdevice": 1, "sprocess": 1, "svisual": 1, "sparallel": 1, "sde": 1, "ram_gib": 16}
+EDIT = {"sde": 1, "ram_gib": 8}
+MOMENTS = {
+    "reservations": ("starts_at", "ends_at", "last_used_at", "created_at"),
+    "takeovers": ("requested_at", "closes_at", "ends_at"),
+    "stop_requests": ("requested_at", "finished_at"),
+    "machine_samples": ("sampled_at",),
+}
+
+
+class TcadTest(DatabaseTest):
+    """A test of the PC. Members are known by their number, and times are hours from now."""
+
+    def at(self, hours: float) -> datetime:
+        return self.one("select now()") + timedelta(hours=hours)
+
+    def pass_time(self, hours: float) -> None:
+        """now() cannot be set, so every stored time moves back instead."""
+        self.owner.execute("delete from ssc.machine_samples where sampled_at < "
+                           "(select max(sampled_at) from ssc.machine_samples)")
+        for table, columns in MOMENTS.items():
+            moved = ", ".join(f"{column} = {column} - %(span)s" for column in columns)
+            self.owner.execute(f"update ssc.{table} set {moved}", {"span": timedelta(hours=hours)})
+
+    def try_to_reserve(self, member: int, starts: float, ends: float, amounts: dict = ALL, **changed) -> dict:
+        return self.call("ax_reserve", **{
+            "p_linux_account": f"ssc{member:02}", "p_id": uuid.uuid4(), "p_machine": "pc",
+            "p_starts_at": self.at(starts), "p_ends_at": self.at(ends), "p_amounts": amounts, **changed})
+
+    def reserve(self, member: int, starts: float, ends: float, amounts: dict = ALL) -> str:
+        """Returns the ID of the new reservation."""
+        reservation = str(uuid.uuid4())
+        self.assertEqual(self.try_to_reserve(member, starts, ends, amounts, p_id=reservation), {"result": "booked"})
+        return reservation
+
+    def take_over(self, member: int, target: str, ends: float, amounts: dict = ALL, **changed) -> dict:
+        return self.call("ax_take_over", **{
+            "p_linux_account": f"ssc{member:02}", "p_target": target, "p_id": uuid.uuid4(),
+            "p_ends_at": self.at(ends), "p_amounts": amounts, **changed})
+
+    def sync(self, *seats: tuple[str, int, float], ago: float = 0, **changed) -> dict:
+        """Send what the PC measured. A seat is (resource, member, hours since its last use)."""
+        return self.call("tcad_sync", p_machine="pc", p_sample={
+            "taken_at": self.at(-ago), "cpu_percent": 5, "ram_used_gib": 9.5, "ram_total_gib": 60,
+            "disk_free_gib": 300, "accounts": [],
+            "seats": [{"resource": resource, "linux_account": f"ssc{member:02}", "last_used_at": self.at(-idle)}
+                      for resource, member, idle in seats],
+            **changed})
+
+    def mine(self, member: int) -> list[dict]:
+        return self.call("ax_my_reservations", p_linux_account=f"ssc{member:02}")["reservations"]
+
+    def page(self, member: int, hours: float = 24) -> dict:
+        """What the site shows a member of the PC."""
+        return self.call("web_machines", p_token_hash=digest(str(member)), p_from=self.at(-1),
+                         p_to=self.at(hours))["machines"][0]
+
+    def events(self) -> list[tuple]:
+        """(action, account) of every event."""
+        events = self.call("ax_reservation_events", p_after=0, p_limit=500)["events"]
+        return [(event["action"], event["linux_account"]) for event in events]
+
+    def fill_calendar(self, count: int) -> None:
+        """Put this many future reservations of other members into the calendar, one after the other."""
+        for number in range(30, 60):
+            self.member(number)
+        self.owner.execute(
+            "insert into ssc.reservations (id, machine_id, member_id, starts_at, ends_at, bundle, amounts) "
+            "select gen_random_uuid(), 'pc', (select id from ssc.members where linux_account = 'ssc' || 30 + mod(n, 30)), "
+            "       now() + n * interval '2 hours' + interval '1 day', now() + n * interval '2 hours' + interval '26 hours', "
+            "       'edit', '{\"sde\": 1, \"ram_gib\": 8}' from generate_series(1, %s) n", (count,))
+        self.owner.execute("analyze ssc.reservations")

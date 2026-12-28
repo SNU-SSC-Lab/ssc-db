@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -12,6 +13,8 @@ import psycopg
 from ssc_db.migrate import MIGRATIONS, ROOT, main, migrate, pending, transaction_control
 from stack import assert_test_database, scratch_database, stack
 
+sys.path.insert(0, str(ROOT / "deploy"))
+import backup_lib  # noqa: E402
 
 ALL = [path.name for path in pending(set(), MIGRATIONS)]
 FUNCTIONS = [path.name for path in sorted((ROOT / "functions").glob("*.sql"))]
@@ -106,6 +109,28 @@ class MigrateTest(unittest.TestCase):
         migrate(self.url, plan=True, log=lines.append)
         self.assertEqual(lines, ["migrations up to date"] + every_run)
 
+    def test_a_database_of_0002_gets_the_new_tables_and_functions_and_keeps_its_members(self):
+        old = checkout(migrations={name: (MIGRATIONS / name).read_text(encoding="utf-8") for name in ALL[:2]})
+        migrate(self.url, old, log=quiet)
+        with psycopg.connect(self.url) as conn:
+            self.assertEqual(backup_lib._check_privileges(conn), [])        # a dump from then can still be checked
+            conn.execute("select ssc.ax_register_member('U0OLD01', 'old@example.com', 'Old', 'test')")
+        self.assertEqual(migrate(self.url, log=quiet), ALL[2:])
+        with psycopg.connect(self.url) as conn:
+            self.assertEqual(backup_lib._check_privileges(conn), [])
+            conn.execute("update ssc.members set linux_account = 'ssc01'")
+            self.assertEqual(conn.execute("select ssc.ax_my_reservations('ssc01') ->> 'result'").fetchone(), ("ok",))
+
+    def test_a_second_run_changes_no_table(self):
+        columns = ("select string_agg(concat_ws(' ', attrelid::regclass, attname, atttypid::regtype, attnotnull), ', ' "
+                   "order by attrelid, attnum) from pg_attribute join pg_class c on c.oid = attrelid "
+                   "where relnamespace = 'ssc'::regnamespace and attnum > 0")
+        rows = "select jsonb_agg(r order by r.sort_order) from ssc.resources r"
+        migrate(self.url, log=quiet)
+        before = self.scalar(columns), self.scalar(rows)
+        migrate(self.url, log=quiet)
+        self.assertEqual((self.scalar(columns), self.scalar(rows)), before)
+
     def test_a_failing_file_leaves_no_trace(self):
         root = checkout(migrations={"0001_ok.sql": "create table ssc.t1 (id int);",
                                     "0002_bad.sql": "create table ssc.t2 (id int); select 1/0;"})
@@ -152,8 +177,10 @@ class MigrateTest(unittest.TestCase):
             migrate(self.url, root, log=quiet)
         self.assertEqual(self.scalar("select ssc.a()"), 1)
 
-    def test_a_function_may_call_one_of_a_later_file(self):
-        calls_b = "create function ssc.a() returns int language sql as $$ select ssc.b() $$;"
+    def test_a_function_may_call_one_of_a_later_file_but_not_one_of_none(self):
+        calls_b = "create or replace function ssc.a() returns int language sql as $$ select ssc.b() $$;"
+        with self.assertRaises(psycopg.errors.UndefinedFunction):
+            migrate(self.url, checkout(functions={"a.sql": calls_b}), log=quiet)
         migrate(self.url, checkout(functions={"a.sql": calls_b, "b.sql": returns(7, "b")}), log=quiet)
         self.assertEqual(self.scalar("select ssc.a()"), 7)
 

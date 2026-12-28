@@ -105,6 +105,9 @@ declare
   account text := nullif(lower(btrim(coalesce(p_linux_account, ''))), '');
 begin
   me := ssc._require_operator(p_token_hash);
+  if not p_active then
+    perform ssc._lock_machines();
+  end if;
   select * into m from ssc.members where id = p_member_id for update;
   if m.id is null then
     return 'not_found';
@@ -127,6 +130,7 @@ begin
    where id = m.id;
   if not p_active then
     delete from ssc.sessions where member_id = m.id;
+    perform ssc._end_reservations(m.id, 'web:' || me.id);
   end if;
   insert into ssc.member_events (member_id, actor, action, detail)
   values (m.id, 'web:' || me.id, 'updated',
@@ -181,6 +185,9 @@ language plpgsql volatile security definer set search_path = ssc, pg_temp
 as $$
 declare m ssc.members;
 begin
+  if not p_active then
+    perform ssc._lock_machines();
+  end if;
   select * into m from ssc.members where slack_user_id = p_slack_user_id for update;
   if m.id is null then
     return 'not_found';
@@ -195,6 +202,7 @@ begin
   update ssc.members set active = p_active, updated_at = now(), updated_by = 'ax:' || p_actor where id = m.id;
   if not p_active then
     delete from ssc.sessions where member_id = m.id;
+    perform ssc._end_reservations(m.id, 'ax:' || p_actor);
   end if;
   insert into ssc.member_events (member_id, actor, action)
   values (m.id, 'ax:' || p_actor, case when p_active then 'activated' else 'deactivated' end);

@@ -1,20 +1,33 @@
 """The contract as a caller sees it over PostgREST, and the function privileges behind it.
 
-Each test pins acceptance rows of SPEC-0001.
+The numbers beside the tests are acceptance rows of SPEC-0001.
 """
-import hashlib
 import time
 import unittest
 
 import psycopg
 
 from ssc_db.rest import get, rpc, token
-from stack import assert_test_database, stack
+from stack import assert_test_database, digest, stack
 
 MAIL = "synthetic.case@example.com"
 
 # Who may execute a function of schema ssc, by the prefix of its name.
 CALLERS = {"web_": {"ssc_web"}, "op_": {"ssc_web"}, "ax_": {"ssc_ax"}, "tcad_": {"ssc_tcad"}, "_": set()}
+# What each role may call. A caller finds nothing else.
+CONTRACT = {
+    "ssc_web": {
+        "web_login", "web_session", "web_logout",
+        "web_machines", "web_reserve", "web_change_end", "web_cancel", "web_take_over",
+        "op_members", "op_update_member", "op_cancel", "op_set_open", "op_set_resource", "op_stop_calculation"},
+    "ssc_ax": {
+        "ax_register_member", "ax_set_active", "ax_members",
+        "ax_machines", "ax_reserve", "ax_change_end", "ax_cancel", "ax_take_over",
+        "ax_my_reservations", "ax_reservation_events", "ax_begin_request", "ax_finish_request"},
+    "ssc_tcad": {
+        "tcad_machines", "tcad_reserve", "tcad_change_end", "tcad_cancel", "tcad_take_over",
+        "tcad_stop_calculation", "tcad_sync"},
+}
 # Each function of schema ssc, its prefix, and every way a role other than a superuser holds it.
 # A role that can log in counts only for a direct grant: ax-server's login is a member of ssc_ax, and that is no fault.
 # Any other role counts as soon as it is a member of a grantee, because SET ROLE needs no inheritance.
@@ -46,10 +59,6 @@ OUTSIDE = """
 def wrong_executors(conn: psycopg.Connection) -> dict[str, list[str]]:
     return {function: roles for function, prefix, roles in conn.execute(EXECUTORS)
             if set(roles) != CALLERS.get(prefix)}
-
-
-def digest(seed: str) -> str:
-    return "\\x" + hashlib.sha256(seed.encode()).hexdigest()
 
 
 class ContractTest(unittest.TestCase):
@@ -115,8 +124,8 @@ class ContractTest(unittest.TestCase):
     def test_tables_are_not_readable(self):                                  # 07
         tables = (
             "members", "sessions", "member_events",
-            "machines", "resources", "reservations", "reservation_amounts",
-            "reservation_events", "machine_state", "machine_samples", "machine_orders",
+            "machines", "resources", "bundles", "reservations", "takeovers",
+            "stop_requests", "reservation_events", "machine_samples",
             "request_limits", "tools", "requests",
         )
         for table in tables:
@@ -192,6 +201,14 @@ class ContractTest(unittest.TestCase):
     def test_each_function_is_executable_by_its_prefix_role_only(self):      # 19
         with psycopg.connect(self.stack.owner_url) as conn:
             self.assertEqual(wrong_executors(conn), {})
+
+    def test_each_role_may_call_exactly_the_contract(self):
+        callable_by = ("select array_agg(distinct proname::text) from pg_proc "
+                       "where pronamespace = 'ssc'::regnamespace and has_function_privilege(%s, oid, 'execute')")
+        with psycopg.connect(self.stack.owner_url) as conn:
+            for role, functions in CONTRACT.items():
+                with self.subTest(role=role):
+                    self.assertEqual(set(conn.execute(callable_by, (role,)).fetchone()[0]), functions)
 
     def test_no_function_is_outside_the_schema(self):                        # 20
         with psycopg.connect(self.stack.owner_url) as conn:

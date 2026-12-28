@@ -104,10 +104,11 @@ def _apply(conn: psycopg.Connection, root: Path, log: Callable[[str], None]) -> 
         log(f"applied {path.name}")
     log("migrations up to date")
     with conn.transaction():
-        # Without this a function could not call one that a later file creates.
-        conn.execute("set local check_function_bodies = off")
-        for path in functions:
-            conn.execute(path.read_bytes())
+        # A function may call one of a later file, so the bodies are checked once all of them exist.
+        for check in ("off", "on"):
+            conn.execute(f"set local check_function_bodies = {check}")
+            for path in functions:
+                conn.execute(path.read_bytes())
     for path in functions:
         log(f"applied functions/{path.name}")
     return todo
