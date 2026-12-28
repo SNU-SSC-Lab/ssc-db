@@ -190,12 +190,15 @@ class FilesTest(RecordsTest):
         return {sha256: (stored, withdrawn) for sha256, stored, withdrawn in self.owner.execute(
             "select sha256, stored_at is not null, withdrawn_at is not null from ssc.files")}
 
+    def path(self, seed: str) -> Path:
+        return self.files / sha(seed)[:2] / sha(seed)
+
     def parts(self) -> int:
         return self.one("select count(*) from ssc.file_parts")
 
     def as_restored(self, *given: dict) -> None:
         """Makes the database what an older dump had: these records, whose files are all on the disk."""
-        self.owner.execute("truncate ssc.records, ssc.files restart identity cascade")
+        self.owner.execute("truncate ssc.records, ssc.files, ssc.withdrawals restart identity cascade")
         for one in given:
             self.save("sessions", one)
         self.owner.execute("update ssc.files set stored_at = '2026-11-22'")
@@ -312,6 +315,43 @@ class RunTest(FilesTest):
             sha("slides"): (True, False), sha("party"): (False, True), sha("small"): (False, True)})
         self.assertEqual(self.save("sessions", given)["wanted"], [])
 
+    def test_a_withdrawn_record_takes_its_files_along(self):                                   # 31
+        page = self.send(record("s", files=[picture("party"), file("slides")]))
+        self.send(record("t", files=[file("slides")]))
+        self.run_files()
+        self.withdraw(page)
+        self.run_files()
+        self.assertEqual((set(self.on_disk()), self.exported()), ({"slides"}, {"slides"}))
+        self.assertEqual(self.removed(), {sha("party"): "withdrawn", sha("small"): "withdrawn"})
+        self.send(record("u", files=[picture("party")]))
+        self.run_files()
+        self.assertEqual(set(self.on_disk()), {"slides"}, "a copy of the page has the same photo")
+
+    def test_a_withdrawal_does_not_wait_for_new_files(self):                                   # 31
+        page = self.send(record("s", files=[file("asked for"), file("slides")]))
+        self.run_files()
+        self.send(record("t", files=[file("large")]))
+        self.withdraw(page, sha256=sha("asked for"))
+        with psycopg.connect(self.stack.owner_url) as conn:
+            conn.execute("select from ssc.files where sha256 = %s for update", (sha("large"),))
+            process = self.start("run")
+            wait_for_lock(self.owner)
+            self.assertEqual(set(self.on_disk()), {"slides", "large"})
+        self.assertEqual((process.communicate(timeout=60), process.returncode), (("", ""), 0))
+
+    def test_an_error_while_receiving_keeps_nothing_withdrawn(self):                           # 33
+        page = self.send(record("s", files=[file("asked for")]))
+        self.run_files()
+        self.send(record("t", files=[file("slides")]))
+        self.withdraw(page, sha256=sha("asked for"))
+        closed = self.files / sha("slides")[:2]
+        closed.mkdir(mode=0o500)
+        self.assertIn("PermissionError", self.run_files(expect=2))
+        closed.chmod(0o2750)
+        self.assertEqual((self.on_disk(), self.removed()), ({}, {sha("asked for"): "withdrawn"}))
+        self.run_files()
+        self.assertEqual(self.on_disk(), {"slides": "640"})
+
     def test_what_no_record_uses_leaves_and_may_come_back(self):                               # 32
         both = [picture("party"), picture("feast"), file("slides")]
         self.send(record("s", files=both))
@@ -353,10 +393,19 @@ class RunTest(FilesTest):
         self.run_files()
         self.assertEqual(self.exported(), {"slides"})
 
+    def test_no_ciphertext_is_made_of_a_damaged_file(self):                                    # 34
+        self.send(record("s", files=[file("slides"), file("notes")]))
+        self.run_files()
+        self.path("slides").write_text("noise")
+        for ciphertext in self.export.glob("*.cms*"):
+            ciphertext.unlink()
+        self.assertRegex(self.run_files(expect=1), f"{sha('slides')}.* damaged")
+        self.assertEqual(self.exported(), {"notes"})
+
     def test_comparing_names_what_is_not_as_it_was(self):                                      # 35
         self.send(record("s", files=[file("slides"), file("notes"), file("plans")]))
         self.run_files("run", "--compare")
-        path = {seed: self.files / sha(seed)[:2] / sha(seed) for seed in ("slides", "notes", "stranger")}
+        path = {seed: self.path(seed) for seed in ("slides", "notes", "stranger")}
         path["slides"].unlink()
         path["notes"].write_text("noise")
         path["stranger"].parent.mkdir(exist_ok=True)
@@ -394,29 +443,30 @@ class RestoreTest(FilesTest):
             (self.backup / sha(seed)).write_text(seed)
         shutil.copy(self.export / "removed", self.backup)
 
-    def test_a_new_machine_gets_all_that_did_not_leave_since_the_dump(self):                   # 37
+    def test_a_new_machine_gets_all_that_nobody_withdrew_since_the_dump(self):                 # 37
         dumped = record("s", files=[picture("party"), file("slides"), file("asked for"), file("dropped")])
+        event = record("event", files=[picture("feast", "tiny")])
         page = self.send(dumped)
+        self.send(event)
         self.run_files()
         self.send(record("t", files=[file("newer")]))
         self.run_files()
-        newer = self.id_of("t")
-        for record_id, seed in ((page, "asked for"), (newer, "newer")):
-            self.withdraw(record_id, sha256=sha(seed))
+        self.withdraw(page, sha256=sha("asked for"))
+        self.withdraw(self.id_of("t"), sha256=sha("newer"))
+        self.withdraw(self.id_of("event"))
         self.save("sessions", {**dumped, "files": dumped["files"][:3]})
         self.run_files()
-        self.back_up("party", "small", "slides", "asked for", "dropped", "newer")
+        self.back_up("party", "small", "slides", "asked for", "dropped", "newer", "feast", "tiny")
         self.empty_disk()
-        self.as_restored(dumped)
+        self.as_restored(dumped, event)
 
         self.run_files("restore", str(self.backup))
-        there = {"party": "600", "small": "640", "slides": "640"}
+        there = {"party": "600", "small": "640", "slides": "640", "dropped": "640"}
         self.assertEqual((self.on_disk(), self.exported()), (there, set(there)))
-        self.assertEqual(self.removed(), {sha("asked for"): "withdrawn", sha("newer"): "withdrawn",
-                                          sha("dropped"): "unused"})
+        self.assertEqual(self.removed(), {sha(seed): "withdrawn" for seed in ("asked for", "newer", "feast", "tiny")})
         self.assertEqual(self.save("sessions", record("t", files=[file("newer")]))["wanted"], [],
                          "the dump did not know what was withdrawn after it")
-        self.assertEqual(self.save("sessions", dumped)["wanted"], [sha("dropped")], "a page may still have it")
+        self.assertEqual(self.save("sessions", event)["wanted"], [])
         self.run_files("run", "--compare")
 
     def test_a_restored_database_brings_back_nothing_withdrawn_before_the_files_are(self):     # 37
@@ -436,35 +486,88 @@ class RestoreTest(FilesTest):
         self.send(record("t", files=[file("newer")]))
         self.run_files()
         self.back_up("slides", "plans")
-        (self.files / sha("slides")[:2] / sha("slides")).write_text("noise")
-        (self.files / sha("lost")[:2] / sha("lost")).unlink()
+        self.path("slides").write_text("noise")
+        self.path("lost").unlink()
         self.as_restored(dumped)
         said = self.run_files("restore", str(self.backup), expect=1)
-        self.assertIn(sha("lost"), said)
+        self.assertRegex(said, f"{sha('lost')}.* its ciphertext is in {self.export}")
         self.assertEqual(self.on_disk(), {"slides": "640", "plans": "640"})
-        self.assertEqual((self.exported() - {"lost"}, self.removed()), (set(self.on_disk()), {sha("newer"): "unknown"}))
+        self.assertEqual((self.exported(), self.removed()),
+                         ({"slides", "plans", "lost", "newer"}, {sha("newer"): "unknown"}))
         self.assertEqual(self.save("sessions", dumped)["wanted"], [sha("lost")])
 
-    def test_a_restoration_with_the_wrong_database_can_be_repeated_with_the_right_one(self):   # 38
-        right, wrong = record("s", files=[file("slides"), picture("party")]), record("s", files=[file("notes")])
+    def test_a_damaged_file_that_the_backup_lacks_is_wanted_again(self):                       # 38
+        self.send(given := record("s", files=[file("slides"), file("notes")]))
+        self.run_files()
+        self.back_up()
+        self.path("slides").write_text("noise")
+        self.assertIn(sha("slides"), self.run_files("restore", str(self.backup), expect=1))
+        self.assertEqual(self.save("sessions", given)["wanted"], [sha("slides")])
+        self.send(given)
+        self.run_files("run", "--compare")
+        self.assertEqual(self.on_disk(), {"slides": "640", "notes": "640"})
+
+    def test_a_file_that_nobody_has_is_named(self):                                            # 38
+        """The backup lacks what came and was dropped between two of its nights, and what still waited for the disk."""
+        dumped = record("s", files=[file("dropped"), file("waits")])
+        self.send(dumped)
+        self.run_files()
+        self.save("sessions", record("s"))
+        self.run_files()
+        self.back_up()
+        self.as_restored(dumped)
+        self.owner.execute("update ssc.files set stored_at = null where sha256 = %s", (sha("waits"),))
+        said = self.run_files("restore", str(self.backup), expect=1)
+        for seed in ("dropped", "waits"):
+            self.assertIn(sha(seed), said)
+        self.assertEqual(self.removed(), {}, "the machine with the backups must keep what a record uses")
+
+    def test_the_wrong_dump_takes_no_file_for_good(self):                                      # 38
+        right, wrong = record("s", files=[file("slides"), picture("party")]), record("s")
         self.send(right)
         self.run_files()
-        self.back_up("slides", "party", "small")
         self.as_restored(wrong)
-        self.assertIn(sha("notes"), self.run_files("restore", str(self.backup), expect=1))
-        self.assertEqual((self.on_disk(), self.exported()), ({}, set()))
+        own = str(self.export)
+        process = self.start("restore", own)
+        said, _ = process.communicate(timeout=60)
+        self.assertEqual(process.returncode, 0)
+        self.assertIn("3 file(s)", said)
+        everything = {"slides", "party", "small"}
+        self.assertEqual((self.on_disk(), self.exported()), ({}, everything))
+        self.assertEqual(self.removed(), {sha(seed): "unknown" for seed in everything})
         self.as_restored(right)
-        shutil.copy(self.export / "removed", self.backup)
+        said = self.run_files("restore", own, expect=1)
+        for seed in everything:
+            self.assertIn(sha(seed), said)
+        self.back_up(*everything)
         self.run_files("restore", str(self.backup))
-        self.assertEqual((set(self.on_disk()), self.exported()), ({"slides", "party", "small"},) * 2)
-        self.assertEqual(self.removed(), {})
+        self.assertEqual((set(self.on_disk()), self.exported(), self.removed()), (everything, everything, {}))
+
+    def test_the_ciphertext_of_an_unknown_file_stays_for_30_days(self):                        # 38
+        self.send(record("s", files=[file("slides"), file("notes")]))
+        self.run_files()
+        self.as_restored(record("s"))
+        self.run_files("restore", str(self.export))
+        for days, there in ((30, {"slides", "notes"}), (31, {"slides"})):
+            day = str(self.one("select (now() at time zone 'UTC')::date - %s", days))
+            (self.export / "removed").write_text(
+                f"{sha('notes')} {day} unknown\n{sha('slides')} {self.today()} unknown\n")
+            self.run_files()
+            self.assertEqual({path.stem for path in self.export.glob("*.cms")}, set(map(sha, there)), days)
+
+    def test_an_unknown_file_without_a_ciphertext_stays_on_the_disk(self):                     # 38
+        self.send(record("s", files=[file("slides")]))
+        self.run_files(SSC_DB_BACKUP_RECIPIENT_CERT=f"{self.machine}/none.crt")
+        self.as_restored(record("s"))
+        self.assertIn(sha("slides"), self.run_files("restore", str(self.export), expect=1))
+        self.assertEqual(self.on_disk(), {"slides": "640"})
 
     def test_a_file_that_is_not_what_its_name_says_is_not_restored(self):                      # 38
         self.send(given := record("s", files=[file("slides")]))
         self.run_files()
         self.back_up("slides")
         (self.backup / sha("slides")).write_text("changed")
-        (self.files / sha("slides")[:2] / sha("slides")).unlink()
+        self.path("slides").unlink()
         self.assertIn(sha("slides"), self.run_files("restore", str(self.backup), expect=1))
         self.assertEqual((self.on_disk(), self.save("sessions", given)["wanted"]), ({}, [sha("slides")]))
 
@@ -473,19 +576,24 @@ class RestoreTest(FilesTest):
         self.run_files()
         self.assertIn("removed", self.run_files("restore", str(self.backup), expect=1))
         (self.backup / "removed").write_text("no hash\n")
-        self.assertIn("removed", self.run_files("restore", str(self.backup), expect=1))
+        self.assertIn("removed", self.run_files("restore", str(self.backup), expect=2))
         self.assertEqual(self.on_disk(), {"slides": "640"})
 
     def test_a_restoration_ends_what_a_killed_one_began(self):                                 # 36
-        dumped = record("s", files=[file("slides"), file("asked for")])
+        dumped = record("s", files=[file("slides"), file("dropped"), file("asked for")])
         page = self.send(dumped)
-        self.withdraw(page, sha256=sha("asked for"))
         self.run_files()
-        self.back_up("slides", "asked for")
-        self.empty_disk()
+        self.withdraw(page, sha256=sha("asked for"))
+        self.save("sessions", {**dumped, "files": dumped["files"][:1]})
+        self.send(record("t", files=[file("newer")]))
+        self.run_files()
+        self.back_up("slides", "dropped", "asked for")
+        self.path("slides").unlink()
         self.as_restored(dumped)
         self.assert_the_same_wherever_it_is_killed("restore", str(self.backup), expect=0)
-        self.assertEqual((set(self.on_disk()), self.exported()), ({"slides"}, {"slides"}))
+        self.assertEqual(set(self.on_disk()), {"slides", "dropped"})
+        self.assertEqual(self.exported(), {"slides", "dropped", "newer"})
+        self.assertEqual(self.removed(), {sha("asked for"): "withdrawn", sha("newer"): "unknown"})
 
 
 class RaceTest(FilesTest):

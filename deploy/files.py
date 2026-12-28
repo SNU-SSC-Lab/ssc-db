@@ -6,7 +6,7 @@ its content, and /var/backups/ssc-db/export/files has its ciphertext for the bac
     files.py restore FOLDER   after restore.sh, with the decrypted files of a backup
 
 Run it as postgres. It finds out from the database and the disk what is left to do, so after a run that was killed the
-next one does the rest.
+next one does the rest. It ends with 1 if it named a problem, and with another code if it did not come to its end.
 """
 import argparse
 import fcntl
@@ -17,8 +17,9 @@ import shutil
 import stat
 import subprocess
 import sys
+import traceback
 from collections.abc import Iterable, Iterator
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
 
@@ -29,6 +30,7 @@ FILES = Path(os.environ.get("SSC_DB_FILES_DIR", "/srv/ssc/files"))
 EXPORT = Path(os.environ.get("SSC_DB_BACKUP_EXPORT_DIR", "/var/backups/ssc-db/export")) / "files"
 CERTIFICATE = Path(os.environ.get("SSC_DB_BACKUP_RECIPIENT_CERT", "/etc/ssc-db/backup-recipient.crt"))
 KEEP_FREE_GB = float(os.environ.get("SSC_DB_FILES_KEEP_FREE_GB", "20"))
+KEEP_UNKNOWN = timedelta(days=30)                   # as long as the backups keep what left
 CHUNK = 1024 * 1024
 
 # The files of the records and their views.
@@ -55,6 +57,10 @@ def ciphertext_of(sha256: str) -> Path:
 
 def checksum_of(sha256: str) -> Path:
     return EXPORT / f"{sha256}.cms.sha256"
+
+
+def has_ciphertext(sha256: str) -> bool:
+    return ciphertext_of(sha256).exists() and checksum_of(sha256).exists()
 
 
 def on_disk() -> set[str]:
@@ -127,9 +133,10 @@ def chunks_of(path: Path) -> Iterator[bytes]:
             yield chunk
 
 
-def hash_of(path: Path) -> str:
-    with open(path, "rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
+def is_whole(sha256: str) -> bool:
+    """Whether the file on the disk is what its name says. It reads all of it."""
+    with open(path_of(sha256), "rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest() == sha256
 
 
 def delete(paths: Iterable[Path]) -> None:
@@ -138,6 +145,10 @@ def delete(paths: Iterable[Path]) -> None:
         if path.exists():
             path.unlink()
             sync(path.parent)
+
+
+def today() -> date:
+    return datetime.now(timezone.utc).date()
 
 
 # ---------------------------------------------------------------- the list of what left
@@ -153,8 +164,8 @@ class Removed(dict[str, Leave]):
     since."""
 
     PATH = EXPORT / "removed"
-    # 'unknown': the database that was restored did not have it. 'unused': no record has it any more. 'withdrawn': it
-    # never comes back. A later word counts more than an earlier one.
+    # 'unknown': the database that was restored did not have it, so its ciphertext stays for a while. 'unused': no
+    # record has it any more. 'withdrawn': it never comes back. A later word counts more than an earlier one.
     REASONS = ("unknown", "unused", "withdrawn")
     LINE = re.compile(rf"([0-9a-f]{{64}}) (\d{{4}}-\d\d-\d\d) ({'|'.join(REASONS)})")
 
@@ -162,7 +173,7 @@ class Removed(dict[str, Leave]):
     def read(cls, path: Path = PATH) -> "Removed":
         lines = [cls.LINE.fullmatch(line) for line in path.read_text(encoding="ascii", errors="replace").splitlines()]
         if None in lines:
-            raise SystemExit(f"files: {path} has a line that is no removed file")
+            raise ValueError(f"{path} has a line that is no removed file")
         return cls({line[1]: Leave(line[2], line[3]) for line in lines})
 
     def save(self) -> None:
@@ -176,15 +187,14 @@ class Removed(dict[str, Leave]):
             self.update(new)
             self.save()
 
-    def forget(self, back: set[str]) -> None:
-        """What is on the disk again must stay in the backup."""
-        if back := back & self.keys():
-            for sha256 in back:
+    def forget(self, used: set[str]) -> None:
+        if used := used & self.keys():
+            for sha256 in used:
                 del self[sha256]
             self.save()
 
-    def having(self, *reasons: str) -> list[str]:
-        return [sha256 for sha256, leave in self.items() if leave.why in reasons]
+    def having(self, reason: str) -> list[str]:
+        return [sha256 for sha256, leave in self.items() if leave.why == reason]
 
 
 # ---------------------------------------------------------------- the steps
@@ -268,10 +278,20 @@ def remove(conn: psycopg.Connection) -> None:
 
 
 def take_away(why_by_hash: dict[str, str]) -> None:
-    today = str(datetime.now(timezone.utc).date())
-    Removed.read().add({sha256: Leave(today, why) for sha256, why in why_by_hash.items()})
-    for sha256 in why_by_hash:
-        delete([path_of(sha256), checksum_of(sha256), ciphertext_of(sha256)])
+    Removed.read().add({sha256: Leave(str(today()), why) for sha256, why in why_by_hash.items()})
+    for sha256, why in why_by_hash.items():
+        delete([path_of(sha256)] if why == "unknown" else [path_of(sha256), checksum_of(sha256), ciphertext_of(sha256)])
+
+
+def settle_what_left(conn: psycopg.Connection) -> None:
+    """The backups must keep what a record uses, also while the disk does not have it. What the database still does not
+    know after 30 days goes for good."""
+    left = Removed.read()
+    left.forget({sha256 for sha256, in conn.execute(
+        f"select sha256 from ssc.files where withdrawn_at is null and sha256 in ({USED})")})
+    for sha256 in left.having("unknown"):
+        if date.fromisoformat(left[sha256].date) < today() - KEEP_UNKNOWN:
+            delete([checksum_of(sha256), ciphertext_of(sha256)])
 
 
 def set_rights(conn: psycopg.Connection) -> None:
@@ -286,22 +306,23 @@ def set_rights(conn: psycopg.Connection) -> None:
 def encrypt(conn: psycopg.Connection) -> int:
     """Makes the ciphertext of each file that has none. Its checksum comes last and says that it is whole."""
     known = {sha256 for sha256, in conn.execute("select sha256 from ssc.files where stored_at is not null")}
-    stored = known & on_disk()
-    Removed.read().forget(stored)
-    waiting = [sha256 for sha256 in sorted(stored)
-               if not (ciphertext_of(sha256).exists() and checksum_of(sha256).exists())]
+    waiting = [sha256 for sha256 in sorted(known & on_disk()) if not has_ciphertext(sha256)]
     if waiting and not CERTIFICATE.exists():
         print(f"files: no certificate at {CERTIFICATE}, so {len(waiting)} file(s) are not in the backup")
         return 0
+    problems = 0
     for sha256 in waiting:
         if not has_room_for(path_of(sha256).stat().st_size):
-            return complain(f"not every file is in the backup: {KEEP_FREE_GB:g} GB stay free")
+            return problems + complain(f"not every file is in the backup: {KEEP_FREE_GB:g} GB stay free")
+        if not is_whole(sha256):
+            problems += complain(f"{sha256} is damaged and does not go into the backup")
+            continue
         try:
             digest = write(ciphertext_of(sha256), ciphertext_chunks(path_of(sha256)))
         except subprocess.CalledProcessError:
-            return complain(f"openssl cannot encrypt {sha256} with the certificate {CERTIFICATE}")
+            return problems + complain(f"openssl cannot encrypt {sha256} with the certificate {CERTIFICATE}")
         write(checksum_of(sha256), [f"{digest}  {sha256}.cms\n".encode()])
-    return 0
+    return problems
 
 
 def ciphertext_chunks(path: Path) -> Iterator[bytes]:
@@ -327,7 +348,7 @@ def compare(conn: psycopg.Connection) -> int:
     for sha256 in sorted(found - stored.keys()):
         problems += complain(f"{sha256} is on the disk, but the database does not know it")
     for sha256 in sorted(found & stored.keys()):
-        if hash_of(path_of(sha256)) != sha256:
+        if not is_whole(sha256):
             problems += complain(f"{sha256} is damaged")
     return problems
 
@@ -335,36 +356,42 @@ def compare(conn: psycopg.Connection) -> int:
 # ---------------------------------------------------------------- after a restoration
 
 def put_back(conn: psycopg.Connection, folder: Path) -> int:
-    """Takes from the folder what the database uses and the disk has not. A file that left after the dump stays away.
-    What is missing then is wanted again, so ax-server sends it if its page still has it."""
-    left = Removed.read().having("unused", "withdrawn")
+    """Takes from the folder what the database uses and the disk has not, or has damaged. What nobody has is wanted
+    again, so ax-server sends it if its page still has it."""
     problems = 0
-    for sha256, size, was_stored, may_open in conn.execute(f"""
-            select f.sha256, f.bytes, f.stored_at is not null, {MAY_OPEN} from ssc.files f
+    for sha256, size, may_open in conn.execute(f"""
+            select f.sha256, f.bytes, {MAY_OPEN} from ssc.files f
              where f.withdrawn_at is null and f.sha256 in ({USED}) order by f.sha256""").fetchall():
-        path, given = path_of(sha256), folder / sha256
-        if sha256 not in left and given.is_file() and not (path.exists() and hash_of(path) == sha256):
-            if not has_room_for(2 * size):
-                return problems + complain(f"not every file is back: {KEEP_FREE_GB:g} GB stay free")
-            try:
-                put_on_disk(sha256, chunks_of(given), may_open=may_open)
-            except WrongContent:
-                problems += complain(f"{given} has another content than its name says")
-        if path.exists():
-            keep_as_stored(conn, sha256)
-        elif was_stored:
+        given, problem = folder / sha256, None
+        if not (path_of(sha256).exists() and is_whole(sha256)):
+            if not given.is_file():
+                problem = f"is neither on the disk nor in {folder}"
+            elif not has_room_for(2 * size):
+                problem = f"finds no room: {KEEP_FREE_GB:g} GB stay free"
+            else:
+                try:
+                    put_on_disk(sha256, chunks_of(given), may_open=may_open)
+                except WrongContent:
+                    problem = f"has another content in {folder}"
+        if problem:
             conn.execute("update ssc.files set stored_at = null where sha256 = %s", (sha256,))
-            if sha256 not in left:
-                problems += complain(f"{sha256} is neither on the disk nor in {folder}. It is wanted again")
+            hint = f", and its ciphertext is in {EXPORT}" if has_ciphertext(sha256) else ""
+            problems += complain(f"{sha256} {problem}. It is wanted again{hint}")
+        else:
+            keep_as_stored(conn, sha256)
     return problems
 
 
 def take_away_strangers(conn: psycopg.Connection) -> None:
-    """Files that came after the dump. ax-server sends them again with their pages. If the wrong database was restored,
-    restoring the right one brings them back from the backup."""
+    """Files that came after the dump. ax-server sends them again with their pages. If the wrong dump was restored, they
+    come back out of their ciphertexts, so a file without one stays."""
     known = {sha256 for sha256, in conn.execute("select sha256 from ssc.files")}
     exported = {path.name.removesuffix(".cms") for path in EXPORT.glob("*.cms")}
-    take_away(dict.fromkeys((on_disk() | exported) - known, "unknown"))
+    strangers = {sha256 for sha256 in (on_disk() | exported) - known if has_ciphertext(sha256)}
+    if leaving := len(strangers & on_disk()):
+        print(f"files: {leaving} file(s) that the database does not know leave the disk. "
+              f"Their ciphertexts stay in {EXPORT} for {KEEP_UNKNOWN.days} days")
+    take_away(dict.fromkeys(strangers, "unknown"))
 
 
 # ---------------------------------------------------------------- the commands
@@ -372,8 +399,11 @@ def take_away_strangers(conn: psycopg.Connection) -> None:
 def run(conn: psycopg.Connection, *, with_comparison: bool) -> int:
     tidy()
     withdraw_again(conn)
+    # Receiving may take minutes or fail, and nothing that was withdrawn waits for it.
+    remove(conn)
     problems = receive(conn)
     remove(conn)
+    settle_what_left(conn)
     set_rights(conn)
     problems += encrypt(conn)
     if with_comparison:
@@ -404,12 +434,16 @@ def main() -> int:
         parser.error("run it as postgres, or postgres cannot read what it writes")
     # The folders pass on their group. The files under them are for this group too, whatever the umask of the service.
     os.umask(0o027)
-    # One run at a time. The next one waits here, and the lock ends with the process.
-    lock = os.open(FILES, os.O_RDONLY)
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    with psycopg.connect(DATABASE_URL, autocommit=True) as conn:
-        problems = (restore(conn, arguments.folder) if arguments.command == "restore"
-                    else run(conn, with_comparison=arguments.compare))
+    try:
+        # One run at a time. The next one waits here, and the lock ends with the process.
+        lock = os.open(FILES, os.O_RDONLY)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with psycopg.connect(DATABASE_URL, autocommit=True) as conn:
+            problems = (restore(conn, arguments.folder) if arguments.command == "restore"
+                        else run(conn, with_comparison=arguments.compare))
+    except Exception:
+        traceback.print_exc()
+        return 2
     return 1 if problems else 0
 
 
