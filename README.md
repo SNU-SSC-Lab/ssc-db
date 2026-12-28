@@ -7,7 +7,7 @@ SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 네 �
 - `tests/`: 계약을 지키는 테스트
 - `deploy/`: DB 기계에 설치하는 스크립트
 
-결정의 배경은 [ADR-0001](ADR/0001-sql-functions-are-the-contract.md), 수락 기준은 [SPEC-0001](SPEC/0001-club-record-db.md)과 [SPEC-0002](SPEC/0002-machine-reservations.md)에 있다.
+결정의 배경은 [ADR-0001](ADR/0001-sql-functions-are-the-contract.md), 수락 기준은 [SPEC-0001](SPEC/0001-club-record-db.md), [SPEC-0002](SPEC/0002-machine-reservations.md), [SPEC-0003](SPEC/0003-requests-and-limits.md)에 있다.
 
 ## 계약
 
@@ -16,7 +16,7 @@ SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 네 �
 | 부르는 쪽 | 역할 | 부를 수 있는 함수 |
 | --- | --- | --- |
 | 사이트 | `ssc_web` | `web_login`, `web_session`, `web_logout`, `web_machines`, `web_reserve`, `web_change_end`, `web_cancel`, `web_free_seat`, `op_members`, `op_update_member`, `op_cancel`, `op_set_open`, `op_set_resource` |
-| ax-server | `ssc_ax` | `ax_register_member`, `ax_set_active`, `ax_members`, `ax_machines`, `ax_reserve`, `ax_cancel`, `ax_my_reservations`, `ax_reservation_events` |
+| ax-server | `ssc_ax` | `ax_register_member`, `ax_set_active`, `ax_members`, `ax_machines`, `ax_reserve`, `ax_cancel`, `ax_my_reservations`, `ax_reservation_events`, `ax_begin_request`, `ax_finish_request` |
 | TCAD 에이전트 | `ssc_tcad` | `tcad_machines`, `tcad_reserve`, `tcad_cancel`, `tcad_free_seat`, `tcad_sync` |
 | migration 실행기 | 소유자 | 전부 |
 
