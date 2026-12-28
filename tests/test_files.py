@@ -566,6 +566,16 @@ class RestoreTest(FilesTest):
             self.run_files()
             self.assertEqual({path.stem for path in self.export.glob("*.cms")}, set(map(sha, there)), days)
 
+    def test_an_unknown_file_that_had_come_back_gets_30_days_again(self):                      # 38
+        self.send(record("s", files=[file("slides")]))
+        self.run_files()
+        self.back_up("slides")
+        old = str(self.one("select (now() at time zone 'UTC')::date - 40"))
+        (self.backup / "removed").write_text(f"{sha('slides')} {old} unknown\n")
+        self.as_restored(record("s"))
+        self.run_files("restore", str(self.backup))
+        self.assertEqual((self.exported(), self.removed()), ({"slides"}, {sha("slides"): "unknown"}))  # and today
+
     def test_an_unknown_file_without_a_ciphertext_stays_on_the_disk(self):                     # 38
         self.send(record("s", files=[file("slides")]))
         self.run_files(SSC_DB_BACKUP_RECIPIENT_CERT=f"{self.machine}/none.crt")
