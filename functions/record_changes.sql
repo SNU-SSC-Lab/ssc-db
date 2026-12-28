@@ -73,7 +73,7 @@ begin
   delete from ssc.records where id = r.id;
   perform ssc._withdraw_files(array(
     select given from unnest(v_files) given
-     where not exists (select from ssc.record_files where sha256 in (select ssc._same_picture(given)))));
+     where not exists (select from ssc._same_picture(given) same join ssc.record_files f on f.sha256 = same)));
   return 'withdrawn';
 end $$;
 

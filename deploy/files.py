@@ -392,6 +392,9 @@ def take_away_strangers(conn: psycopg.Connection) -> None:
     if leaving := len(strangers & on_disk()):
         print(f"files: {leaving} file(s) that the database does not know leave the disk. "
               f"Their ciphertexts stay in {EXPORT} for {KEEP_UNKNOWN.days} days")
+    # A line from before a file came back does not count, so that its 30 days begin now.
+    removed = Removed.read()
+    removed.forget({sha256 for sha256 in strangers & on_disk() if sha256 in removed and removed[sha256].why != "withdrawn"})
     take_away(dict.fromkeys(strangers, "unknown"))
 
 

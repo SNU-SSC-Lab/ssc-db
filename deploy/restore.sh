@@ -270,6 +270,21 @@ as_postgres "$PYTHON" "$ROOT/deploy/backup_lib.py" verify-privileges \
 # never be served with old sessions even if interrupted right after the rename.
 pg_sql "$STAGE_DB" "truncate table ssc.sessions"
 
+# What owners withdrew since the last run of files.py is in the live database only, and the swap would forget it. Unused
+# files stay, because the dump may use them.
+write_down_withdrawals() {
+  local files_rc=0
+  as_postgres env DATABASE_URL="postgresql:///${DATABASE}?host=${SOCKET}" timeout --kill-after=10s 20m \
+    "$PYTHON" "$ROOT/deploy/files.py" run --only-withdrawn </dev/null || files_rc=$?
+  [ "$files_rc" -ne 0 ] || return 0
+  [ "$LIVE_IS_BROKEN" = 1 ] || die "files.py failed (rc=$files_rc), so what owners withdrew since its last run may be forgotten; repair it, or pass --live-is-broken if the live database is beyond repair"
+  printf 'restore: WARNING: files.py failed (rc=%s). Files that owners withdrew since its last run may come back; withdraw them again on the site.\n' \
+    "$files_rc" >&2
+}
+target_exists=$(pg_query "select 1 from pg_database where datname = '${DATABASE}'")
+# Once while the site still answers: files.py may have to wait for a run that takes minutes.
+[ "$LIVE_SERVICE$target_exists$LIVE_IS_BROKEN" != 110 ] || write_down_withdrawals
+
 # 6. Staging DB is fully verified and session-free. Stop PostgREST (live cluster only) and swap
 #    both databases atomically in a single transaction so partial rename cannot leave ssc missing.
 if [ "$LIVE_SERVICE" = 1 ] && systemctl is-active -q ssc-postgrest.service </dev/null 2>/dev/null; then
@@ -281,18 +296,7 @@ fi
 target_exists=$(pg_query "select 1 from pg_database where datname = '${DATABASE}'")
 if [ "$target_exists" = 1 ]; then
   [ "$REPLACE" = 1 ] || die "database ${DATABASE} appeared during restore; re-run with --replace"
-  if [ "$LIVE_SERVICE" = 1 ]; then
-    # What owners withdrew since the last run of files.py is in the live database only, and the swap would forget it.
-    # PostgREST has stopped, so nobody withdraws more. Unused files stay, because the dump may use them.
-    files_rc=0
-    as_postgres env DATABASE_URL="postgresql:///${DATABASE}?host=${SOCKET}" timeout --kill-after=10s 20m \
-      "$PYTHON" "$ROOT/deploy/files.py" run --only-withdrawn </dev/null || files_rc=$?
-    if [ "$files_rc" -ne 0 ]; then
-      [ "$LIVE_IS_BROKEN" = 1 ] || die "files.py failed (rc=$files_rc), so what owners withdrew since its last run may be forgotten; repair it, or pass --live-is-broken if the live database is beyond repair"
-      printf 'restore: WARNING: files.py failed (rc=%s). Files that owners withdrew since its last run may come back; withdraw them again on the site.\n' \
-        "$files_rc" >&2
-    fi
-  fi
+  [ "$LIVE_SERVICE" = 0 ] || write_down_withdrawals # again: PostgREST has stopped, so nobody withdraws more
   pg_sql postgres "alter database \"${DATABASE}\" with allow_connections false"
   pg_sql postgres "select pg_terminate_backend(pid, 5000) from pg_stat_activity where datname = '${DATABASE}' and pid <> pg_backend_pid()"
   as_postgres psql -X -q -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -d postgres <<SQL
