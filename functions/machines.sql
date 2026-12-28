@@ -25,6 +25,7 @@ as $$
                                    when p_me.role >= 'owner'
                                    then coalesce(nullif(m.display_name, ''), seat.linux_account) end,
                'linux_account', case when p_me.role >= 'owner' then seat.linux_account end,
+               'can_stop', p_me.role >= 'owner' and not ssc._has_reservation(p_machine, seat.linux_account),
                'idle_minutes', greatest(0, floor(extract(epoch from now() - seat.last_used_at) / 60)))
         from rows from (jsonb_to_recordset(s.seats) as (resource text, linux_account text, last_used_at timestamptz))
              with ordinality seat (resource, linux_account, last_used_at, position)
