@@ -307,4 +307,5 @@ if [ -n "$old_dbs" ]; then
   printf 'note: preserved previous database(s): %s (inspect and drop manually once verified)\n' "$old_dbs"
 fi
 printf 'note: ssc.sessions was truncated before swap; re-apply any member deactivations or role changes made after the dump.\n'
+printf 'note: the files on the disk are still those of before; run deploy/files.py restore (deploy/README.md).\n'
 printf 'ok: restored %s from %s\n' "$DATABASE" "$DUMP"

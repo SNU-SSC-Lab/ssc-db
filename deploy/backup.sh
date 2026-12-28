@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Take one consistent PostgreSQL custom-format dump of database ssc, verify it by restoring into a
-# scratch database, and prune old dumps only after the check passes.
+# Bring the files of the records up to date and compare them (files.py). Then take one consistent PostgreSQL
+# custom-format dump of database ssc, verify it by restoring into a scratch database, and prune old dumps only
+# after the check passes.
 #   sudo -u postgres bash /opt/ssc-db/deploy/backup.sh
 set -euo pipefail
 umask 077
@@ -92,6 +93,13 @@ export_encrypted_copy() {
   exp_tmp_sha=""
 }
 
+# The files come first, so that every file that the dump knows is on the disk and among the ciphertexts. A dump is
+# worth having without them too, so neither a failure nor a run that hangs stops it.
+files_rc=0
+DATABASE_URL="postgresql:///$DATABASE?host=$SOCKET" SSC_DB_BACKUP_EXPORT_DIR="$EXPORT_DIR" \
+  SSC_DB_BACKUP_RECIPIENT_CERT="$RECIPIENT_CERT" timeout --kill-after=10s 20m \
+  "$PYTHON" "$ROOT/deploy/files.py" run --compare || files_rc=$?
+
 stage_dump="$stage/${stem}.dump"
 stage_counts="$stage/${stem}.counts"
 stage_sha="$stage/${stem}.sha256"
@@ -136,4 +144,5 @@ export_encrypted_copy || exit 1
 if [ -e "$RECIPIENT_CERT" ] && [ -d "$EXPORT_DIR" ]; then
   "$PYTHON" "$ROOT/deploy/backup_lib.py" prune-export --dir "$EXPORT_DIR" --keep "$KEEP" --protect "$stem"
 fi
+[ "$files_rc" -eq 0 ] || die "the dump $LOCAL_DIR/${stem}.dump is good, but files.py failed (rc=$files_rc)"
 printf 'ok: backup %s\n' "$LOCAL_DIR/${stem}.dump"

@@ -6,7 +6,7 @@ After=postgresql.service
 
 [Service]
 Type=oneshot
-TimeoutStartSec=10min
+TimeoutStartSec=30min
 User=postgres
 Group=postgres
 UMask=0077
@@ -16,4 +16,4 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-ReadWritePaths=/var/backups/ssc-db
+ReadWritePaths=/var/backups/ssc-db /srv/ssc/files

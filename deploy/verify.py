@@ -6,6 +6,7 @@ Run as root on the DB machine:
 """
 import argparse
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -20,6 +21,7 @@ sys.path.insert(0, str(DEPLOY_DIR.parent))
 sys.path.insert(0, str(DEPLOY_DIR))
 import backup_lib  # noqa: E402
 import jwt_lib  # noqa: E402
+from ssc_db.file_link import signed_path  # noqa: E402
 from ssc_db.rest import Rest, get, rpc, token  # noqa: E402
 
 REST = "http://127.0.0.1:3000"
@@ -28,6 +30,8 @@ NGINX = "http://127.0.0.1:8080"
 SECRET_FILE = Path("/etc/ssc-db/postgrest.env")
 JWKS_FILE = Path("/etc/ssc-db/jwt.jwks")
 SITE_KEY_MAP = Path("/etc/ssc-db/nginx-site-key.map")
+FILES_KEY_MAP = Path("/etc/ssc-db/nginx-files-key.map")
+FILES = Path("/srv/ssc/files")
 SECRET_NAME = "PGRST_JWT_SECRET"
 BACKUP_LOCAL_DIR = Path(os.environ.get("SSC_DB_BACKUP_LOCAL_DIR", "/var/backups/ssc-db/local"))
 BACKUP_MAX_AGE_HOURS = 48.0
@@ -55,9 +59,13 @@ def load_site_key() -> str:
     return keys[0]
 
 
-def _raw_get(url: str) -> tuple[int, bytes]:
+def load_files_key() -> str:
+    return re.search(r'^default "([0-9a-f]{64})";$', FILES_KEY_MAP.read_text(encoding="utf-8"), re.MULTILINE)[1]
+
+
+def _raw_get(url: str, method: str = "GET") -> tuple[int, bytes]:
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=5) as resp:
+        with urllib.request.urlopen(urllib.request.Request(url, method=method), timeout=5) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as err:
         return err.code, err.read()
@@ -145,11 +153,48 @@ def checks(rest: Rest, front: Rest, *, kid: str | None, site_key: str):
     )
 
 
+def file_checks(files_key: str):
+    """As checks(), for the files of the records."""
+    def status(path: str, method: str = "HEAD") -> int:
+        return _raw_get(NGINX + path, method)[0]
+
+    def address(sha256: str, *, seconds: int = 300) -> str:
+        return signed_path(
+            files_key, sha256, name="check.bin", media_type="text/plain", expires=int(time.time()) + seconds
+        )
+
+    unknown, other = secrets.token_hex(32), secrets.token_hex(32)
+    yield "a file needs a signed address", status(f"/files/{unknown}"), 403
+    yield "the address of one file opens no other", status(address(unknown).replace(unknown, other)), 403
+    yield "an old address of a file is refused", status(address(unknown, seconds=-1)), 410
+    # 403 here would mean that nginx may not look into the folder.
+    yield "a file that is not there is not found", status(address(unknown)), 404
+    yield "nginx never writes a file", status(address(unknown), "PUT"), 405
+    # The group of an original photo may not read it (files.py), so that not even a signed address opens it.
+    for what, readable, passing in (
+        ("nginx reads a file", True, 200),
+        ("nginx cannot read an original photo", False, 403),
+    ):
+        files = (path for path in FILES.glob("??/[0-9a-f]*") if bool(path.stat().st_mode & 0o040) == readable)
+        if file := next(files, None):
+            yield what, status(address(file.name)), passing
+
+
+def timer_is_on(timer: str) -> bool:
+    return all(subprocess.run(["systemctl", state, "-q", timer], check=False).returncode == 0
+               for state in ("is-enabled", "is-active"))
+
+
 def updates_install_themselves() -> bool:
-    on = [["systemctl", state, "-q", "dnf-automatic.timer"] for state in ("is-enabled", "is-active")]
-    return Path("/etc/dnf/automatic.conf").read_bytes() == (DEPLOY_DIR / "dnf-automatic.conf").read_bytes() and all(
-        subprocess.run(command, check=False).returncode == 0 for command in on
-    )
+    wanted = (DEPLOY_DIR / "dnf-automatic.conf").read_bytes()
+    return Path("/etc/dnf/automatic.conf").read_bytes() == wanted and timer_is_on("dnf-automatic.timer")
+
+
+def failed_services() -> list[str]:
+    """Those whose last run failed. The backup also fails when a file is missing or damaged."""
+    services = ("ssc-db-files.service", "ssc-db-backup.service")
+    return [name for name in services
+            if subprocess.run(["systemctl", "is-failed", "-q", name], check=False).returncode == 0]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -163,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
     backup_mode.add_argument(
         "--warn-stale-backup",
         action="store_true",
-        help="warn instead of failing when backup freshness fails (used by deploy/install.sh)",
+        help="warn instead of failing when the last backup is old or failed (used by deploy/install.sh)",
     )
     args = parser.parse_args(argv)
 
@@ -173,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
     front = Rest(rest_url=NGINX, jwt_secret=secret_bytes)
     wait_until_ready()
     failed = 0
-    for name, answer, passing in checks(rest, front, kid=kid, site_key=site_key):
+    for name, answer, passing in (*checks(rest, front, kid=kid, site_key=site_key), *file_checks(load_files_key())):
         if answer == passing:
             print(f"ok    {name}")
         else:
@@ -184,6 +229,15 @@ def main(argv: list[str] | None = None) -> int:
     else:
         failed += 1
         print("FAIL  security updates do not install themselves; run deploy/install.sh")
+    if timer_is_on("ssc-db-files.timer"):
+        print("ok    the files of the records move by themselves")
+    else:
+        failed += 1
+        print("FAIL  ssc-db-files.timer is off; run deploy/install.sh")
+    for service in failed_services():
+        failed += not args.warn_stale_backup
+        print(f"{'WARN' if args.warn_stale_backup else 'FAIL'}  the last run of {service} failed; "
+              f"see journalctl -u {service}")
     fresh, msg = backup_lib.check_backup_freshness(
         BACKUP_LOCAL_DIR,
         max_age_hours=BACKUP_MAX_AGE_HOURS,
