@@ -9,7 +9,8 @@ CONTRACT = {
         "web_login", "web_session", "web_logout",
         "web_machines", "web_reserve", "web_change_end", "web_cancel", "web_take_over",
         "web_records", "web_record",
-        "web_equipment", "web_equipment_reserve", "web_equipment_cancel",
+        "web_equipment", "web_equipment_reserve", "web_equipment_cancel", "web_equipment_pickup",
+        "web_equipment_return", "web_equipment_extend",
         "op_members", "op_update_member", "op_cancel", "op_set_open", "op_set_resource", "op_stop_calculation",
         "op_withdraw", "op_end_team"},
     "ssc_ax": {

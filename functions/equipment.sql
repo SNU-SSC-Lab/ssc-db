@@ -278,9 +278,123 @@ begin
                           else 'unchanged' end);
 end $$;
 
+create or replace function ssc.web_equipment_pickup(p_token_hash bytea, p_id uuid)
+returns jsonb
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare
+  me ssc.members := ssc._equipment_lock_me(p_token_hash);
+  r ssc.equipment_reservations;
+  v_result text;
+begin
+  select * into r from ssc.equipment_reservations where id = p_id and member_id = me.id;
+  v_result := case when r.id is null then 'not_found'
+                   when r.picked_up_at is not null then 'unchanged'
+                   else coalesce(ssc._equipment_pickup_refusal(r), 'picked_up') end;
+  if v_result = 'picked_up' then
+    update ssc.equipment_reservations
+       set status = 'picked_up', picked_up_at = ssc._equipment_now() at time zone 'Asia/Seoul', updated_at = now()
+     where id = r.id;
+    perform ssc._equipment_log('picked_up', r, me.id);
+  end if;
+  return ssc._answer(v_result);
+end $$;
+
+-- Extends a reservation by up to seven days, from the day before its end on.
+create or replace function ssc.web_equipment_extend(p_token_hash bytea, p_id uuid, p_ends_on date)
+returns jsonb
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare
+  me ssc.members := ssc._equipment_lock_me(p_token_hash);
+  r ssc.equipment_reservations;
+  v_result text;
+begin
+  select * into r from ssc.equipment_reservations where id = p_id and member_id = me.id;
+  v_result := case
+    when r.id is null then 'not_found'
+    when r.status <> 'picked_up' then 'not_picked_up'
+    when p_ends_on = r.ends_on then 'unchanged'
+    when ssc._equipment_member_refusal(me.id) = 'has_overdue' then 'has_overdue'
+    when ssc._today() < r.ends_on - 1 then 'too_early'
+    when (p_ends_on between r.ends_on + 1 and r.ends_on + 7) is not true then 'out_of_range'
+    when ssc._equipment_is_taken(r.item_id, r.ends_on + 1, p_ends_on) then 'overlap'
+    else 'extended' end;
+  if v_result = 'extended' then
+    update ssc.equipment_reservations set ends_on = p_ends_on, updated_at = now() where id = r.id;
+    perform ssc._equipment_log('extended', r, me.id,
+                               jsonb_build_object('old_ends_on', r.ends_on, 'new_ends_on', p_ends_on));
+  end if;
+  return ssc._answer(v_result);
+end $$;
+
+-- ---------------------------------------------------------------- a board comes back, or goes out of use
+
+-- Gives a board another condition. Nobody can reserve one that is not available, so its reservations go.
+create or replace function ssc._equipment_set_condition(p_item bigint, p_condition text, p_actor_id bigint)
+returns void
+language sql volatile
+as $$
+  update ssc.equipment_items set condition = p_condition, updated_at = now() where id = p_item;
+  select ssc._equipment_close(r, 'cancelled', 'cancelled_by_club', p_actor_id, jsonb_build_object('cause', p_condition))
+    from ssc.equipment_reservations r
+   where r.item_id = p_item and r.status = 'reserved' and p_condition <> 'available'
+   order by r.starts_on
+$$;
+
+create or replace function ssc._equipment_take_back(r ssc.equipment_reservations, p_has_cable boolean, p_note text,
+                                                    p_actor_id bigint)
+returns void
+language sql volatile
+as $$
+  update ssc.equipment_reservations
+     set status = 'returned', returned_at = ssc._equipment_now() at time zone 'Asia/Seoul',
+         returned_with_cable = p_has_cable, return_note = p_note, updated_at = now()
+   where id = r.id;
+  select ssc._equipment_log('returned', r, p_actor_id);
+  select ssc._equipment_log('cable_missing', r, p_actor_id)
+    from ssc.equipment_items where id = r.item_id and has_cable and not p_has_cable;
+  update ssc.equipment_items set has_cable = p_has_cable, updated_at = now() where id = r.item_id
+$$;
+
+-- What the member writes about a board that does not work becomes the note of the board, where the owners see it.
+create or replace function ssc.web_equipment_return(p_token_hash bytea, p_id uuid, p_has_cable boolean, p_usable boolean,
+                                                    p_note text)
+returns jsonb
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare
+  me ssc.members := ssc._equipment_lock_me(p_token_hash);
+  v_note text := ssc._reason(p_note);
+  r ssc.equipment_reservations;
+  v_result text;
+begin
+  if p_has_cable is null or p_usable is null then
+    raise exception 'p_has_cable and p_usable are required' using errcode = '22023';
+  end if;
+  select * into r from ssc.equipment_reservations where id = p_id and member_id = me.id;
+  v_result := case when r.id is null then 'not_found'
+                   when r.picked_up_at is null then 'not_picked_up'
+                   when r.status <> 'picked_up' then 'unchanged'
+                   when not p_usable and v_note is null then 'note_required'
+                   else 'returned' end;
+  if v_result = 'returned' then
+    perform ssc._equipment_take_back(r, p_has_cable, v_note, me.id);
+    if not p_usable then
+      perform ssc._equipment_log('returned_unusable', r, me.id, jsonb_build_object('note', v_note));
+      update ssc.equipment_items set note = v_note where id = r.item_id;
+      perform ssc._equipment_set_condition(r.item_id, 'broken', me.id);
+    end if;
+  end if;
+  return ssc._answer(v_result);
+end $$;
+
 -- ---------------------------------------------------------------- privileges
 
 grant execute on function ssc.web_equipment(bytea, date, date),
                           ssc.web_equipment_reserve(bytea, uuid, bigint, date, date),
-                          ssc.web_equipment_cancel(bytea, uuid)
+                          ssc.web_equipment_cancel(bytea, uuid),
+                          ssc.web_equipment_pickup(bytea, uuid),
+                          ssc.web_equipment_extend(bytea, uuid, date),
+                          ssc.web_equipment_return(bytea, uuid, boolean, boolean, text)
    to ssc_web;

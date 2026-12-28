@@ -56,6 +56,23 @@ class EquipmentTest(DatabaseTest):
     def cancel(self, member: int, reservation: str) -> str:
         return self.ask(member, "web_equipment_cancel", p_id=reservation)["result"]
 
+    def pickup(self, member: int, reservation: str) -> str:
+        return self.ask(member, "web_equipment_pickup", p_id=reservation)["result"]
+
+    def give_back(self, member: int, reservation: str, *, cable: bool = True, usable: bool = True, note: str | None = None) -> str:
+        return self.ask(member, "web_equipment_return", p_id=reservation, p_has_cable=cable, p_usable=usable,
+                        p_note=note)["result"]
+
+    def extend(self, member: int, reservation: str, ends) -> str:
+        return self.ask(member, "web_equipment_extend", p_id=reservation, p_ends_on=day(ends))["result"]
+
+    def borrow(self, member: int, board: str, starts: int, ends: int) -> str:
+        """Goes to the first day of a new reservation and picks the board up. Returns its ID."""
+        reservation = self.reserve(member, board, starts, ends)
+        self.go_to(starts)
+        self.assertEqual(self.pickup(member, reservation), "picked_up")
+        return reservation
+
     # ---------------------------------------------------------------- what is there
 
     def page(self, member: int, starts: int = 0, ends: int = 28) -> dict:
@@ -68,6 +85,17 @@ class EquipmentTest(DatabaseTest):
 
     def mine(self, member: int) -> list[dict]:
         return self.page(member)["my_reservations"]
+
+    def lockers(self, member: int) -> list[dict | None]:
+        """What the page tells a member about the locker, for each own reservation."""
+        return [reservation["locker"] for reservation in self.mine(member)]
+
+    def events(self, *names: str) -> list[tuple]:
+        """(event, board, member, detail) of these events, or of all."""
+        return self.owner.execute(
+            "select e.event, i.case_label, m.display_name, e.detail from ssc.equipment_events e "
+            "left join ssc.equipment_items i on i.id = e.item_id left join ssc.members m on m.id = e.member_id "
+            "where e.event = any(%s) or %s order by e.id", (list(names), not names)).fetchall()
 
     def status(self, reservation: str) -> str:
         return self.one("select status from ssc.equipment_reservations where id = %s", reservation)
@@ -102,7 +130,10 @@ class ReservingTest(EquipmentTest):
         self.assertEqual(self.try_to_reserve(1, "9", 20, 21), "limit_reached")
         self.assertEqual(self.page(1)["refusal"], "limit_reached")
         self.assertEqual(self.cancel(1, held), "cancelled")
-        self.reserve(1, "9", 20, 21)
+        held = self.borrow(1, "9", 3, 5)
+        self.assertEqual(self.try_to_reserve(1, "8", 20, 21), "limit_reached")
+        self.assertEqual(self.give_back(1, held), "returned")
+        self.reserve(1, "9", 3, 4)
 
     def test_the_days_of_a_board_never_overlap(self):                                           # 04
         self.reserve(1, "8", 3, 5)
@@ -127,13 +158,16 @@ class ReservingTest(EquipmentTest):
                          ["not_found"] * 3)
         self.assertEqual([self.cancel(1, held), self.cancel(1, held)], ["cancelled", "unchanged"])
         self.assertEqual(self.mine(1), [])
-        self.reserve(2, "8", 0, 2)
+        held = self.borrow(2, "8", 0, 2)
+        self.assertEqual(self.cancel(2, held), "already_picked_up")
 
     def test_nobody_without_a_session(self):                                                    # 07
         self.owner.execute("update ssc.members set active = false where slack_user_id = 'U0M02'")
         window, one = {"p_from": day(0), "p_to": day(1)}, {"p_id": uuid.uuid4()}
         for function, arguments in {
-                "web_equipment": window, "web_equipment_cancel": one,
+                "web_equipment": window, "web_equipment_cancel": one, "web_equipment_pickup": one,
+                "web_equipment_return": {**one, "p_has_cable": True, "p_usable": True, "p_note": None},
+                "web_equipment_extend": {**one, "p_ends_on": day(1)},
                 "web_equipment_reserve": {**one, "p_item": 1, "p_starts_on": day(0), "p_ends_on": day(1)}}.items():
             for member in (2, 77):
                 with self.subTest(function=function, member=member):
@@ -164,3 +198,225 @@ class ReservingTest(EquipmentTest):
                            "where case_label = '8'")
         seen = {member: (self.board(member, "8")["note"], self.board(member, "8")["asset_code"]) for member in (1, OWNER)}
         self.assertEqual(seen, {1: (None, None), OWNER: ("loose jumper", "synthetic-1")})
+
+
+class PickupTest(EquipmentTest):
+    def test_the_first_day_and_the_next(self):                                                  # 09
+        for today, result, until in ((2, "too_early", 4), (3, "picked_up", 4), (4, "picked_up", 4), (5, "expired", None)):
+            with self.subTest(today=today):
+                self.owner.execute("truncate ssc.equipment_reservations cascade")
+                self.go_to(0)
+                held = self.reserve(1, "8", 3, 6)
+                self.go_to(today)
+                self.assertEqual([r["pickup_until"] for r in self.mine(1)], [day(until)] if until else [])
+                self.assertEqual(self.pickup(1, held), result)
+        self.assertEqual(self.pickup(2, held), "not_found")
+
+    def test_one_day_is_picked_up_on_that_day(self):                                            # 09
+        held = self.reserve(1, "8", 3, 3)
+        self.go_to(3)
+        self.assertEqual(self.mine(1)[0]["pickup_until"], day(3))
+        self.go_to(4)
+        self.assertEqual(self.pickup(1, held), "expired")
+
+    def test_a_repeat_of_a_pickup_changes_nothing(self):                                        # 09
+        held = self.borrow(1, "8", 0, 3)
+        self.assertEqual(self.pickup(1, held), "unchanged")
+        self.assertEqual(self.give_back(1, held), "returned")
+        self.assertEqual(self.pickup(1, held), "unchanged")
+        cancelled = self.reserve(1, "8", 0, 3)
+        self.cancel(1, cancelled)
+        self.assertEqual(self.pickup(1, cancelled), "expired")
+        self.assertEqual([event for event, *_ in self.events()], ["booked", "picked_up", "returned", "booked", "cancelled"])
+
+    def test_who_does_not_come_loses_the_board_to_the_next_without_the_control(self):           # 10
+        missed = self.reserve(1, "8", 3, 9)
+        self.go_to(4)
+        self.assertEqual(self.try_to_reserve(2, "8", 5, 6), "overlap")
+        self.go_to(5)
+        self.assertEqual((self.mine(1), self.board(2, "8")["reservations"], self.page(1)["refusal"]), ([], [], None))
+        self.reserve(2, "8", 5, 6)
+        self.assertEqual(self.status(missed), "no_show")
+        self.assertEqual(self.events("no_show"), [("no_show", "8", "Member 1", {})])
+        self.reserve(1, "9", 5, 6)
+
+    def test_who_does_not_come_may_reserve_another_board(self):                                 # 10
+        missed = self.reserve(1, "8", 0, 6)
+        self.go_to(2)
+        self.reserve(1, "9", 2, 3)
+        self.assertEqual((self.status(missed), self.cancel(1, missed)), ("no_show", "unchanged"))
+
+
+class LateTest(EquipmentTest):
+    def late(self) -> tuple[str, str]:
+        """Member 1 has board 8 until day 3 and keeps it. Member 2 has it from day 4 to day 8. Returns both IDs."""
+        self.owner.execute("truncate ssc.equipment_reservations cascade")
+        self.go_to(0)
+        return self.borrow(1, "8", 0, 3), self.reserve(2, "8", 4, 8)
+
+    def test_the_next_one_waits_and_has_until_the_day_after_the_return(self):                   # 11
+        for back, last in ((4, 5), (6, 7), (7, 8), (8, 8)):
+            with self.subTest(back=back):
+                late, waiting = self.late()
+                self.go_to(back)
+                self.assertEqual(self.pickup(2, waiting), "previous_not_returned")
+                (own,) = self.mine(2)
+                self.assertEqual((own["pickup_refusal"], own["pickup_until"], own["locker"]),
+                                 ("previous_not_returned", day(8), None))
+                self.assertEqual(self.give_back(1, late), "returned")
+                self.go_to(last)
+                (own,) = self.mine(2)
+                self.assertEqual((own["pickup_refusal"], own["pickup_until"]), (None, day(last)))
+                self.assertEqual(self.pickup(2, waiting), "picked_up")
+
+    def test_the_time_after_a_late_return_ends_too(self):                                       # 11
+        late, waiting = self.late()
+        self.go_to(5)
+        self.give_back(1, late)
+        self.go_to(7)
+        self.assertEqual((self.pickup(2, waiting), self.status(waiting)), ("expired", "no_show"))
+
+    def test_a_board_that_never_comes_back_is_no_fault_of_the_next_one(self):                   # 12
+        for closes in (lambda _: self.assertEqual(self.try_to_reserve(3, "8", 9, 9), "item_overdue"),
+                       lambda waiting: self.assertEqual(self.pickup(2, waiting), "expired"),
+                       lambda _: self.assertEqual(self.try_to_reserve(2, "9", 9, 9), "booked")):
+            late, waiting = self.late()
+            self.go_to(9)
+            self.assertEqual(self.mine(2), [])
+            closes(waiting)
+            self.assertEqual(self.status(waiting), "cancelled")
+            self.assertEqual(self.events("no_show", "cancelled_by_club"),
+                             [("cancelled_by_club", "8", "Member 2", {"cause": "previous_not_returned"})])
+            self.assertEqual(self.give_back(1, late), "returned")
+
+    def test_who_is_late_gets_nothing_new_and_nobody_gets_the_board(self):                      # 13
+        late = self.borrow(1, "8", 0, 3)
+        self.assertEqual((self.page(1)["refusal"], self.board(3, "8")["refusal"]), ("limit_reached", None))
+        self.go_to(4)
+        self.assertEqual((self.page(1)["refusal"], self.board(3, "8")["refusal"]), ("has_overdue", "item_overdue"))
+        self.assertEqual((self.try_to_reserve(1, "9", 5, 6), self.extend(1, late, 5)), ("has_overdue", "has_overdue"))
+        self.assertEqual(self.try_to_reserve(3, "8", 20, 21), "item_overdue")
+        self.assertEqual([r["ends_on"] for r in self.board(3, "8", 4, 9)["reservations"]], [day(3)])
+        self.assertEqual(self.give_back(1, late), "returned")
+        self.reserve(1, "9", 5, 6)
+        self.reserve(3, "8", 4, 5)
+
+
+class ReturnTest(EquipmentTest):
+    def test_a_return_frees_the_board_on_the_same_day(self):                                    # 14
+        held = self.borrow(1, "8", 0, 6)
+        self.go_to(2)
+        self.assertEqual(self.give_back(2, held), "not_found")
+        self.assertEqual([self.give_back(1, held), self.give_back(1, held, usable=False, note="late thought")],
+                         ["returned", "unchanged"])
+        self.assertEqual(self.board(1, "8")["condition"], "available")
+        self.borrow(2, "8", 2, 4)
+        waiting = self.reserve(3, "9", 3, 4)
+        self.assertEqual(self.give_back(3, waiting), "not_picked_up")
+        self.cancel(3, waiting)
+        self.assertEqual(self.give_back(3, waiting), "not_picked_up")
+
+    def test_the_cable_is_asked_for_and_missed_once(self):                                      # 15
+        for board, brought, missed, there in (("8", True, 0, True), ("8", False, 1, False), ("8", False, 0, False),
+                                              ("8", True, 0, True), ("36", False, 0, False)):
+            with self.subTest(board=board, brought=brought, missed=missed):
+                self.owner.execute("truncate ssc.equipment_reservations cascade")
+                self.give_back(1, self.borrow(1, board, 0, 1), cable=brought)
+                self.assertEqual(self.events("cable_missing"), [("cable_missing", board, "Member 1", {})] * missed)
+                self.assertEqual(self.board(1, board)["has_cable"], there)
+
+    def test_a_board_that_does_not_work_goes_out_of_use(self):                                  # 16
+        held = self.borrow(1, "8", 0, 2)
+        waiting = [self.reserve(2, "8", 3, 4), self.reserve(4, "8", 5, 6)]
+        other = self.reserve(3, "9", 3, 4)
+        for note in (None, "  "):
+            self.assertEqual(self.give_back(1, held, usable=False, note=note), "note_required")
+        self.assertEqual(self.give_back(1, held, usable=False, note=" no power "), "returned")
+        self.assertEqual([self.status(r) for r in (held, *waiting, other)], ["returned", "cancelled", "cancelled", "reserved"])
+        self.assertEqual((self.board(OWNER, "8")["condition"], self.board(OWNER, "8")["note"]), ("broken", "no power"))
+        self.assertEqual(self.events("returned_unusable", "cancelled_by_club"),
+                         [("returned_unusable", "8", "Member 1", {"note": "no power"}),
+                          ("cancelled_by_club", "8", "Member 2", {"cause": "broken"}),
+                          ("cancelled_by_club", "8", "Member 4", {"cause": "broken"})])
+
+    def test_a_return_answers_both_questions(self):                                             # 14
+        held = self.borrow(1, "8", 0, 2)
+        for wrong in ({"cable": None}, {"usable": None}):
+            answer = self.ask(1, "web_equipment_return", expect=400, p_id=held, p_note="note",
+                              p_has_cable=wrong.get("cable", True), p_usable=wrong.get("usable", True))
+            self.assertEqual(answer["code"], "22023")
+        self.assertEqual(self.status(held), "picked_up")
+
+
+class ExtendTest(EquipmentTest):
+    def test_from_the_day_before_the_end_for_up_to_seven_days(self):                            # 17
+        held = self.borrow(1, "8", 0, 4)
+        self.go_to(2)
+        self.assertEqual(self.extend(1, held, 5), "too_early")
+        self.assertEqual(self.extend(1, held, 4), "unchanged")
+        self.go_to(3)
+        for ends in (12, 3, None, "infinity"):
+            with self.subTest(ends=ends):
+                self.assertEqual(self.extend(1, held, ends), "out_of_range")
+        self.assertEqual([self.extend(1, held, 11), self.extend(1, held, 11)], ["extended", "unchanged"])
+        self.assertEqual([(r["id"], r["starts_on"], r["ends_on"]) for r in self.mine(1)], [(held, day(0), day(11))])
+        self.assertEqual(self.extend(2, held, 12), "not_found")
+        self.assertEqual(self.try_to_reserve(2, "8", 11, 12), "overlap")
+
+    def test_twice_on_one_day_and_as_often_as_wanted(self):                                     # 17
+        held = self.borrow(1, "8", 0, 1)
+        for today, ends in ((1, 2), (1, 9), (9, 16), (15, 23)):
+            self.go_to(today)
+            self.assertEqual(self.extend(1, held, ends), "extended")
+        self.assertEqual([detail for *_, detail in self.events("extended")],
+                         [{"old_ends_on": day(old), "new_ends_on": day(new)} for old, new in ((1, 2), (2, 9), (9, 16), (16, 23))])
+
+    def test_not_into_the_reservation_of_the_next(self):                                        # 18
+        held = self.borrow(1, "8", 0, 2)
+        waiting = self.reserve(2, "8", 5, 6)
+        self.go_to(2)
+        self.assertEqual([self.extend(1, held, ends) for ends in (5, 8, 4)], ["overlap", "overlap", "extended"])
+        self.cancel(2, waiting)
+        self.go_to(4)
+        self.assertEqual(self.extend(1, held, 8), "extended")
+
+    def test_only_a_board_that_is_there_and_not_late(self):                                     # 18
+        waiting = self.reserve(1, "8", 1, 3)
+        self.assertEqual(self.extend(1, waiting, 4), "not_picked_up")
+        self.go_to(1)
+        self.pickup(1, waiting)
+        self.go_to(4)
+        self.assertEqual(self.extend(1, waiting, 5), "has_overdue")
+        self.give_back(1, waiting)
+        self.assertEqual(self.extend(1, waiting, 5), "not_picked_up")
+
+
+class LockerTest(EquipmentTest):
+    LOCKER = {"location": SHELF, "passcode": CODE}
+
+    def test_the_locker_is_shown_from_the_first_day_until_the_return(self):                     # 19
+        held = self.reserve(1, "8", 2, 4)
+        for today, shown in ((0, [None]), (1, [None]), (2, [self.LOCKER]), (3, [self.LOCKER]), (4, [])):
+            self.go_to(today)
+            self.assertEqual(self.lockers(1), shown, f"not picked up on day {today}")
+        self.go_to(3)
+        self.pickup(1, held)
+        for today in (3, 4, 5, 30):
+            self.go_to(today)
+            self.assertEqual(self.lockers(1), [self.LOCKER], f"picked up, day {today}")
+        self.give_back(1, held)
+        self.assertEqual(self.lockers(1), [])
+
+    def test_the_locker_is_not_shown_while_the_one_before_has_the_board(self):                  # 19
+        late = self.borrow(1, "8", 0, 1)
+        self.reserve(2, "8", 2, 5)
+        self.go_to(2)
+        self.assertEqual((self.lockers(1), self.lockers(2)), ([self.LOCKER], [None]))
+        self.give_back(1, late)
+        self.assertEqual((self.lockers(1), self.lockers(2)), ([], [self.LOCKER]))
+
+    def test_the_locker_is_not_shown_after_a_cancellation(self):                                # 19
+        held = self.reserve(1, "8", 0, 2)
+        self.assertEqual(self.lockers(1), [self.LOCKER])
+        self.cancel(1, held)
+        self.assertEqual(self.lockers(1), [])
