@@ -1,4 +1,5 @@
 """Helpers for tests that need the disposable stack dev/run.sh starts."""
+import contextlib
 import hashlib
 import json
 import math
@@ -119,6 +120,16 @@ def p95_ms(samples: list[float]) -> float:
     """Nearest-rank 95th percentile (ms) over a non-empty list of timings."""
     ordered = sorted(samples)
     return ordered[math.ceil(len(ordered) * 0.95) - 1]
+
+
+def overlap(url: str, calls: list[tuple[str, tuple]]) -> list:
+    """Run every (sql, parameters) in a transaction that stays open until all have answered. Returns their first values.
+
+    None sees what another wrote, whatever the timing. A call that waits for another's lock is an error.
+    """
+    with contextlib.ExitStack() as stack:
+        connections = [stack.enter_context(psycopg.connect(url, options="-c lock_timeout=5s")) for _ in calls]
+        return [conn.execute(*call).fetchone()[0] for conn, call in zip(connections, calls)]
 
 
 def without_locks(conn: psycopg.Connection, function: str) -> None:

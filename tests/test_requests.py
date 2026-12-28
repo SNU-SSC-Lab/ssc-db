@@ -5,7 +5,7 @@ import uuid
 import psycopg
 
 from ssc_db.migrate import migrate
-from stack import DatabaseTest, measure_db_call_ms, p95_ms, race, scratch_database, without_locks
+from stack import DatabaseTest, measure_db_call_ms, overlap, p95_ms, race, scratch_database, without_locks
 
 MCP_TOOLS = ("machine_status", "my_reservations", "reserve", "cancel_reservation",
              "notion_search", "github_repo", "slack_search")
@@ -122,7 +122,7 @@ class RequestsTest(DatabaseTest):
                          "values ('U0M01', 'm01@example.com', 'ssc01', 'test')")
             conn.execute(FILL.format("now()"), (99,))
             without_locks(conn, "ssc.ax_begin_request")
-        self.assertGreater(race(url, [(BEGIN, (uuid.uuid4(),)) for _ in range(20)]).count("ok"), 1)
+        self.assertEqual(overlap(url, [(BEGIN, (uuid.uuid4(),)) for _ in range(2)]), ["ok", "ok"])
 
     def test_p95_with_1000_requests_is_under_20_ms(self):                            # 08
         self.member(2)

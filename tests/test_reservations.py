@@ -8,7 +8,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from ssc_db.migrate import migrate
-from stack import (ALL, EDIT, TcadTest, digest, measure_db_call_ms, p95_ms, race, scratch_database, utc,
+from stack import (ALL, EDIT, TcadTest, digest, measure_db_call_ms, overlap, p95_ms, race, scratch_database, utc,
                    wait_for_lock, without_locks)
 
 RESERVE = ("select ssc.ax_reserve(%s, gen_random_uuid(), 'pc', now() + interval '1 day', now() + interval '2 days', %s)"
@@ -255,15 +255,13 @@ class ReservationsTest(TcadTest):
 
     # ---------------------------------------------------------------- at the same moment, and how fast
 
-    def book_together(self, url: str) -> list[str]:
-        return race(url, [(RESERVE, (f"ssc{number}", Jsonb(ALL))) for number in range(10, 34)])
-
     def test_one_of_24_who_reserve_at_once_gets_the_pc(self):
         for number in range(10, 34):
             self.member(number)
         for _ in range(5):
             self.owner.execute("truncate ssc.reservations cascade")
-            self.assertEqual(sorted(self.book_together(self.stack.owner_url)), ["booked"] + ["short"] * 23)
+            calls = [(RESERVE, (f"ssc{number}", Jsonb(ALL))) for number in range(10, 34)]
+            self.assertEqual(sorted(race(self.stack.owner_url, calls)), ["booked"] + ["short"] * 23)
 
     def test_three_of_six_who_extend_at_once_get_the_seats(self):
         for number in range(10, 16):
@@ -279,9 +277,10 @@ class ReservationsTest(TcadTest):
         migrate(url, log=lambda _line: None)
         with psycopg.connect(url, autocommit=True) as conn:
             conn.execute("insert into ssc.members (slack_user_id, email, linux_account, updated_by) "
-                         "select 'U0M' || n, 'm' || n || '@example.com', 'ssc' || n, 'test' from generate_series(10, 33) n")
+                         "select 'U0M' || n, 'm' || n || '@example.com', 'ssc' || n, 'test' from generate_series(10, 11) n")
             without_locks(conn, "ssc._reserve")
-        self.assertGreater(self.book_together(url).count("booked"), 1)
+        self.assertEqual(overlap(url, [(RESERVE, (f"ssc{number}", Jsonb(ALL))) for number in (10, 11)]),
+                         ["booked", "booked"])
 
     def test_a_member_deactivated_at_the_same_moment_keeps_no_reservation(self):
         self.member(9, role="owner")
