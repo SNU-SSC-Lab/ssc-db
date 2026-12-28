@@ -22,6 +22,7 @@ SOCKET=/run/postgresql
 SECRET_FILE=/etc/ssc-db/postgrest.env
 JWKS_FILE=/etc/ssc-db/jwt.jwks
 SITE_KEY_MAP=/etc/ssc-db/nginx-site-key.map
+FILES_KEY_MAP=/etc/ssc-db/nginx-files-key.map
 # This file exists while PostgREST still has to be restarted. It is written before a file that the
 # service uses changes, so a run that dies before the restart leaves the restart to the next run.
 RESTART_PENDING=/etc/ssc-db/restart-pending
@@ -38,6 +39,9 @@ BACKUP_SSHD_CONF=/etc/ssh/sshd_config.d/50-ssc-backup.conf
 AUTH_KEYS_DIR=/etc/ssh/authorized_keys
 BACKUP_SERVICE=ssc-db-backup.service
 BACKUP_TIMER=ssc-db-backup.timer
+FILES=/srv/ssc/files
+FILES_SERVICE=ssc-db-files.service
+FILES_TIMER=ssc-db-files.timer
 PYTHON=/usr/bin/python3.12
 UV=/usr/local/bin/uv
 POSTGREST=/usr/local/bin/postgrest
@@ -46,6 +50,7 @@ die() { printf 'install: %s\n' "$*" >&2; exit 1; }
 step() { printf '== %s\n' "$*"; }
 as_postgres() { runuser -u postgres -- "$@"; }
 sql() { as_postgres psql -X -q -At -v ON_ERROR_STOP=1 -d "$1" -c "$2"; }
+new_key() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 version_of() { "$1" --version 2>/dev/null | awk 'NR == 1 {print $2}'; }
 same_content() { [ -f "$2" ] && [ "$(sha256sum < "$1")" = "$(sha256sum < "$2")" ]; }
 fetch() { # fetch <url> <sha256> <file>
@@ -163,7 +168,7 @@ rm -f "$RESTART_PENDING"
 step "nginx reverse proxy"
 if [ ! -s "$SITE_KEY_MAP" ]; then
   touch "$NGINX_RELOAD_PENDING"
-  site_key=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  site_key=$(new_key)
   (
     umask 077
     cat > "$work/nginx-site-key.map" <<EOF
@@ -174,8 +179,21 @@ EOF
     install -m 0640 -o root -g nginx "$work/nginx-site-key.map" "$SITE_KEY_MAP"
   )
 fi
-chown root:nginx "$SITE_KEY_MAP"
-chmod 0640 "$SITE_KEY_MAP"
+if [ ! -s "$FILES_KEY_MAP" ]; then
+  touch "$NGINX_RELOAD_PENDING"
+  files_key=$(new_key)
+  (
+    umask 077
+    cat > "$work/nginx-files-key.map" <<EOF
+# The key that signs the addresses of the files. The site has the same one.
+# To rotate, remove this file, run install.sh and update the site. Addresses signed before stop working.
+default "$files_key";
+EOF
+    install -m 0640 -o root -g nginx "$work/nginx-files-key.map" "$FILES_KEY_MAP"
+  )
+fi
+chown root:nginx "$SITE_KEY_MAP" "$FILES_KEY_MAP"
+chmod 0640 "$SITE_KEY_MAP" "$FILES_KEY_MAP"
 
 nginx_main_updated=0
 nginx_site_updated=0
@@ -231,7 +249,7 @@ elif [ -e "$NGINX_RELOAD_PENDING" ]; then
 fi
 rm -f "$NGINX_RELOAD_PENDING"
 
-step "backup"
+step "backup and files of the records"
 id -u "$BACKUP_USER" >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin "$BACKUP_USER"
 install -d -m 0755 -o root -g root "$BACKUP_ROOT"
 install -d -m 0700 -o postgres -g postgres "$BACKUP_LOCAL" "$BACKUP_LOCAL/failed"
@@ -239,6 +257,17 @@ install -d -m 0700 -o postgres -g postgres "$BACKUP_LOCAL" "$BACKUP_LOCAL/failed
 install -d -m 0750 -o postgres -g "$BACKUP_USER" "$BACKUP_EXPORT"
 chown "postgres:$BACKUP_USER" "$BACKUP_EXPORT"
 chmod 2750 "$BACKUP_EXPORT"
+# files.py may run at this moment, so these two never lose their setgid bit. It gives the files their group.
+install -d -m 2750 -o postgres -g "$BACKUP_USER" "$BACKUP_EXPORT/files"
+install -d -m 0755 -o root -g root "$(dirname "$FILES")"
+install -d -m 2750 -o postgres -g nginx "$FILES"
+if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+  # Without this label nginx may not read under /srv. New files take the label of their folder.
+  command -v semanage >/dev/null || dnf -q -y install policycoreutils-python-utils
+  semanage fcontext --list --locallist | grep -F "$FILES(/.*)?" >/dev/null \
+    || semanage fcontext --add --type httpd_sys_content_t "$FILES(/.*)?"
+  restorecon -R "$FILES"
+fi
 install -d -m 0755 -o root -g root "$AUTH_KEYS_DIR"
 [ -d /etc/ssh/sshd_config.d ] || install -d -m 0700 -o root -g root /etc/ssh/sshd_config.d
 sshd_prev=""
@@ -292,19 +321,21 @@ if command -v sshd >/dev/null 2>&1; then
   fi
 fi
 backup_reload=0
-for unit in "$BACKUP_SERVICE" "$BACKUP_TIMER"; do
+for unit in "$BACKUP_SERVICE" "$BACKUP_TIMER" "$FILES_SERVICE" "$FILES_TIMER"; do
   if ! same_content "deploy/$unit" "/etc/systemd/system/$unit"; then
     install -m 0644 "deploy/$unit" "/etc/systemd/system/$unit"
     backup_reload=1
   fi
 done
 [ "$backup_reload" = 0 ] || systemctl daemon-reload
-if ! systemctl is-enabled -q "$BACKUP_TIMER" 2>/dev/null; then
-  systemctl enable -q "$BACKUP_TIMER"
-fi
-if ! systemctl is-active -q "$BACKUP_TIMER" 2>/dev/null; then
-  systemctl start "$BACKUP_TIMER"
-fi
+for timer in "$BACKUP_TIMER" "$FILES_TIMER"; do
+  if ! systemctl is-enabled -q "$timer" 2>/dev/null; then
+    systemctl enable -q "$timer"
+  fi
+  if ! systemctl is-active -q "$timer" 2>/dev/null; then
+    systemctl start "$timer"
+  fi
+done
 
 step "checks"
 .venv/bin/python deploy/verify.py --warn-stale-backup

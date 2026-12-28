@@ -3,7 +3,7 @@ import random
 
 from psycopg.types.json import Jsonb
 
-from records import MEMBER, RecordsTest, pdf, record, sha
+from records import MEMBER, OWNER, RecordsTest, pdf, record, sha
 from stack import digest, measure_db_call_ms, p95_ms
 
 ME = digest(str(MEMBER))
@@ -46,5 +46,11 @@ class RecordsPerformanceTest(RecordsTest):
         self.p95(200, "ax_read_record('ssc01', 'pc', %s)", lambda number: (number + 1,))
         self.p95(20, "ax_save_record('sessions', %s)", lambda number: (Jsonb(record(
             f"s{number}", body=self.bodies[number + 1], files=[pdf("slides", bytes=80 << 20)])),), result="updated")
+        # A record with 300 photos. Without its limit the site would give up after 10 s while the withdrawal goes on.
+        self.owner.execute("insert into ssc.files (sha256, bytes, media_type) select encode(sha256(n::text::bytea), 'hex'), 10, "
+                           "'image/webp' from generate_series(10001, 10300) n")
+        self.owner.execute("insert into ssc.record_files (record_id, position, key, name, sha256) select 5000, n, 'key-' || n, "
+                           "'name', encode(sha256(n::text::bytea), 'hex') from generate_series(10001, 10300) n")
+        self.p95(1000, "op_withdraw(%s, %s, null, null, 'x')", lambda _: (digest(str(OWNER)), 5000), result="withdrawn", times=1)
         self.p95(1000, "ax_save_file_part(%s, %s, 10, %s)",
                  lambda number: (sha("slides"), number + 1, random.randbytes(8 << 20)), times=9)

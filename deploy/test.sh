@@ -56,15 +56,19 @@ verify() { in_box "$SRC/.venv/bin/python" "$SRC/deploy/verify.py"; }
 # writes, and the list of applied migrations.
 fingerprint() {
   in_box bash -c "
-    systemctl show -p ActiveEnterTimestampMonotonic postgresql ssc-postgrest nginx ssc-db-backup.timer dnf-automatic.timer
+    systemctl show -p ActiveEnterTimestampMonotonic postgresql ssc-postgrest nginx ssc-db-backup.timer \
+      ssc-db-files.timer dnf-automatic.timer
     sha256sum /etc/ssc-db/postgrest.env /etc/ssc-db/jwt.jwks /etc/ssc-db/nginx-site-key.map \
+      /etc/ssc-db/nginx-files-key.map \
       /etc/systemd/system/ssc-postgrest.service \
       /etc/nginx/nginx.conf /etc/nginx/conf.d/ssc-db.conf \
       /etc/systemd/system/ssc-db-backup.service /etc/systemd/system/ssc-db-backup.timer \
+      /etc/systemd/system/ssc-db-files.service /etc/systemd/system/ssc-db-files.timer \
       /etc/ssh/sshd_config.d/50-ssc-backup.conf \
       /etc/dnf/automatic.conf \
       /usr/local/bin/postgrest /usr/local/bin/uv
-    stat -c '%a %U:%G' /var/backups/ssc-db /var/backups/ssc-db/local /var/backups/ssc-db/export
+    stat -c '%a %U:%G' /var/backups/ssc-db /var/backups/ssc-db/local /var/backups/ssc-db/export \
+      /var/backups/ssc-db/export/files /srv/ssc /srv/ssc/files
     runuser -u postgres -- psql -X -At -d ssc -c 'select * from ssc.schema_migrations order by 1'
   " | sha256sum
 }
@@ -108,10 +112,11 @@ git ls-files -z --cached --others --exclude-standard \
 step "first install"
 in_box bash "$SRC/deploy/install.sh"
 
-step "all services and the backup timer run now and are enabled for the next boot"
-[ "$(in_box systemctl is-active postgresql ssc-postgrest nginx ssc-db-backup.timer | tr '\n' ' ')" = "active active active active " ] || fail "a service or timer is not active"
-[ "$(in_box systemctl is-enabled postgresql ssc-postgrest nginx ssc-db-backup.timer | tr '\n' ' ')" = "enabled enabled enabled enabled " ] || fail "a service or timer is not enabled"
-verify_out=$(in_box systemd-analyze verify /etc/systemd/system/ssc-db-backup.service /etc/systemd/system/ssc-db-backup.timer 2>&1) || fail "systemd-analyze verify failed: $verify_out"
+step "all services and timers run now and are enabled for the next boot"
+units="postgresql ssc-postgrest nginx ssc-db-backup.timer ssc-db-files.timer"
+[ "$(in_box systemctl is-active $units | sort -u)" = active ] || fail "a service or timer is not active"
+[ "$(in_box systemctl is-enabled $units | sort -u)" = enabled ] || fail "a service or timer is not enabled"
+verify_out=$(in_box bash -c 'systemd-analyze verify /etc/systemd/system/ssc-db-{backup,files}.{service,timer}' 2>&1) || fail "systemd-analyze verify failed: $verify_out"
 [ -z "$verify_out" ] || fail "systemd-analyze verify warned: $verify_out"
 
 step "security updates install themselves, and nothing reboots the machine"
@@ -125,6 +130,19 @@ print(commands.upgrade_type, commands.download_updates, commands.apply_updates, 
 in_box systemctl disable -q --now dnf-automatic.timer
 ! verify >/dev/null || fail "verify.py passed although dnf-automatic.timer is off"
 in_box systemctl enable -q --now dnf-automatic.timer
+
+step "a machine whose files do not move by themselves fails verify.py"
+in_box systemctl stop ssc-db-files.timer
+! verify >/dev/null || fail "verify.py passed although ssc-db-files.timer is off"
+# From here on the timer never comes, because this test replaces the database and its settings all the time.
+# deploy/test-files.py lets it come.
+in_box bash -c '
+  mkdir /etc/systemd/system/ssc-db-files.timer.d
+  printf "[Timer]\nOnCalendar=\nOnCalendar=yearly\n" > /etc/systemd/system/ssc-db-files.timer.d/test.conf
+  systemctl daemon-reload
+  systemctl start ssc-db-files.timer
+'
+verify >/dev/null || fail "verify.py failed with ssc-db-files.timer on"
 
 step "the database is UTF8 although this image sets no locale"
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'show server_encoding')" = UTF8 ] || fail "the database is not UTF8"
@@ -143,11 +161,33 @@ leftovers=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
 [ "$before" = "$(fingerprint)" ] || fail "the self-test changed the installed machine"
 
 step "a run puts the secret files back to their strict permissions"
-in_box chmod 0644 /etc/ssc-db/postgrest.env /etc/ssc-db/jwt.jwks /etc/ssc-db/nginx-site-key.map
+in_box chmod 0644 /etc/ssc-db/postgrest.env /etc/ssc-db/jwt.jwks /etc/ssc-db/nginx-site-key.map /etc/ssc-db/nginx-files-key.map
+in_box chmod 0755 /srv/ssc/files /var/backups/ssc-db/export/files
 in_box bash "$SRC/deploy/install.sh" >/dev/null
 [ "$(in_box stat -c '%a %U:%G' /etc/ssc-db/postgrest.env)" = "600 root:root" ] || fail "others can read postgrest.env"
 [ "$(in_box stat -c '%a %U:%G' /etc/ssc-db/jwt.jwks)" = "640 root:ssc_rest" ] || fail "bad mode/owner on jwt.jwks"
 [ "$(in_box stat -c '%a %U:%G' /etc/ssc-db/nginx-site-key.map)" = "640 root:nginx" ] || fail "bad mode/owner on nginx-site-key.map"
+[ "$(in_box stat -c '%a %U:%G' /etc/ssc-db/nginx-files-key.map)" = "640 root:nginx" ] || fail "bad mode/owner on nginx-files-key.map"
+[ "$(in_box stat -c '%a %U:%G' /srv/ssc/files)" = "2750 postgres:nginx" ] || fail "bad mode/owner on /srv/ssc/files"
+[ "$(in_box stat -c '%a %U:%G' /var/backups/ssc-db/export/files)" = "2750 postgres:ssc-backup" ] || fail "bad mode/owner on export/files"
+
+step "where SELinux is on, the folder of the files gets the label that nginx may read"
+# SELinux is off in a container, so these stand-ins only show what the installer asks for, and that it asks once.
+docker exec -i "$BOX" bash -c 'mkdir /tmp/selinux && cd /tmp/selinux && cat > semanage && for tool in selinuxenabled getsebool restorecon; do cp semanage $tool; done && chmod +x *' <<'EOF'
+#!/bin/sh
+case "$(basename "$0") $*" in
+  "getsebool "*) echo "httpd_can_network_connect --> on" ;;
+  "semanage fcontext --list "*) cat /tmp/selinux/labels 2>/dev/null ;;
+  "semanage fcontext --add "*) shift 2; echo "$*" >> /tmp/selinux/labels ;;
+  "restorecon "*) echo "$*" >> /tmp/selinux/restored ;;
+esac
+EOF
+for _ in 1 2; do
+  in_box env PATH=/tmp/selinux:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin bash "$SRC/deploy/install.sh" >/dev/null
+done
+[ "$(in_box cat /tmp/selinux/labels)" = '--type httpd_sys_content_t /srv/ssc/files(/.*)?' ] || fail "wrong label for /srv/ssc/files"
+[ "$(in_box cat /tmp/selinux/restored | sort -u)" = '-R /srv/ssc/files' ] || fail "the label was not put on /srv/ssc/files"
+in_box rm -rf /tmp/selinux
 
 step "a run that dies before it restarts PostgREST leaves the restart to the next run"
 # A new secret takes effect only after a restart. The stand-in systemctl makes that restart fail.
@@ -998,12 +1038,13 @@ step "encrypted export logs skip when no cert is installed, rejects broken cert 
 [ "$(in_box stat -c '%a %U:%G' /var/backups/ssc-db/export)" = "2750 postgres:ssc-backup" ] || fail "bad mode/owner on /var/backups/ssc-db/export"
 [ "$(in_box stat -c '%a %U:%G' /etc/ssh/sshd_config.d)" = "700 root:root" ] || fail "bad mode/owner on /etc/ssh/sshd_config.d"
 if in_box bash -c 'id -nG postgres | tr " " "\n" | grep -qx ssc-backup'; then fail "postgres must not be in group ssc-backup"; fi
-[ -z "$(in_box ls -A /var/backups/ssc-db/export)" ] || fail "export/ is not empty without recipient cert"
+exported() { in_box find /var/backups/ssc-db/export -type f ! -path '*/files/removed'; }
+[ -z "$(exported)" ] || fail "export/ is not empty without recipient cert"
 nocert_out=$(in_box bash "$SRC/deploy/backup.sh" 2>&1) || fail "backup.sh failed without recipient cert: $nocert_out"
 printf '%s\n' "$nocert_out" | grep -q 'skipping encrypted export' || fail "backup.sh did not note skipped export: $nocert_out"
 in_box bash -c 'printf "not-a-cert\n" > /etc/ssc-db/backup-recipient.crt && chmod 0644 /etc/ssc-db/backup-recipient.crt'
 if in_box bash "$SRC/deploy/backup.sh" >/dev/null 2>&1; then fail "backup.sh accepted a broken recipient cert"; fi
-[ -z "$(in_box ls -A /var/backups/ssc-db/export)" ] || fail "broken cert left files or .tmp in export/"
+[ -z "$(exported)" ] || fail "broken cert left files or .tmp in export/"
 # Broken cert must not mask exit code 20 on privilege-only drift.
 in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc -c "grant execute on function ssc.web_logout(bytea) to public"
 set +e
@@ -1293,6 +1334,10 @@ EOF
   || fail "streaming restore did not preserve ssc_old_<ts>"
 verify >/dev/null || fail "verify.py failed after streaming restore"
 
+step "files of the records: the disk, the signed addresses, the backup and a restoration (deploy/test-files.py)"
+in_box "$SRC/.venv/bin/python" "$SRC/deploy/test-files.py" /tmp/cms-keys/backup.key /tmp/cms-keys/backup.crt \
+  || fail "deploy/test-files.py failed"
+
 # Clean up test keys, sshd, and ssc_old_* before push.sh/reboot steps.
 in_box bash -c '
   systemctl stop sshd >/dev/null 2>&1 || true
@@ -1330,13 +1375,12 @@ step "PostgREST answers again after PostgreSQL restarts"
 in_box systemctl restart postgresql
 wait_for 30 verify
 
-step "all services and the backup timer come back after a reboot"
+step "all services and timers come back after a reboot"
 docker restart "$BOX" >/dev/null
 wait_for 60 booted
 wait_for 30 verify
 verify
-[ "$(in_box systemctl is-active nginx)" = active ] || fail "nginx is not active after reboot"
-[ "$(in_box systemctl is-active ssc-db-backup.timer)" = active ] || fail "backup timer is not active after reboot"
+[ "$(in_box systemctl is-active $units | sort -u)" = active ] || fail "a service or timer is not active after reboot"
 
 step "none of the local ports answer from another machine (including port 80)"
 address=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$BOX")

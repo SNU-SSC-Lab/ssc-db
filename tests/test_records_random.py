@@ -156,9 +156,10 @@ class RandomRecordsTest(RecordsTest):
     def on_the_site(self, reader: int) -> dict[str, dict]:
         listed = {}
         for generation in (1, 2):
-            answer = self.ask("web_records", digest(str(reader)), generation)
-            self.assertEqual(answer["total"], len(answer["records"]))     # so few that one page is enough
-            listed |= {row["id"]: (row["title"], generation, row["files"]) for row in answer["records"]}
+            pages = [self.ask("web_records", digest(str(reader)), generation, None, None, page) for page in (1, 2)]
+            rows = [row for page in pages for row in page["records"]]
+            self.assertEqual(pages[0]["total"], len(rows))                # so few that two pages are enough
+            listed |= {row["id"]: (row["title"], generation, row["files"]) for row in rows}
         looks = self.each("ssc.web_record(%s, id)", digest(str(reader)))
         self.assertEqual({look["id"] for look in looks.values()}, set(listed))
         for look in looks.values():

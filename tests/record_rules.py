@@ -8,7 +8,8 @@ KINDS = {"n1": "notion", "n2": "notion", "c1": "slack", "c2": "slack", "i1": "im
 TEAMS = ("A", "B", "C")
 LINES = [f"line {number}" for number in range(6)]
 # The last three show one picture: twice with other metadata, and once as the view that somebody saved from the site.
-FILES = (pdf("one"), pdf("two"), pdf("three"), photo("party", "small"), photo("edited", "small"), photo("small", "tiny"))
+FILES = (*map(pdf, ("one", "two", "three", "four", "five", "six", "seven", "eight")),
+         photo("party", "small"), photo("edited", "small"), photo("small", "tiny"))
 PICTURE = {sha(seed) for seed in ("party", "edited", "small", "tiny")}
 PERSONAL = "someone@example.com"
 
@@ -68,7 +69,7 @@ class Rules:
 
     def content(self, source_id: str) -> tuple | None:
         given = self.records.get(source_id)
-        return given and (given["source"], given["title"], self.body(given), given["files"])
+        return given and (given["source"], given["title"], given["happened_on"], self.body(given), given["files"])
 
     # ---------------------------------------------------------------- writing
 
@@ -152,6 +153,11 @@ class Rules:
         else:
             self.withdrawn.add(name)
             self.forget(name)
+            shown_elsewhere = {file["sha256"] for other in self.records.values() for file in other["files"]}
+            for file in given["files"]:
+                same = PICTURE if file["sha256"] in PICTURE else {file["sha256"]}
+                if not same & shown_elsewhere:
+                    self.withdrawn |= same
         return "withdrawn"
 
     def end(self, team: str, ended_on: date | None, today: date) -> dict:
