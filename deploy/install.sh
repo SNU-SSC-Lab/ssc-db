@@ -197,7 +197,8 @@ if ! same_content "deploy/nginx-ssc-db.conf" "$NGINX_SITE_CONF"; then
   install -m 0644 -o root -g root "deploy/nginx-ssc-db.conf" "$NGINX_SITE_CONF"
   nginx_site_updated=1
 fi
-if ! nginx -t >/dev/null 2>&1; then
+if ! nginx_err=$(nginx -t 2>&1); then
+  printf '%s\n' "$nginx_err" >&2
   if [ "$nginx_main_updated" = 1 ] || [ "$nginx_site_updated" = 1 ]; then
     if [ "$nginx_main_updated" = 1 ]; then
       if [ -n "$nginx_main_prev" ]; then cp -p "$nginx_main_prev" "$NGINX_CONF"; else rm -f "$NGINX_CONF"; fi

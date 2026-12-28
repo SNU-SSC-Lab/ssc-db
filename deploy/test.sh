@@ -260,17 +260,18 @@ hdr = {"X-SSC-Site-Key": site_key}
 tok_seed = secrets.token_hex(32)
 arg = {"p_token_hash": "\\x" + tok_seed}
 
-# All 13 allowlisted web_*/op_* RPC paths pass nginx (not 404/405); ax_*/tcad_* are 404.
+# All 13 allowlisted web_*/op_* RPC paths reach PostgREST (empty args -> JSON PGRST202 from PostgREST);
+# ax_*/tcad_*/_* paths are rejected by nginx itself (404 HTML, never JSON from PostgREST).
 for fn in (
     "web_login", "web_session", "web_logout",
     "web_machines", "web_reserve", "web_change_end", "web_cancel", "web_free_seat",
     "op_members", "op_update_member", "op_cancel", "op_set_open", "op_set_resource",
 ):
-    st, _ = rpc(front, fn, web, {}, headers=hdr)
-    assert st not in (404, 405), f"allowlisted RPC {fn} blocked by nginx: {st}"
+    st, body = rpc(front, fn, web, {}, headers=hdr)
+    assert isinstance(body, dict) and body.get("code") == "PGRST202", f"allowlisted RPC {fn} did not reach PostgREST: {(st, body)}"
 for blocked in ("ax_members", "ax_reserve", "tcad_sync", "tcad_machines", "_session_member"):
-    st, _ = rpc(front, blocked, web, {}, headers=hdr)
-    assert st == 404, f"non-allowlisted RPC {blocked} was not 404: {st}"
+    st, body = rpc(front, blocked, web, {}, headers=hdr)
+    assert st == 404 and not isinstance(body, dict), f"non-allowlisted RPC {blocked} was not blocked by nginx: {(st, body)}"
 
 # POST /healthz -> 405.
 conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
