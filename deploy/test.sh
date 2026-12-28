@@ -1674,7 +1674,9 @@ boards("web_equipment_return", "returned", **first, p_has_cable=True, p_usable=T
 boards("web_equipment_cancel", "already_picked_up", **first)
 boards("op_equipment_reserve", "booked", tok_hash, **second, **days, p_member_id=member_id, p_item=2, p_reason="a second board")
 boards("op_equipment_resolve", "resolved", tok_hash, **second, p_action="cancel", p_has_cable=None, p_reason="not needed")
-boards("op_equipment_update_item", "updated", tok_hash, p_item=2, p_condition="broken", p_has_cable=True, p_note="no power", p_asset_code=None)
+seen = next(board["updated_at"] for board in boards("web_equipment", "ok", tok_hash, p_from=str(today), p_to=str(today))["items"] if board["id"] == 2)
+boards("op_equipment_update_item", "updated", tok_hash, p_item=2, p_condition="broken", p_has_cable=True, p_note="no power", p_asset_code=None,
+       p_updated_at=seen)
 PY
 if in_box bash -c 'grep -rqs synthetic-locker-code /var/log/nginx /var/lib/pgsql/data/log || journalctl --no-pager | grep -q synthetic-locker-code'; then
   fail "the code of the locker is in a log"
