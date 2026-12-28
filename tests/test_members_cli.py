@@ -131,6 +131,32 @@ class ListFormattingAndArgValidationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             members_lib.validate_actor("web:1")
 
+    def test_format_import_action_tags_inactive_members_only(self):
+        self.assertEqual(
+            members_lib.format_import_action(2, "create", [], {"role": "operator", "linux_account": "ssc01", "active": True}),
+            "line 2: create (role=operator, account=ssc01)",
+        )
+        self.assertEqual(
+            members_lib.format_import_action(3, "create", [], {"role": "member", "linux_account": None, "active": True}),
+            "line 3: create (role=member, account=-)",
+        )
+        self.assertEqual(
+            members_lib.format_import_action(4, "update", ["display_name"], {"active": True}),
+            "line 4: update (display_name)",
+        )
+        self.assertEqual(
+            members_lib.format_import_action(5, "unchanged", [], {"active": True}),
+            "line 5: unchanged",
+        )
+        self.assertEqual(
+            members_lib.format_import_action(6, "update", ["display_name", "role"], {"active": False}),
+            "line 6: update (display_name, role) (inactive)",
+        )
+        self.assertEqual(
+            members_lib.format_import_action(7, "unchanged", [], {"active": False}),
+            "line 7: unchanged (inactive)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

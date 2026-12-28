@@ -17,7 +17,6 @@ import random
 import statistics
 import sys
 import threading
-import time
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -26,7 +25,7 @@ from pathlib import Path
 import psycopg
 
 from ssc_db.rest import rpc, token
-from stack import assert_test_database, scratch_database, stack
+from stack import assert_test_database, measure_db_call_ms, p95_ms, scratch_database, stack
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "deploy"))
@@ -1071,28 +1070,69 @@ class ReservationContractTest(unittest.TestCase):
                 )
             conn.execute("analyze ssc.reservations, ssc.reservation_amounts")
 
-            # Warm up planner (5 calls) then measure 50 calls spanning all 250 overlapping reservations.
-            timings_ms: list[float] = []
+        # Warm up planner (5 calls) then measure 50 calls' server-side Execution Time inside PostgreSQL
+        # via EXPLAIN (ANALYZE, FORMAT JSON), excluding client/Docker TCP round-trip latency.
+        timings_ms: list[float] = []
+        s = now + timedelta(hours=1)
+        e = now + timedelta(days=14)
+        with psycopg.connect(self.stack.owner_url, autocommit=False) as conn:
             for i in range(55):
-                s = now + timedelta(hours=1)
-                e = now + timedelta(days=14)
-                t0 = time.perf_counter()
-                res = conn.execute(
-                    "select ssc.ax_reserve('ssc31', %s::uuid, 'pc', %s, %s, %s::jsonb)",
+                conn.execute("set local role ssc_ax")
+                elapsed = measure_db_call_ms(
+                    conn,
+                    "ssc.ax_reserve('ssc31', %s::uuid, 'pc', %s, %s, %s::jsonb)",
                     (str(uuid.uuid4()), s, e, '{"ram_gib": 36}'),
-                ).fetchone()[0]
-                elapsed = (time.perf_counter() - t0) * 1000.0
-                self.assertEqual(res["result"], "short")
+                    expected_result="short",
+                )
+                conn.commit()
                 if i >= 5:
                     timings_ms.append(elapsed)
 
-        timings_ms.sort()
-        p95 = timings_ms[int(len(timings_ms) * 0.95) - 1]
+        p95 = p95_ms(timings_ms)
         med = statistics.median(timings_ms)
         self.assertLessEqual(
             p95, 20.0,
-            f"reserve p95={p95:.2f}ms > 20ms (median={med:.2f}ms, max={timings_ms[-1]:.2f}ms)",
+            f"reserve DB p95={p95:.2f}ms > 20ms (median={med:.2f}ms, max={max(timings_ms):.2f}ms)",
         )
+
+        # Control: a genuinely slow copy (25 ms sleep inside the DB function) must exceed the 20 ms gate.
+        with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+            src = conn.execute(
+                "select pg_get_functiondef('ssc.ax_reserve(text, uuid, text, timestamptz, timestamptz, jsonb)'::regprocedure)"
+            ).fetchone()[0]
+        self.assertIn("\nbegin\n", src)
+        slow_src = src.replace("ssc.ax_reserve(", "ssc.ax_reserve_slow_test(", 1).replace(
+            "\nbegin\n", "\nbegin\n  perform pg_catalog.pg_sleep(0.025);\n", 1
+        )
+        self.assertIn("pg_sleep(0.025)", slow_src)
+        try:
+            with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+                conn.execute(slow_src)
+                conn.execute(
+                    "grant execute on function ssc.ax_reserve_slow_test(text, uuid, text, timestamptz, timestamptz, jsonb) to ssc_ax"
+                )
+            slow_ms: list[float] = []
+            with psycopg.connect(self.stack.owner_url, autocommit=False) as conn:
+                for _ in range(5):
+                    conn.execute("set local role ssc_ax")
+                    slow_ms.append(
+                        measure_db_call_ms(
+                            conn,
+                            "ssc.ax_reserve_slow_test('ssc31', %s::uuid, 'pc', %s, %s, %s::jsonb)",
+                            (str(uuid.uuid4()), s, e, '{"ram_gib": 36}'),
+                            expected_result="short",
+                        )
+                    )
+                    conn.commit()
+            self.assertGreater(
+                p95_ms(slow_ms), 20.0,
+                f"expected slowed copy to fail > 20ms gate, got p95={p95_ms(slow_ms):.2f}ms",
+            )
+        finally:
+            with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+                conn.execute(
+                    "drop function if exists ssc.ax_reserve_slow_test(text, uuid, text, timestamptz, timestamptz, jsonb)"
+                )
 
     def test_order_state_monotonic_closes_at_immutable_and_closed_stays_closed(self):
         """Finding 4 & 3: order state moves strictly forward, closes_at fills once, terminal orders never reopen."""

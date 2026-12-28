@@ -90,7 +90,7 @@
 | --- | --- | --- | --- |
 | 01 | 며칠짜리 예약을 섞은 무작위 요청 1,500건(예약·연장·취소 포함) | 느린 슬롯별 기준 구현과 1,500건 모두 일치 | `tests/test_reservations.py` (`test_random_1500_matches_slot_reference`) |
 | 02 | 24개 동시 연결이 1자리 자원(`swb`)을 5회 반복 예약 | 매 회 정확히 1건만 `booked`, 나머지 23건은 `short`. 행 잠금을 뺀 복사본에서는 초과 예약 발생 | `tests/test_reservations.py` (`test_concurrent_24_threads_book_single_seat`, `test_removing_machine_lock_allows_overbooking`) |
-| 03 | 예약 250건이 들어 있는 상태에서 `web_reserve` 50회 측정 | p95 <= 20 ms | `tests/test_reservations.py` (`test_reserve_p95_under_20ms_with_250_live_reservations`) |
+| 03 | 예약 250건이 들어 있는 상태에서 `ax_reserve`(공통 `_reserve`·`_shortage` 경로) 50회 DB 실행 시간(`EXPLAIN ANALYZE`) 측정 및 지연 주입 대조군 | DB 실행 p95 <= 20 ms (25 ms 지연 복사본은 20 ms 초과 실패) | `tests/test_reservations.py` (`test_reserve_p95_under_20ms_with_250_live_reservations`) |
 | 04 | `web_*`, `op_*`, `ax_*`, `tcad_*` 정상·오류·멱등성·권한·마스킹 경로 | 명세의 모든 `result`와 `42501`·이름 마스킹이 일치 | `tests/test_reservations.py` |
 | 05 | 역할 간 교차 호출 및 11개 표 직접 조회 | 모두 `403`(`42501`), 접두사 계약 일치 | `tests/test_contract.py` |
 | 06 | PostgREST에 `ssc_tcad` JWT로 호출 | `403` | `deploy/verify.py`, `deploy/test.sh` |

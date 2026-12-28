@@ -47,4 +47,4 @@
 | 05 | 99회 사용 상태에서 20개 동시 `ssc_ax` 연결이 `ax_begin_request` 호출 | 매 회 정확히 1건 `ok`·19건 `rate_limited`; `FOR UPDATE`를 뺀 복사본에서는 초과 통과 | `tests/test_requests.py` |
 | 06 | 91일 지난 행 150건 + 89일 지난 행 5건 상태에서 `ax_begin_request` 2회 호출 | 1회차에 100건, 2회차에 50건 삭제, 89일 행 5건 유지 | `tests/test_requests.py` |
 | 07 | PostgREST(`ssc_web`, `ssc_tcad`)로 호출 및 세 표 직접 조회 | 모두 `403`(`42501`) | `tests/test_contract.py`, `tests/test_requests.py` |
-| 08 | `requests` 1,000행 상태에서 `ax_begin_request`·`ax_finish_request` 50회 측정 | p95 <= 20 ms | `tests/test_requests.py` |
+| 08 | `requests` 1,000행 상태에서 `ax_begin_request`·`ax_finish_request` 50회 DB 실행 시간(`EXPLAIN ANALYZE`) 측정 및 지연 주입 대조군 | DB 실행 p95 <= 20 ms (25 ms 지연 복사본은 20 ms 초과 실패) | `tests/test_requests.py` |

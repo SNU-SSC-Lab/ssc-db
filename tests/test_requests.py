@@ -1,9 +1,7 @@
 """Contract, concurrency, KST-midnight, pruning, and performance tests for migration 0004 (SPEC-0003)."""
 import concurrent.futures
-import json
 import statistics
 import threading
-import time
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -11,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 import psycopg
 
 from ssc_db.rest import rpc, token
-from stack import assert_test_database, stack
+from stack import assert_test_database, measure_db_call_ms, p95_ms, stack
 
 KST = timezone(timedelta(hours=9))
 
@@ -393,40 +391,104 @@ class RequestsAndLimitsTest(unittest.TestCase):
                         for i in range(1000)
                     ],
                 )
+            conn.execute("analyze ssc.requests")
 
+        # Warm up planner (5 calls) then measure 50 calls' server-side Execution Time inside PostgreSQL
+        # via EXPLAIN (ANALYZE, FORMAT JSON), excluding client/Docker TCP round-trip latency.
         begin_ms: list[float] = []
         finish_ms: list[float] = []
         with psycopg.connect(self.stack.owner_url, autocommit=False) as conn:
-            for _ in range(50):
+            for i in range(55):
                 rid = str(uuid.uuid4())
-                t0 = time.perf_counter()
                 conn.execute("set local role ssc_ax")
-                r1 = conn.execute(
-                    "select ssc.ax_begin_request(%s::uuid, 'mcp', 'notion_search', null, 'ssc01')",
+                b_ms = measure_db_call_ms(
+                    conn,
+                    "ssc.ax_begin_request(%s::uuid, 'mcp', 'notion_search', null, 'ssc01')",
                     (rid,),
-                ).fetchone()[0]
+                    expected_result="ok",
+                )
                 conn.commit()
-                begin_ms.append((time.perf_counter() - t0) * 1000.0)
-                self.assertEqual(r1["result"], "ok")
 
-                t1 = time.perf_counter()
                 conn.execute("set local role ssc_ax")
-                r2 = conn.execute(
-                    "select ssc.ax_finish_request(%s::uuid, 'ok')",
+                f_ms = measure_db_call_ms(
+                    conn,
+                    "ssc.ax_finish_request(%s::uuid, 'ok')",
                     (rid,),
-                ).fetchone()[0]
+                    expected_result="ok",
+                )
                 conn.commit()
-                finish_ms.append((time.perf_counter() - t1) * 1000.0)
-                self.assertEqual(r2["result"], "ok")
+                if i >= 5:
+                    begin_ms.append(b_ms)
+                    finish_ms.append(f_ms)
 
-        begin_ms.sort()
-        finish_ms.sort()
-        p95_begin = begin_ms[int(len(begin_ms) * 0.95) - 1]
-        p95_finish = finish_ms[int(len(finish_ms) * 0.95) - 1]
-        self.assertLessEqual(p95_begin, 20.0, f"ax_begin_request p95={p95_begin:.2f}ms > 20ms")
-        self.assertLessEqual(p95_finish, 20.0, f"ax_finish_request p95={p95_finish:.2f}ms > 20ms")
-        # Sanity: also check median is printed cleanly when debugging.
-        _ = (statistics.median(begin_ms), statistics.median(finish_ms), json.dumps({"p95_begin": p95_begin}))
+            # Verify the EXPLAIN ANALYZE calls actually persisted and completed all 55 rows.
+            done_rows = conn.execute(
+                "select count(*) from ssc.requests "
+                "where member_id = %s and outcome = 'ok' and finished_at is not null",
+                (mid1,),
+            ).fetchone()[0]
+            conn.commit()
+        self.assertEqual(done_rows, 55)
+
+        p95_begin = p95_ms(begin_ms)
+        p95_finish = p95_ms(finish_ms)
+        self.assertLessEqual(
+            p95_begin, 20.0,
+            f"ax_begin_request DB p95={p95_begin:.2f}ms > 20ms (median={statistics.median(begin_ms):.2f}ms, max={max(begin_ms):.2f}ms)",
+        )
+        self.assertLessEqual(
+            p95_finish, 20.0,
+            f"ax_finish_request DB p95={p95_finish:.2f}ms > 20ms (median={statistics.median(finish_ms):.2f}ms, max={max(finish_ms):.2f}ms)",
+        )
+
+        # Control 1: expected_result mismatch must fail loudly rather than measuring a rejected/no-op call.
+        with psycopg.connect(self.stack.owner_url, autocommit=False) as conn:
+            conn.execute("set local role ssc_ax")
+            with self.assertRaises(psycopg.errors.DivisionByZero):
+                measure_db_call_ms(
+                    conn,
+                    "ssc.ax_begin_request(%s::uuid, 'mcp', 'notion_search', null, 'ssc01')",
+                    (str(uuid.uuid4()),),
+                    expected_result="rate_limited",
+                )
+            conn.rollback()
+
+        # Control 2: a genuinely slow copy (25 ms sleep inside the DB function) must exceed the 20 ms gate.
+        with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+            src = conn.execute(
+                "select pg_get_functiondef('ssc.ax_begin_request(uuid, text, text, text, text)'::regprocedure)"
+            ).fetchone()[0]
+        self.assertIn("\nbegin\n", src)
+        slow_src = src.replace("ssc.ax_begin_request(", "ssc.ax_begin_request_slow_test(", 1).replace(
+            "\nbegin\n", "\nbegin\n  perform pg_catalog.pg_sleep(0.025);\n", 1
+        )
+        self.assertIn("pg_sleep(0.025)", slow_src)
+        try:
+            with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+                conn.execute(slow_src)
+                conn.execute(
+                    "grant execute on function ssc.ax_begin_request_slow_test(uuid, text, text, text, text) to ssc_ax"
+                )
+            slow_ms: list[float] = []
+            with psycopg.connect(self.stack.owner_url, autocommit=False) as conn:
+                for _ in range(5):
+                    conn.execute("set local role ssc_ax")
+                    slow_ms.append(
+                        measure_db_call_ms(
+                            conn,
+                            "ssc.ax_begin_request_slow_test(%s::uuid, 'mcp', 'notion_search', null, 'ssc01')",
+                            (str(uuid.uuid4()),),
+                            expected_result="ok",
+                        )
+                    )
+                    conn.commit()
+            self.assertGreater(
+                p95_ms(slow_ms), 20.0,
+                f"expected slowed copy to fail > 20ms gate, got p95={p95_ms(slow_ms):.2f}ms",
+            )
+        finally:
+            with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+                conn.execute("drop function if exists ssc.ax_begin_request_slow_test(uuid, text, text, text, text)")
 
 
 if __name__ == "__main__":

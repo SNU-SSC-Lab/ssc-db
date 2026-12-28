@@ -1658,6 +1658,19 @@ in_box env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" set U0MEM01 --activ
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select coalesce(linux_account, 'NULL') from ssc.members where slack_user_id = 'U0MEM01'")" = NULL ] \
   || fail "members.sh set --account none did not clear linux_account"
 
+# Re-importing a TSV containing an inactive member tags their line with (inactive) for both unchanged and update.
+inactive_plan=$(printf '%s' "$roster_tsv" | docker exec -i "$BOX" env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" import --plan) \
+  || fail "members.sh import --plan with inactive member failed"
+printf '%s\n' "$inactive_plan" | grep -qx 'line 2: unchanged' \
+  || fail "active member line unexpectedly tagged inactive: $inactive_plan"
+printf '%s\n' "$inactive_plan" | grep -qx 'line 3: unchanged (inactive)' \
+  || fail "inactive unchanged member line missing (inactive): $inactive_plan"
+inactive_upd_tsv=$(printf 'slack_user_id\temail\tdisplay_name\tlinux_account\trole\nU0BOOT01\tboot.op@example.com\tBoot Operator\tssc01\toperator\nU0MEM01\tmem.one@example.com\tMember One Renamed\t\t\n')
+inactive_upd=$(printf '%s' "$inactive_upd_tsv" | docker exec -i "$BOX" env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" import --plan) \
+  || fail "members.sh import --plan update with inactive member failed"
+printf '%s\n' "$inactive_upd" | grep -qx 'line 3: update (display_name) (inactive)' \
+  || fail "inactive updated member line missing (inactive): $inactive_upd"
+
 # 5. restore.sh --replace preserves ssc_ax_app, ssc_tcad_app, TLS 1.3 remote access, and nginx.
 run_backup_service
 dep1b_dump=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | sort | tail -n 1')
