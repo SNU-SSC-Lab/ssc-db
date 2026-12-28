@@ -8,7 +8,7 @@ from ssc_db.migrate import migrate
 from stack import DatabaseTest, measure_db_call_ms, overlap, p95_ms, race, scratch_database, without_locks
 
 MCP_TOOLS = ("machine_status", "my_reservations", "reserve", "cancel_reservation",
-             "notion_search", "github_repo", "slack_search")
+             "notion_search", "github_repo", "slack_search", "records_search", "record_read")
 SEOUL_MIDNIGHT = "date_trunc('day', now(), 'Asia/Seoul')"
 # As many finished requests of member 1 as the first parameter says, all begun at the moment in braces.
 FILL = ("insert into ssc.requests (id, member_id, channel, tool, started_at, outcome) "

@@ -13,7 +13,7 @@
 ## 규칙
 
 1. **한도는 묶음 단위다.** `request_limits`가 묶음별 하루 한도를 갖고, `tools`가 각 도구를 묶음에 연결한다.
-   - `mcp` 묶음(하루 100회): `machine_status`, `my_reservations`, `reserve`, `cancel_reservation`, `notion_search`, `github_repo`, `slack_search` 일곱 도구가 부원 한 명의 하루 100회를 함께 쓴다.
+   - `mcp` 묶음(하루 100회): `machine_status`, `my_reservations`, `reserve`, `cancel_reservation`, `notion_search`, `github_repo`, `slack_search`, `records_search`, `record_read` 아홉 도구가 부원 한 명의 하루 100회를 함께 쓴다.
    - `ask` 묶음(하루 10회): `ask_bot`이 따로 하루 10회를 쓴다.
    - 별도 `enabled` 열은 두지 않는다. 묶음을 끄려면 `daily_limit`을 `0`으로 둔다.
 2. **하루의 경계는 한국 시각(`Asia/Seoul`) 자정**이다. 쓴 횟수는 별도 카운터 표를 두지 않고 `ssc.requests`의 당일 행을 센다.
@@ -42,7 +42,7 @@
 
 | ID | Given / When | Then |
 | --- | --- | --- |
-| 01 | 부원이 MCP 도구 일곱 개에 모두 100번 요청하고 한 번 더 요청한다. 이어서 `ask_bot`에 10번 요청하고 한 번 더 요청한다 | 100번과 10번은 `ok`이고, 101번째와 11번째는 `rate_limited`다 |
+| 01 | 부원이 MCP 도구 아홉 개에 모두 100번 요청하고 한 번 더 요청한다. 이어서 `ask_bot`에 10번 요청하고 한 번 더 요청한다 | 100번과 10번은 `ok`이고, 101번째와 11번째는 `rate_limited`다 |
 | 02 | 한국 시각 23:59:59까지 100번 요청한 부원이 다음 날 00:00:00에 요청한다 | `ok`(`used`가 1) |
 | 03 | `daily_limit`이 0인 묶음의 도구를 요청한다 | 첫 요청부터 `rate_limited`이고 행이 생기지 않는다 |
 | 04 | 같은 `p_id`를 도는 중에, 끝난 뒤에, 한도에 닿은 뒤에 다시 보낸다. 다른 부원, 채널, 도구로도 보낸다 | 같은 요청은 언제나 `repeat`이고 다른 요청은 `id_taken`이다 |
