@@ -20,11 +20,16 @@ REST_ROLE=ssc_rest
 PGDATA=/var/lib/pgsql/data
 SOCKET=/run/postgresql
 SECRET_FILE=/etc/ssc-db/postgrest.env
+JWKS_FILE=/etc/ssc-db/jwt.jwks
+SITE_KEY_MAP=/etc/ssc-db/nginx-site-key.map
 # This file exists while PostgREST still has to be restarted. It is written before a file that the
 # service uses changes, so a run that dies before the restart leaves the restart to the next run.
 RESTART_PENDING=/etc/ssc-db/restart-pending
+NGINX_RELOAD_PENDING=/etc/ssc-db/nginx-reload-pending
 SSHD_RELOAD_PENDING=/etc/ssc-db/sshd-reload-pending
 UNIT=ssc-postgrest.service
+NGINX_CONF=/etc/nginx/nginx.conf
+NGINX_SITE_CONF=/etc/nginx/conf.d/ssc-db.conf
 BACKUP_ROOT=/var/backups/ssc-db
 BACKUP_LOCAL=$BACKUP_ROOT/local
 BACKUP_EXPORT=$BACKUP_ROOT/export
@@ -62,6 +67,7 @@ if ! command -v postgresql-setup >/dev/null; then
 fi
 [ -x "$PYTHON" ] || packages+=("$PYTHON")
 for tool in curl tar xz openssl; do command -v "$tool" >/dev/null || packages+=("$tool"); done
+command -v nginx >/dev/null || packages+=(nginx)
 [ "${#packages[@]}" -eq 0 ] || dnf -q -y install "${packages[@]}"
 installed=$(postgres --version | awk '{print $NF}')
 [ "${installed%%.*}" = "$POSTGRES_MAJOR" ] || die "PostgreSQL $installed is installed; the tests cover version $POSTGRES_MAJOR"
@@ -115,11 +121,19 @@ if [ "$(version_of "$POSTGREST")" != "$POSTGREST_VERSION" ]; then
   install -m 0755 "$work/postgrest" "$POSTGREST"
 fi
 
-step "JWT secret"
-if [ ! -s "$SECRET_FILE" ]; then
+step "JWT JWKS"
+jwks_status=$("$ROOT/.venv/bin/python" "$ROOT/deploy/jwt_lib.py" init-or-migrate \
+  --jwks "$JWKS_FILE" --env-file "$SECRET_FILE" --group "$REST_ROLE")
+if [ "$jwks_status" != unchanged ]; then
   touch "$RESTART_PENDING"
-  # Made on this machine and never shown. The site needs the same value to sign its requests.
-  (umask 077; printf 'PGRST_JWT_SECRET=%s\n' "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$SECRET_FILE")
+fi
+chown "root:$REST_ROLE" "$JWKS_FILE"
+chmod 0640 "$JWKS_FILE"
+
+printf 'PGRST_JWT_SECRET=@%s\n' "$JWKS_FILE" > "$work/postgrest.env"
+if ! same_content "$work/postgrest.env" "$SECRET_FILE"; then
+  touch "$RESTART_PENDING"
+  (umask 077; install -m 0600 -o root -g root "$work/postgrest.env" "$SECRET_FILE")
 fi
 chown root:root "$SECRET_FILE"
 chmod 0600 "$SECRET_FILE"
@@ -140,6 +154,76 @@ else
   systemctl reload "$UNIT"
 fi
 rm -f "$RESTART_PENDING"
+
+step "nginx reverse proxy"
+if [ ! -s "$SITE_KEY_MAP" ]; then
+  touch "$NGINX_RELOAD_PENDING"
+  site_key=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  (
+    umask 077
+    cat > "$work/nginx-site-key.map" <<EOF
+# Site boundary key(s) checked by nginx before limit_req.
+# To rotate without downtime, add a second line, reload nginx, update the site, then remove the old line.
+"$site_key" 1;
+EOF
+    install -m 0640 -o root -g nginx "$work/nginx-site-key.map" "$SITE_KEY_MAP"
+  )
+fi
+chown root:nginx "$SITE_KEY_MAP"
+chmod 0640 "$SITE_KEY_MAP"
+
+nginx_main_updated=0
+nginx_site_updated=0
+nginx_main_prev=""
+nginx_site_prev=""
+nginx_reload_was_pending=0
+[ -e "$NGINX_RELOAD_PENDING" ] && nginx_reload_was_pending=1
+
+if ! same_content "deploy/nginx.conf" "$NGINX_CONF"; then
+  if [ -f "$NGINX_CONF" ]; then
+    nginx_main_prev="$work/nginx.conf.prev"
+    cp -p "$NGINX_CONF" "$nginx_main_prev"
+  fi
+  touch "$NGINX_RELOAD_PENDING"
+  install -m 0644 -o root -g root "deploy/nginx.conf" "$NGINX_CONF"
+  nginx_main_updated=1
+fi
+if ! same_content "deploy/nginx-ssc-db.conf" "$NGINX_SITE_CONF"; then
+  if [ -f "$NGINX_SITE_CONF" ]; then
+    nginx_site_prev="$work/ssc-db.conf.prev"
+    cp -p "$NGINX_SITE_CONF" "$nginx_site_prev"
+  fi
+  touch "$NGINX_RELOAD_PENDING"
+  install -m 0644 -o root -g root "deploy/nginx-ssc-db.conf" "$NGINX_SITE_CONF"
+  nginx_site_updated=1
+fi
+if ! nginx -t >/dev/null 2>&1; then
+  if [ "$nginx_main_updated" = 1 ] || [ "$nginx_site_updated" = 1 ]; then
+    if [ "$nginx_main_updated" = 1 ]; then
+      if [ -n "$nginx_main_prev" ]; then cp -p "$nginx_main_prev" "$NGINX_CONF"; else rm -f "$NGINX_CONF"; fi
+    fi
+    if [ "$nginx_site_updated" = 1 ]; then
+      if [ -n "$nginx_site_prev" ]; then cp -p "$nginx_site_prev" "$NGINX_SITE_CONF"; else rm -f "$NGINX_SITE_CONF"; fi
+    fi
+    [ "$nginx_reload_was_pending" = 1 ] || rm -f "$NGINX_RELOAD_PENDING"
+    die "nginx -t failed after updating nginx config; reverted config"
+  fi
+  die "nginx -t failed (existing nginx config invalid)"
+fi
+if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+  if command -v getsebool >/dev/null 2>&1 && command -v setsebool >/dev/null 2>&1; then
+    if ! getsebool httpd_can_network_connect 2>/dev/null | grep -q -- '--> on$'; then
+      setsebool -P httpd_can_network_connect 1
+    fi
+  fi
+fi
+systemctl enable -q nginx
+if ! systemctl is-active -q nginx; then
+  systemctl start nginx
+elif [ -e "$NGINX_RELOAD_PENDING" ]; then
+  systemctl reload nginx
+fi
+rm -f "$NGINX_RELOAD_PENDING"
 
 step "backup"
 id -u "$BACKUP_USER" >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin "$BACKUP_USER"

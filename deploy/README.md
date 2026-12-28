@@ -1,6 +1,6 @@
 # DB 기계에 설치하기
 
-`deploy/install.sh`는 DB 기계 한 대에 PostgreSQL 16과 PostgREST를 설치하고, 이 체크아웃의 migration을 적용한다. Rocky Linux 9와 10에서 시험한다.
+`deploy/install.sh`는 DB 기계 한 대에 PostgreSQL 16, 강화된 PostgREST, `nginx` 리버스 프록시(`127.0.0.1:8080`)를 설치하고, 이 체크아웃의 migration을 적용한다. Rocky Linux 9와 10에서 시험한다.
 
 ## 설치한다
 
@@ -37,9 +37,10 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 | --- | --- |
 | PostgreSQL 16 | 배포판 패키지. 클러스터는 `/var/lib/pgsql/data`, 인코딩은 UTF8, 로케일은 `C.UTF-8` |
 | DB `ssc` | migration은 `postgres` 시스템 사용자가 Unix 소켓으로 적용한다 |
-| PostgREST | `/usr/local/bin/postgrest`, 서비스 `ssc-postgrest`, `127.0.0.1:3000` |
-| 로그인 역할 `ssc_rest` | 같은 이름의 시스템 사용자가 Unix 소켓으로 접속한다. `ssc_web`과 `web_anon`만 될 수 있다 |
-| JWT 비밀키 | `/etc/ssc-db/postgrest.env`. root만 읽는다. 실행할 때마다 권한을 다시 맞춘다. 이 기계에서 만들고 화면에 찍지 않는다 |
+| PostgREST | `/usr/local/bin/postgrest`, 서비스 `ssc-postgrest`, `127.0.0.1:3000` (`PGRST_OPENAPI_MODE=disabled`, 관리 포트 `127.0.0.1:3001/ready`, `MAX_ROWS=500`) |
+| 로그인 역할 `ssc_rest` | 같은 이름의 시스템 사용자가 Unix 소켓으로 접속한다. `ssc_web`과 `web_anon`만 될 수 있다 (`ssc_ax`·`ssc_tcad` 불가) |
+| JWT 대칭 JWKS | `/etc/ssc-db/jwt.jwks` (`0640 root:ssc_rest`), `/etc/ssc-db/postgrest.env` (`0600 root:root`, `PGRST_JWT_SECRET=@/etc/ssc-db/jwt.jwks`). 기존 평문 비밀키가 있으면 `k1`으로 무손실 변환한다. `deploy/rotate-jwt.sh`로 `SIGUSR2` 무중단 교체한다 |
+| `nginx` 리버스 프록시 | `/etc/nginx/nginx.conf`(기본 80번 포트 블록 없음, `worker_processes 2`), `/etc/nginx/conf.d/ssc-db.conf`(`127.0.0.1:8080`). 허용된 `web_*`·`op_*` 13개 RPC(`POST` 전용), `limit_req` 앞의 `X-SSC-Site-Key` 선검사(`/etc/ssc-db/nginx-site-key.map` `0640 root:nginx`), `Bearer` 형식 검사, 16 KiB 상한, RPC·`/healthz` 분리 `limit_req`, 비밀 미기록 접근 로그 |
 | uv | `/usr/local/bin/uv`. 가상환경 `.venv`는 체크아웃 안에 생긴다 |
 | 로컬 백업 | `/var/backups/ssc-db/local` (`0700 postgres:postgres`). 매일 03:00 KST(`ssc-db-backup.timer`)에 덤프·행 수·권한 복구 대조 후 최근 14개 유지 |
 | 암호화 반출 | `/var/backups/ssc-db/export` (`2750 postgres:ssc-backup` setgid, 파일 `0640`). `/etc/ssc-db/backup-recipient.crt`가 있으면 인증 암호문(`.dump.cms`)과 `.sha256`을 14개 유지 |
@@ -48,8 +49,21 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 PostgREST와 uv의 버전과 체크섬은 `install.sh` 맨 위에 있다. `tests/test_deploy_pins.py`가 개발 스택(`dev/run.sh`)과 같은 버전인지 확인한다.
 
 - DB 비밀번호가 없다. 접속은 모두 Unix 소켓의 peer 인증이다.
-- 5432와 3000은 기계 밖에서 닿지 않는다.
-- PostgREST는 `ssc_ax`가 될 수 없다. ax-server는 PostgreSQL 연결로 자기 함수를 부른다 ([ADR-0001](../ADR/0001-sql-functions-are-the-contract.md)).
+- 80, 3000, 3001, 5432, 8080 모두 기계 밖에서 닿지 않는다.
+- PostgREST는 `ssc_ax`와 `ssc_tcad`가 될 수 없다 ([ADR-0001](../ADR/0001-sql-functions-are-the-contract.md)).
+
+## JWT 비밀키 무중단 교체 (`deploy/rotate-jwt.sh`)
+
+```bash
+# 현재 활성 kid 확인 (비밀 값은 출력하지 않음)
+sudo bash /opt/ssc-db/deploy/rotate-jwt.sh show-kids
+
+# 새 키 추가 후 SIGUSR2로 무중단 반영 (기존 키와 새 키 동시 허용)
+sudo bash /opt/ssc-db/deploy/rotate-jwt.sh add --out-key-file /root/new-jwt.b64
+
+# 사이트 환경변수 교체 뒤 예전 키 제거 (SIGUSR2)
+sudo bash /opt/ssc-db/deploy/rotate-jwt.sh prune --keep k2
+```
 
 ## 백업과 복구 대조
 
