@@ -83,7 +83,7 @@
 - `*_take_over`는 새 예약이 그대로 들어가면 `booked`이고 앞 예약을 건드리지 않는다. 들어가지 않을 때만 이어받기를 연다. 새 예약의 끝이 `closes_at`보다 늦지 않으면 `bad_time`이다.
 - 예약 하나는 `id`, `starts_at`, `ends_at`, `bundle`, `amounts`다. `my_reservations`에는 `machine`이 더 있다. `machines[].reservations`에는 `mine`, `name`, `can_take_over`, `takeover_closes_at`이 더 있다. `can_take_over`는 `*_take_over`가 묻는 것과 같은 함수의 답이다.
 - 기계 하나는 `id`, `name`, `open`, `closed_reason`, `resources`(`name`, `capacity`, `per_reservation`), `bundles`(`name`, `amounts`), `state`, `reservations`다.
-- `state`는 가장 새 표본이고 없으면 `null`이다. `sampled_at`, `cpu_percent`, `ram_used_gib`, `ram_total_gib`, `seats`가 있다. 자리 하나는 `resource`, `holder`(`me` 또는 `other`), `holder_name`, `linux_account`, `idle_minutes`다. `linux_account`는 운영자에게만 오고 다른 부원에게는 `null`이다.
+- `state`는 가장 새 표본이고 없으면 `null`이다. `sampled_at`, `cpu_percent`, `ram_used_gib`, `ram_total_gib`, `seats`가 있다. 자리 하나는 `resource`, `holder`(`me` 또는 `other`), `holder_name`, `linux_account`, `can_stop`, `idle_minutes`다. `can_stop`은 보는 사람이 운영자이고 그 계정에 진행 중인 예약이 없으면 참이다. 화면은 이 값으로만 계산을 끊는 단추를 보인다. `linux_account`는 운영자에게만 오고 다른 부원에게는 `null`이다.
 
 ### 운영자의 함수
 

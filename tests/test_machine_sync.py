@@ -55,6 +55,15 @@ class SampleTest(TcadTest):
         self.assertEqual(seats(9), [("swb", "other", "Member 1", "ssc01", 120),
                                     ("sde", "other", "ssc-admin", "ssc-admin", 0)])
 
+    def test_the_page_says_whose_calculation_an_owner_can_stop(self):
+        for number, role in ((1, "member"), (2, "member"), (9, "owner")):
+            self.member(number, role=role)
+        self.reserve(1, 0, 2)
+        self.sync(seats=[{"resource": "swb", "linux_account": account, "last_used_at": self.at(0)}
+                         for account in ("ssc01", "ssc02")])
+        for viewer, expected in ((9, [False, True]), (2, [False, False])):
+            self.assertEqual([seat["can_stop"] for seat in self.page(viewer)["state"]["seats"]], expected)
+
     def test_a_malformed_sample_is_refused(self):
         seat = {"resource": "swb", "linux_account": "ssc01", "last_used_at": self.at(0)}
         no_zone = "2026-12-28T05:20:00"
