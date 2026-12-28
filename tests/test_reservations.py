@@ -243,6 +243,24 @@ class ReservationsTest(TcadTest):
             self.assertEqual(self.call("ax_machines", p_linux_account="ssc01", p_from=wrong[0], p_to=wrong[1]),
                              {"result": "bad_time"})
 
+    def test_what_begins_or_ends_soon(self):                                                    # 16
+        soon = self.reserve(1, 0.25, 5, ram(8))
+        ending = self.reserve(2, 1, 1.5, ram(1))
+        self.reserve(3, 2, 4, ram(1))
+        cancelled = self.reserve(3, 1.25, 1.75, ram(1))
+        self.call("ax_cancel", p_linux_account="ssc03", p_id=cancelled)
+        def upcoming(minutes):
+            answer = self.call("ax_upcoming_reservations", p_minutes=minutes)
+            return [entry["id"] for entry in answer["reservations"]]
+        self.assertEqual(upcoming(14), [])
+        self.assertEqual(upcoming(15), [soon])
+        self.assertEqual(upcoming(90), [soon, ending])
+        entry = self.call("ax_upcoming_reservations", p_minutes=15)["reservations"][0]
+        self.assertEqual({key: entry[key] for key in ("id", "slack_user_id")}, {"id": soon, "slack_user_id": "U0M01"})
+        self.assertEqual(set(entry), {"id", "machine", "slack_user_id", "starts_at", "ends_at"})
+        for minutes in (None, 0, 1441):
+            self.assertEqual(self.call("ax_upcoming_reservations", expect=400, p_minutes=minutes)["code"], "22023")
+
     def test_the_events_can_be_read_piece_by_piece(self):
         held = self.reserve(1, 1, 2)
         self.cancel(1, held)

@@ -182,14 +182,20 @@ def file_checks(files_key: str):
             yield what, status(address(file.name)), passing
 
 
+UPDATE_SETTINGS = Path("/etc/dnf/automatic.conf")
+
+
 def timer_is_on(timer: str) -> bool:
     return all(subprocess.run(["systemctl", state, "-q", timer], check=False).returncode == 0
                for state in ("is-enabled", "is-active"))
 
 
 def updates_install_themselves() -> bool:
-    wanted = (DEPLOY_DIR / "dnf-automatic.conf").read_bytes()
-    return Path("/etc/dnf/automatic.conf").read_bytes() == wanted and timer_is_on("dnf-automatic.timer")
+    return (
+        UPDATE_SETTINGS.exists()
+        and UPDATE_SETTINGS.read_bytes() == (DEPLOY_DIR / "dnf-automatic.conf").read_bytes()
+        and timer_is_on("dnf-automatic.timer")
+    )
 
 
 def failed_services() -> list[str]:

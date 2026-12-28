@@ -3,11 +3,19 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "deploy"))
 
 import entrance_lib  # noqa: E402
+import verify  # noqa: E402
+
+
+class VerifyTest(unittest.TestCase):
+    def test_a_machine_without_the_update_settings_is_not_an_error(self):
+        with mock.patch.object(verify, "UPDATE_SETTINGS", ROOT / "no such file"):
+            self.assertIs(verify.updates_install_themselves(), False)
 
 
 class IpValidationTest(unittest.TestCase):

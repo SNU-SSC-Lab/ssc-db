@@ -14,7 +14,7 @@ CONTRACT = {
     "ssc_ax": {
         "ax_register_member", "ax_set_active", "ax_members",
         "ax_machines", "ax_reserve", "ax_change_end", "ax_cancel", "ax_take_over",
-        "ax_my_reservations", "ax_reservation_events", "ax_begin_request", "ax_finish_request",
+        "ax_my_reservations", "ax_reservation_events", "ax_upcoming_reservations", "ax_begin_request", "ax_finish_request",
         "ax_open_source", "ax_save_record", "ax_save_file_part", "ax_close_source", "ax_drop_source",
         "ax_find_records", "ax_read_record"},
     "ssc_tcad": {
