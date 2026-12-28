@@ -611,7 +611,38 @@ in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py
 verify >/dev/null || fail "verify.py failed after restore.sh --replace"
 in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "follow-up install.sh failed after restore"
 
-# Older dump (0001-only, owned 0600 root:root in /root, no sibling .sha256/.counts): announces skipped checks and upgrades to 0002 before swap.
+# Older dump (0002-only, with sibling .counts and .sha256): restore-check.sh must pass (no false exit 20
+# from missing 0003 role ssc_tcad), and restore.sh --replace must upgrade it through 0003 cleanly.
+in_box runuser -u postgres -- bash -c "
+  set -euo pipefail
+  createdb --encoding=UTF8 --locale=C.UTF-8 --template=template0 ssc_older_0002
+  psql -X -q -v ON_ERROR_STOP=1 -d ssc_older_0002 -c 'create schema if not exists ssc; create table ssc.schema_migrations (name text primary key, applied_at timestamptz not null default now()); revoke all on ssc.schema_migrations from public;'
+  psql -X -q -v ON_ERROR_STOP=1 -d ssc_older_0002 -f '$SRC/migrations/0001_members.sql'
+  psql -X -q -v ON_ERROR_STOP=1 -d ssc_older_0002 -f '$SRC/migrations/0002_no_default_function_execute.sql'
+  psql -X -q -v ON_ERROR_STOP=1 -d ssc_older_0002 -c \"insert into ssc.schema_migrations (name) values ('0001_members.sql'), ('0002_no_default_function_execute.sql')\"
+  psql -X -q -v ON_ERROR_STOP=1 -d ssc_older_0002 -c \"select ssc.ax_register_member('U0OLD02', 'old02@example.com', 'Old Two', 'test')\" >/dev/null
+  rm -rf /tmp/older-0002 && mkdir -m 0700 /tmp/older-0002
+  '$SRC/.venv/bin/python' '$SRC/deploy/backup_lib.py' snapshot-dump \
+    --database ssc_older_0002 --socket /run/postgresql \
+    --dump /tmp/older-0002/ssc-db-20261227T030000Z.dump \
+    --manifest /tmp/older-0002/ssc-db-20261227T030000Z.counts >/dev/null
+  (cd /tmp/older-0002 && sha256sum ssc-db-20261227T030000Z.dump > ssc-db-20261227T030000Z.sha256)
+  dropdb --force ssc_older_0002
+"
+in_box bash "$SRC/deploy/restore-check.sh" /tmp/older-0002/ssc-db-20261227T030000Z.dump >/dev/null \
+  || fail "restore-check.sh failed on 0002-only dump"
+in_box bash "$SRC/deploy/restore.sh" /tmp/older-0002/ssc-db-20261227T030000Z.dump --replace >/dev/null \
+  || fail "restore.sh failed on 0002-only dump"
+in_box rm -rf /tmp/older-0002
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 1 ] || fail "0002 dump member count mismatch"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.schema_migrations where name = '0003_machine_reservations.sql'")" = 1 ] \
+  || fail "0002 dump did not apply pending migration 0003"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.resources where machine_id = 'pc'")" = 7 ] \
+  || fail "0002 dump upgrade did not seed pc resources"
+in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py" verify-privileges --database ssc >/dev/null \
+  || fail "upgraded 0002 dump failed privilege invariants"
+
+# Older dump (0001-only, owned 0600 root:root in /root, no sibling .sha256/.counts): announces skipped checks and upgrades through 0003 before swap.
 in_box runuser -u postgres -- bash -c "
   set -euo pipefail
   createdb --encoding=UTF8 --locale=C.UTF-8 --template=template0 ssc_older_src
@@ -630,6 +661,8 @@ in_box rm -f /root/older-0001.dump
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.members')" = 1 ] || fail "older dump member count mismatch"
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.schema_migrations where name = '0002_no_default_function_execute.sql'")" = 1 ] \
   || fail "older dump did not apply pending migration 0002"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.schema_migrations where name = '0003_machine_reservations.sql'")" = 1 ] \
+  || fail "older dump did not apply pending migration 0003"
 in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py" verify-privileges --database ssc >/dev/null \
   || fail "upgraded older dump failed privilege invariants"
 leftover_stage=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
