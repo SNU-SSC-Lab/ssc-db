@@ -1,6 +1,6 @@
 # DB 기계에 설치하기
 
-`deploy/install.sh`는 DB 기계 한 대에 PostgreSQL 16, 강화된 PostgREST, `nginx` 리버스 프록시(`127.0.0.1:8080`)를 설치하고, 이 체크아웃의 migration과 함수를 적용한다. Rocky Linux 9와 10에서 시험한다.
+`deploy/install.sh`는 DB 기계 한 대에 PostgreSQL 16, 강화된 PostgREST, `nginx` 리버스 프록시(`127.0.0.1:8080`)를 설치하고, 이 체크아웃의 migration과 함수를 적용한다. 활동 기록의 파일을 디스크에 두고 서명한 주소로 준다. Rocky Linux 9와 10에서 시험한다.
 
 ## 설치한다
 
@@ -22,7 +22,8 @@ bash deploy/push.sh <ssh host> <commit>   # 다른 커밋을 보낸다
 ## 확인한다
 
 ```bash
-# 설치된 PostgREST와 nginx에 읽기 요청을 보내고 백업 신선도(48시간)와 sshd의 설정을 확인한다
+# 설치된 PostgREST와 nginx에 읽기 요청을 보내고 백업 신선도(48시간), sshd의 설정, 파일의 주소와 타이머를 확인한다
+# 파일이 하나라도 있으면 nginx가 그 파일을 읽는지도 본다. SELinux가 막으면 여기서 드러난다
 sudo /opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy/verify.py
 
 # 이 기계의 PostgreSQL과 PostgREST로 전체 테스트를 돌린다
@@ -42,9 +43,11 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 | JWT 대칭 JWKS | `/etc/ssc-db/jwt.jwks` (`0640 root:ssc_rest`), `/etc/ssc-db/postgrest.env` (`0600 root:root`, `PGRST_JWT_SECRET=@/etc/ssc-db/jwt.jwks`). 기존 평문 비밀키가 있으면 `k1`으로 무손실 변환한다. `deploy/rotate-jwt.sh`로 `SIGUSR2` 무중단 교체한다 |
 | `nginx` 리버스 프록시 | `/etc/nginx/nginx.conf`(기본 80번 포트 블록 없음, `worker_processes 2`), `/etc/nginx/conf.d/ssc-db.conf`(`127.0.0.1:8080`). `ssc_db/contract.py`에 있는 `ssc_web`의 함수만 허용(`POST` 전용), `limit_req` 앞의 `X-SSC-Site-Key` 선검사(`/etc/ssc-db/nginx-site-key.map` `0640 root:nginx`), `Bearer` 형식 검사, 16 KiB 상한, RPC·`/healthz` 분리 `limit_req`, 비밀 미기록 접근 로그 |
 | uv | `/usr/local/bin/uv`. 가상환경 `.venv`는 체크아웃 안에 생긴다 |
+| 활동 기록의 파일 | `/srv/ssc/files` (`2750 postgres:nginx`). 부원에게 여는 파일은 `0640`, 사진의 원본은 `0600`이라 nginx도 읽지 못한다. `ssc-db-files.timer`가 10분마다 `deploy/files.py run`을 돌린다 |
+| 파일 주소의 서명 열쇠 | `/etc/ssc-db/nginx-files-key.map` (`0640 root:nginx`). 사이트가 같은 열쇠를 갖는다 |
 | 자동 보안 업데이트 | `/etc/dnf/automatic.conf`와 `dnf-automatic.timer`. 매일 아침 6시와 7시 사이에 보안 업데이트를 넣는다. PostgreSQL도 포함한다. 기계를 재부팅하지는 않는다 |
 | 로컬 백업 | `/var/backups/ssc-db/local` (`0700 postgres:postgres`). 매일 03:00 KST(`ssc-db-backup.timer`)에 덤프·행 수·권한 복구 대조 후 최근 14개 유지 |
-| 암호화 반출 | `/var/backups/ssc-db/export` (`2750 postgres:ssc-backup` setgid, 파일 `0640`). `/etc/ssc-db/backup-recipient.crt`가 있으면 인증 암호문(`.dump.cms`)과 `.sha256`을 14개 유지 |
+| 암호화 반출 | `/var/backups/ssc-db/export` (`2750 postgres:ssc-backup` setgid, 파일 `0640`). `/etc/ssc-db/backup-recipient.crt`가 있으면 인증 암호문(`.dump.cms`)과 `.sha256`을 14개 유지. 활동 기록의 파일은 `export/files/`에 암호문 하나씩(`<해시>.cms`, `<해시>.cms.sha256`)과 나간 파일의 목록 `removed` |
 | 반출 전용 계정 | 시스템 사용자 `ssc-backup` (`/sbin/nologin`)과 `/etc/ssh/sshd_config.d/50-ssc-backup.conf` (`ChrootDirectory /var/backups/ssc-db`, `ForceCommand internal-sftp -R`, 공개키 `/etc/ssh/authorized_keys/ssc-backup`) |
 
 PostgREST와 uv의 버전과 체크섬은 `install.sh` 맨 위에 있다. `tests/test_deploy_pins.py`가 개발 스택(`dev/run.sh`)과 같은 버전인지 확인한다.
@@ -105,13 +108,35 @@ sudo -u postgres psql -d ssc -c "insert into ssc.generations (number, started_on
 sudo -u postgres psql -d ssc -c "update ssc.generations set started_on = '2027-03-02' where number = 3"
 ```
 
+## 활동 기록의 파일
+
+파일이 디스크에 놓이고 지워지는 규칙, 주소에 서명하는 방법, `removed`의 모양은 [SPEC-0004](../SPEC/0004-records.md)에 있다. 사람이 할 일은 아래뿐이다.
+
+```bash
+# 10분을 기다리지 않고 지금 돌린다. 실패하면 이유를 본다
+sudo systemctl start ssc-db-files.service
+sudo journalctl -u ssc-db-files.service -n 20
+```
+
+| 실패의 말 | 할 일 |
+| --- | --- |
+| `came with another content and is wanted again` | 없다. 다음 밤에 다시 온다. 밤마다 나오면 보내는 쪽의 잘못이다 |
+| `file(s) wait in the database: 20 GB stay free` | 디스크를 늘리거나 비운다. 파일은 DB에서 기다린다 |
+| `is not on the disk`, `is damaged` | 백업에서 그 파일을 가져와 `files.py restore`를 돌린다. 아래 "파일을 복구한다"와 같다 |
+| `the database does not know it` | 옛 덤프로 돌아간 뒤에 나온다. `files.py restore`를 돌린다 |
+
+- **사이트에 서명 열쇠를 준다.** `/etc/ssc-db/nginx-files-key.map`의 64자를 사이트의 환경변수로 옮긴다. 열쇠를 바꾸려면 이 파일을 지우고 `install.sh`를 돌린 뒤 사이트를 고친다. 그사이에는 파일이 열리지 않는다. 전에 만든 주소도 열리지 않는다.
+- **SELinux가 켜져 있으면** `install.sh`가 `/srv/ssc/files`에 `httpd_sys_content_t` 라벨을 붙인다. 라벨이 없으면 nginx가 `/srv` 아래를 읽지 못한다. 라벨을 적는 명령 `semanage`가 없으면 패키지 `policycoreutils-python-utils`를 설치한다.
+- 백업의 인증서를 바꿔도 이미 만든 암호문은 그대로다. 옛 개인키를 함께 보관한다. 새 인증서로 모두 다시 만들려면 `export/files/`의 `.cms`와 `.cms.sha256`을 지운다.
+
 ## 백업과 복구 대조
 
-`ssc-db-backup.timer` (`Persistent=true`)가 매일 03:00 KST(+ 최대 10분 무작위 지연)에 `ssc-db-backup.service` (`TimeoutStartSec=10min`)를 실행한다. 서비스는 `postgres` 사용자로 `deploy/backup.sh`를 돌려 `pg_export_snapshot()`과 `pg_dump --format=custom --lock-wait-timeout=10s --snapshot=...`으로 한 시점의 `.dump`, 표별 행 수·migration·`DEPLOYED_COMMIT` 목록(`.counts`), 체크섬(`.sha256`)을 숨겨진 스테이징 디렉터리에 기록한다. 이어서 `deploy/restore-check.sh`가 `flock`으로 직렬화한 임시 DB에 복구해 행 수·migration·스키마 권한·표 권한 0건·RLS(정책 0건)·함수 권한·`ALTER DEFAULT PRIVILEGES`를 대조한 뒤에만 `/var/backups/ssc-db/local/`로 옮긴다.
+`ssc-db-backup.timer` (`Persistent=true`)가 매일 03:00 KST(+ 최대 10분 무작위 지연)에 `ssc-db-backup.service` (`TimeoutStartSec=30min`)를 실행한다. 서비스는 `postgres` 사용자로 `deploy/backup.sh`를 돌린다. 먼저 `deploy/files.py run --compare`가 활동 기록의 파일을 정리하고 모두 다시 읽어 DB의 목록과 견준다. 20분이 지나면 멈춘다. 이것이 실패해도 덤프는 만들고, 서비스는 실패로 끝난다. 그다음 `pg_export_snapshot()`과 `pg_dump --format=custom --lock-wait-timeout=10s --snapshot=...`으로 한 시점의 `.dump`, 표별 행 수·migration·`DEPLOYED_COMMIT` 목록(`.counts`), 체크섬(`.sha256`)을 숨겨진 스테이징 디렉터리에 기록한다. 이어서 `deploy/restore-check.sh`가 `flock`으로 직렬화한 임시 DB에 복구해 행 수·migration·스키마 권한·표 권한 0건·RLS(정책 0건)·함수 권한·`ALTER DEFAULT PRIVILEGES`를 대조한 뒤에만 `/var/backups/ssc-db/local/`로 옮긴다.
 
 - 내용·체크섬·행 수·migration 검사 실패 또는 복구 중단(종료 코드 1) 시 미검증 덤프 묶음을 `/var/backups/ssc-db/local/failed/`로 격리하고 이전 정상 덤프를 건드리지 않는다(`failed/`는 손상뿐 아니라 중간에 끊긴 검사 결과도 포함한다).
 - 내용 검사는 통과했으나 권한 불변식만 실패하면(종료 코드 20) 데이터 보존을 위해 덤프를 `local/`에 남기고 이전 덤프 정리를 건너뛴 채 실패로 끝난다.
 - 모두 통과하면 방금 쓴 파일을 제외한 오래된 덤프를 정리해 최근 14개를 남긴다.
+- `ssc-db-backup.service`나 `ssc-db-files.service`의 마지막 실행이 실패했으면 `deploy/verify.py`가 알린다.
 - `deploy/verify.py`는 기존 백업 묶음이 48시간 넘게 갱신되지 않았거나 미래 시각으로 찍혀 있으면 실패로 알린다(`--require-backup`은 덤프 부재도 실패 처리, `install.sh`가 부르는 `--warn-stale-backup`은 배포를 막지 않도록 경고만 출력).
 
 ```bash
@@ -168,6 +193,34 @@ SQL
 sudo systemctl start ssc-postgrest
 ```
 
+### 파일을 복구한다
+
+`restore.sh`는 DB만 되돌린다. 파일은 그 뒤에 `files.py restore`가 맞춘다. DB가 쓰는 파일 가운데 없거나 상한 것을 폴더에서 채우고, 덤프 뒤에 내리거나 뺀 파일은 돌려놓지 않는다. 암호문은 다시 만든다. 새 기계라면 사이트와 ax-server를 붙이기 전에 한다.
+
+```bash
+# 1. 개인키가 있는 관리자 기계에서 푼다. files/는 백업의 export/files/다. 이름은 해시만 남긴다
+umask 077; mkdir plain
+for file in files/*.cms; do
+  openssl cms -decrypt -binary -inform DER -recip backup-recipient.crt -inkey backup-recipient.key \
+    -in "$file" -out "plain/$(basename "$file" .cms)"
+done
+cp files/removed plain/    # 가장 새것. 이것이 없으면 files.py가 거절한다
+
+# 2. DB 기계로 보내고, postgres만 읽게 한다
+tar -c plain | ssh <ssh host> "sudo tar -x --no-same-owner -C /var/lib/pgsql && sudo chown -R postgres: /var/lib/pgsql/plain"
+
+# 3. 맞춘다. 끝에 모든 파일을 견준다
+ssh <ssh host> "sudo -u postgres /opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy/files.py restore /var/lib/pgsql/plain"
+
+# 4. 두 기계에서 평문 폴더를 지운다
+ssh <ssh host> "sudo rm -rf /var/lib/pgsql/plain"; rm -rf plain
+```
+
+- 같은 기계에서 덤프로만 돌아갔고 디스크의 파일이 멀쩡하면 폴더 대신 `/var/backups/ssc-db/export/files`를 준다. 채울 파일은 없지만 목록 `removed`가 그 안에 있다.
+- 폴더에도 디스크에도 없는 파일은 이름을 말하고 실패로 끝난다. 그 파일은 다시 `wanted`가 되고, Notion이나 Slack에 남아 있으면 ax-server가 다시 보낸다.
+- 틀린 덤프로 복구했으면 맞는 덤프로 `restore.sh`를 다시 돌리고 이 명령도 다시 돌린다.
+- **덤프 뒤에 내린 기록과 줄은 다시 보인다.** 파일만 `removed`에 남는다. 그 기록과 줄은 owner가 사이트에서 다시 내린다.
+
 ## 이 스크립트가 하지 않는 것
 
 - 가상머신 밖 보관처(외장 디스크 등)의 자동 수집 타이머는 이 저장소 밖에서 운영한다.
@@ -183,4 +236,4 @@ bash deploy/test.sh                                    # Rocky 10
 bash deploy/test.sh rockylinux/rockylinux:9-ubi-init   # Rocky 9
 ```
 
-systemd가 도는 컨테이너에서 설치, 두 번째 실행, `selftest.sh`, 재시작 전에 끊긴 설치, `push.sh`(설치 스크립트가 없는 커밋, 끊긴 전송, 정상 전송), 재부팅, 다른 기계에서의 포트 확인을 차례로 한다. 컨테이너 안에서는 SELinux가 꺼져 있다. 그래서 실제 기계에서는 위의 두 확인을 따로 돌린다.
+systemd가 도는 컨테이너에서 설치, 두 번째 실행, `selftest.sh`, 재시작 전에 끊긴 설치, `push.sh`(설치 스크립트가 없는 커밋, 끊긴 전송, 정상 전송), 재부팅, 다른 기계에서의 포트 확인을 차례로 한다. 활동 기록의 파일은 `deploy/test-files.py`가 컨테이너 안에서 시험한다. 컨테이너 안에서는 SELinux가 꺼져 있다. 그래서 실제 기계에서는 위의 두 확인을 따로 돌린다.

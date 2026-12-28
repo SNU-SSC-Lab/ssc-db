@@ -78,6 +78,7 @@ class FilesTest(RecordsTest):
         self.machine = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.files, self.export = self.machine / "files", self.machine / "export" / "files"
         self.empty_disk()
+        self.began = self.today()
         self.environment = {
             **os.environ, "DATABASE_URL": self.stack.owner_url, "SSC_DB_FILES_DIR": str(self.files),
             "SSC_DB_BACKUP_EXPORT_DIR": str(self.export.parent), "SSC_DB_BACKUP_RECIPIENT_CERT": self.certificate,
@@ -176,10 +177,13 @@ class FilesTest(RecordsTest):
         return found
 
     def removed(self) -> dict[str, str]:
-        """Why each file left, by its hash. All of them left today."""
+        """Why each file left, by its hash. All of them left since the test began."""
         lines = [line.split(" ") for line in (self.export / "removed").read_text().splitlines()]
-        self.assertLessEqual({date for _, date, _ in lines}, {str(self.one("select (now() at time zone 'UTC')::date"))})
+        self.assertLessEqual({date for _, date, _ in lines}, {self.began, self.today()})
         return {sha256: why for sha256, _, why in lines}
+
+    def today(self) -> str:
+        return str(self.one("select (now() at time zone 'UTC')::date"))
 
     def known(self) -> dict[str, tuple[bool, bool]]:
         """Of each file that the database knows, whether it is on the disk and whether it was withdrawn."""
@@ -321,6 +325,8 @@ class RunTest(FilesTest):
         self.assertEqual((self.on_disk(), self.exported()), ({"slides": "640"}, {"slides"}))
         self.assertEqual(self.removed(), {sha(seed): "unused" for seed in ("party", "feast", "small")})
         self.assertEqual(set(self.known()), {sha("slides")})
+        only_the_hash = record("u", files=[file("feast", bytes=None, media_type=None)])
+        self.assertEqual(self.save("sessions", only_the_hash)["result"], "bad_request", "ax-server must open again")
         self.send(record("s", files=both[:1]))
         self.run_files()
         self.assertEqual((set(self.on_disk()), self.exported()), ({"party", "small", "slides"},) * 2)

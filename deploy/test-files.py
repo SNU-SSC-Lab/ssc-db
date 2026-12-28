@@ -1,6 +1,7 @@
 """Check the files of the records where deploy/install.sh ran: the services, the addresses that nginx takes, the backup
 and a restoration. deploy/test.sh runs it as root in its container, which has sshd and the certificate of a backup by
 then. It writes records and replaces the database, so it refuses a machine that is no container.
+The numbers beside the checks are acceptance rows of SPEC-0004.
 
     /opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy/test-files.py <key of the backup> <its certificate>
 """
@@ -170,7 +171,7 @@ def check_the_timer() -> None:
         shell("systemctl", "daemon-reload")
 
 
-def check_the_addresses() -> None:
+def check_the_addresses() -> None:                                                          # 42
     step("only a signed address opens a file, for its time, its name and its type")
     good = address(SLIDES, name=KOREAN)
     bare = good.split("?")[0]
@@ -203,7 +204,7 @@ def signed_as_it_is(content: bytes, name: str) -> str:
     return f"{path}?name={name}&type=application/pdf&expires={expires}&signature={signature}"
 
 
-def check_what_a_browser_does() -> None:
+def check_what_a_browser_does() -> None:                                                    # 42
     step("a browser opens a PDF and a WebP, saves the rest, and keeps the Korean name")
     for name, content, media_type, shown_as in (
             (KOREAN, SLIDES, "application/pdf", ("inline", "application/pdf")),
@@ -225,7 +226,7 @@ def check_what_a_browser_does() -> None:
     check("the original", status(address(PHOTO, name="party.jpg", media_type="image/jpeg")), 403)
 
 
-def check_the_limits() -> None:
+def check_the_limits() -> None:                                                             # 43
     step("neither wrong nor right addresses use up the limit of the functions")
     kid, secret = jwt_lib.primary_signing_key(jwt_lib.parse_jwks_text(verify.JWKS_FILE.read_text()))
     headers = {"Content_Type": "application/json", "Authorization": f"Bearer {token('ssc_web', secret, kid=kid)}",
@@ -266,7 +267,7 @@ def check_the_limits() -> None:
         check(f"{private} in the logs", lines, [])
 
 
-def check_the_backup(key: str, certificate: str, plain: Path) -> None:
+def check_the_backup(key: str, certificate: str, plain: Path) -> None:                      # 44
     step("ssc-backup takes the ciphertexts and changes nothing")
     with tempfile.TemporaryDirectory() as work:
         shell("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f"{work}/key")
@@ -295,7 +296,7 @@ def dumps() -> set[Path]:
     return set(DUMPS.glob("ssc-db-*.dump"))
 
 
-def check_a_backup_with_a_damaged_file() -> Path:
+def check_a_backup_with_a_damaged_file() -> Path:                                           # 44
     step("a damaged file makes the backup fail, and the dump is there all the same")
     path = DISK / sha(PAGE)[:2] / sha(PAGE)
     before = dumps()
@@ -315,7 +316,7 @@ def check_a_backup_with_a_damaged_file() -> Path:
     return dump
 
 
-def check_a_restoration(dump: Path, plain: Path) -> None:
+def check_a_restoration(dump: Path, plain: Path) -> None:                                   # 45
     step("a file that was withdrawn after the dump stays away after a restoration")
     newer = b"it came after the dump"
     send("newer", [newer], [attach("newer.txt", newer, "text/plain")])
@@ -343,7 +344,7 @@ def check_a_restoration(dump: Path, plain: Path) -> None:
     run_service("ssc-db-backup.service")
 
 
-def check_the_speed() -> None:
+def check_the_speed() -> None:                                                              # 46
     """The limits are 10 minutes for 3 GB of new files, and 3 minutes to compare 20 GB."""
     step("the files keep their time limits")
     size, count = 64 * 1024 * 1024, 4
