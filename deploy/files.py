@@ -1,5 +1,5 @@
-"""The files of the records (SPEC-0004) on the disk of the DB machine. /srv/ssc/files has each file under the hash of its
-content, and /var/backups/ssc-db/export/files has its ciphertext for the backup.
+"""The files of the records (SPEC-0004) on the disk of the DB machine. /srv/ssc/files has each file under the hash of
+its content, and /var/backups/ssc-db/export/files has its ciphertext for the backup.
 
     files.py run              every ten minutes (ssc-db-files.timer)
     files.py run --compare    before the daily dump (backup.sh)
@@ -109,7 +109,9 @@ def sync(folder: Path) -> None:
 
 def put_on_disk(sha256: str, chunks: Iterable[bytes], *, may_open: bool) -> None:
     path = path_of(sha256)
-    path.parent.mkdir(exist_ok=True)
+    if not path.parent.exists():
+        path.parent.mkdir()
+        sync(FILES)
     write(path, chunks, mode=mode_of(may_open), sha256=sha256)
 
 
@@ -142,16 +144,19 @@ def delete(paths: Iterable[Path]) -> None:
 
 class Leave(NamedTuple):
     date: str                                       # in UTC
-    why: str                                        # 'withdrawn' never comes back, 'unused' may
+    why: str
 
 
 class Removed(dict[str, Leave]):
     """export/files/removed: the hash of each file that left, the day and why. The machine that keeps the backups
-    deletes a file 30 days after its line appeared. The list also tells a database from an older dump what was
-    withdrawn since."""
+    deletes a file 30 days after its line appeared. The list also tells a database from an older dump what happened
+    since."""
 
     PATH = EXPORT / "removed"
-    LINE = re.compile(r"([0-9a-f]{64}) (\d{4}-\d\d-\d\d) (withdrawn|unused)")
+    # 'unknown': the database that was restored did not have it. 'unused': no record has it any more. 'withdrawn': it
+    # never comes back. A later word counts more than an earlier one.
+    REASONS = ("unknown", "unused", "withdrawn")
+    LINE = re.compile(rf"([0-9a-f]{{64}}) (\d{{4}}-\d\d-\d\d) ({'|'.join(REASONS)})")
 
     @classmethod
     def read(cls, path: Path = PATH) -> "Removed":
@@ -164,9 +169,9 @@ class Removed(dict[str, Leave]):
         write(self.PATH, [f"{sha256} {leave.date} {leave.why}\n".encode() for sha256, leave in sorted(self.items())])
 
     def add(self, given: dict[str, Leave]) -> None:
-        """What was withdrawn stays so, whatever another list says."""
+        weight = self.REASONS.index
         new = {sha256: leave for sha256, leave in given.items()
-               if sha256 not in self or leave.why == "withdrawn" != self[sha256].why}
+               if sha256 not in self or weight(leave.why) > weight(self[sha256].why)}
         if new:
             self.update(new)
             self.save()
@@ -178,8 +183,8 @@ class Removed(dict[str, Leave]):
                 del self[sha256]
             self.save()
 
-    def withdrawn(self) -> list[str]:
-        return [sha256 for sha256, leave in self.items() if leave.why == "withdrawn"]
+    def having(self, *reasons: str) -> list[str]:
+        return [sha256 for sha256, leave in self.items() if leave.why in reasons]
 
 
 # ---------------------------------------------------------------- the steps
@@ -196,7 +201,7 @@ def withdraw_again(conn: psycopg.Connection) -> None:
     forgotten = [sha256 for sha256, in conn.execute(
         "select given from unnest(%s::text[]) given "
         " where not exists (select from ssc.files where sha256 = given and withdrawn_at is not null)",
-        (Removed.read().withdrawn(),))]
+        (Removed.read().having("withdrawn"),))]
     if forgotten:
         with conn.transaction():
             conn.execute("select ssc._lock_records()")
@@ -280,14 +285,15 @@ def set_rights(conn: psycopg.Connection) -> None:
 
 def encrypt(conn: psycopg.Connection) -> int:
     """Makes the ciphertext of each file that has none. Its checksum comes last and says that it is whole."""
-    stored = on_disk() & {sha256 for sha256, in conn.execute("select sha256 from ssc.files where stored_at is not null")}
+    known = {sha256 for sha256, in conn.execute("select sha256 from ssc.files where stored_at is not null")}
+    stored = known & on_disk()
     Removed.read().forget(stored)
-    if not CERTIFICATE.exists():
-        print(f"files: no certificate at {CERTIFICATE}, so no file goes into the backup")
+    waiting = [sha256 for sha256 in sorted(stored)
+               if not (ciphertext_of(sha256).exists() and checksum_of(sha256).exists())]
+    if waiting and not CERTIFICATE.exists():
+        print(f"files: no certificate at {CERTIFICATE}, so {len(waiting)} file(s) are not in the backup")
         return 0
-    for sha256 in sorted(stored):
-        if ciphertext_of(sha256).exists() and checksum_of(sha256).exists():
-            continue
+    for sha256 in waiting:
         if not has_room_for(path_of(sha256).stat().st_size):
             return complain(f"not every file is in the backup: {KEEP_FREE_GB:g} GB stay free")
         try:
@@ -299,9 +305,11 @@ def encrypt(conn: psycopg.Connection) -> int:
 
 
 def ciphertext_chunks(path: Path) -> Iterator[bytes]:
-    """The method of backup.sh. Without -stream openssl holds twice the file in memory, and with it an empty file fails."""
+    """Encrypts as backup.sh does. Without -stream openssl holds twice the file in memory, and with it an empty file
+    fails."""
     stream = ["-stream"] if path.stat().st_size else []
-    command = ["openssl", "cms", "-encrypt", "-binary", *stream, "-aes-256-gcm", "-outform", "DER", "-in", path, CERTIFICATE]
+    command = ["openssl", "cms", "-encrypt", "-binary", *stream, "-aes-256-gcm", "-outform", "DER",
+               "-in", str(path), str(CERTIFICATE)]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as openssl:
         while chunk := openssl.stdout.read(CHUNK):
             yield chunk
@@ -329,7 +337,7 @@ def compare(conn: psycopg.Connection) -> int:
 def put_back(conn: psycopg.Connection, folder: Path) -> int:
     """Takes from the folder what the database uses and the disk has not. A file that left after the dump stays away.
     What is missing then is wanted again, so ax-server sends it if its page still has it."""
-    left = Removed.read()
+    left = Removed.read().having("unused", "withdrawn")
     problems = 0
     for sha256, size, was_stored, may_open in conn.execute(f"""
             select f.sha256, f.bytes, f.stored_at is not null, {MAY_OPEN} from ssc.files f
@@ -352,10 +360,11 @@ def put_back(conn: psycopg.Connection, folder: Path) -> int:
 
 
 def take_away_strangers(conn: psycopg.Connection) -> None:
-    """Files that came after the dump. The pages that have them send them again."""
+    """Files that came after the dump. ax-server sends them again with their pages. If the wrong database was restored,
+    restoring the right one brings them back from the backup."""
     known = {sha256 for sha256, in conn.execute("select sha256 from ssc.files")}
     exported = {path.name.removesuffix(".cms") for path in EXPORT.glob("*.cms")}
-    take_away(dict.fromkeys((on_disk() | exported) - known, "unused"))
+    take_away(dict.fromkeys((on_disk() | exported) - known, "unknown"))
 
 
 # ---------------------------------------------------------------- the commands
