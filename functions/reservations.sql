@@ -422,6 +422,26 @@ begin
      limit p_limit))));
 end $$;
 
+-- The reservations that begin or end in the next p_minutes, for the reminders that AX sends. No emails and no
+-- Google IDs.
+create or replace function ssc.ax_upcoming_reservations(p_minutes int)
+returns jsonb
+language plpgsql stable security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare v_until timestamptz := now() + make_interval(mins => p_minutes);
+begin
+  if p_minutes is null or p_minutes not between 1 and 1440 then
+    raise exception 'p_minutes must be between 1 and 1440' using errcode = '22023';
+  end if;
+  return ssc._answer('ok', jsonb_build_object('now', now(), 'reservations', to_jsonb(array(
+    select jsonb_build_object('id', r.id, 'machine', r.machine_id, 'slack_user_id', m.slack_user_id,
+                              'starts_at', r.starts_at, 'ends_at', r.ends_at)
+      from ssc.reservations r join ssc.members m on m.id = r.member_id
+     where r.state = 'booked'
+       and (r.starts_at between now() and v_until or r.ends_at between now() and v_until)
+     order by r.starts_at, r.id))));
+end $$;
+
 -- ---------------------------------------------------------------- one function per caller
 
 create or replace function ssc.web_reserve(p_token_hash bytea, p_id uuid, p_machine text, p_starts_at timestamptz,
@@ -489,7 +509,8 @@ grant execute on function ssc.ax_reserve(text, uuid, text, timestamptz, timestam
                           ssc.ax_cancel(text, uuid),
                           ssc.ax_change_end(text, uuid, timestamptz),
                           ssc.ax_my_reservations(text),
-                          ssc.ax_reservation_events(bigint, int)
+                          ssc.ax_reservation_events(bigint, int),
+                          ssc.ax_upcoming_reservations(int)
    to ssc_ax;
 grant execute on function ssc.tcad_reserve(text, uuid, text, timestamptz, timestamptz, jsonb),
                           ssc.tcad_cancel(text, uuid),

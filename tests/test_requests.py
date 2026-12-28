@@ -7,13 +7,12 @@ import psycopg
 from ssc_db.migrate import migrate
 from stack import DatabaseTest, measure_db_call_ms, overlap, p95_ms, race, scratch_database, without_locks
 
-MCP_TOOLS = ("machine_status", "my_reservations", "reserve", "cancel_reservation",
-             "notion_search", "github_repo", "slack_search", "records_search", "record_read")
+TOOLS = ("notion_search", "record_read", "records_search", "slack_search")
 SEOUL_MIDNIGHT = "date_trunc('day', now(), 'Asia/Seoul')"
 # As many finished requests of member 1 as the first parameter says, all begun at the moment in braces.
 FILL = ("insert into ssc.requests (id, member_id, channel, tool, started_at, outcome) "
-        "select gen_random_uuid(), 1, 'mcp', 'reserve', {}, 'ok' from generate_series(1, %s)")
-BEGIN = "select ssc.ax_begin_request(%s, 'mcp', 'reserve', null, 'ssc01') ->> 'result'"
+        "select gen_random_uuid(), 1, 'mcp', 'notion_search', {}, 'ok' from generate_series(1, %s)")
+BEGIN = "select ssc.ax_begin_request(%s, 'mcp', 'notion_search', null, 'ssc01') ->> 'result'"
 
 
 class RequestsTest(DatabaseTest):
@@ -21,7 +20,7 @@ class RequestsTest(DatabaseTest):
         super().setUp()
         self.member(1)
 
-    def begin(self, tool: str = "reserve", *, request: str | None = None, account: str = "ssc01") -> dict:
+    def begin(self, tool: str = "notion_search", *, request: str | None = None, account: str = "ssc01") -> dict:
         return self.call("ax_begin_request", p_id=request or str(uuid.uuid4()), p_channel="mcp", p_tool=tool,
                          p_linux_account=account)
 
@@ -32,21 +31,27 @@ class RequestsTest(DatabaseTest):
         self.owner.execute(change)
         self.addCleanup(self.owner.execute, back)
 
-    def test_the_mcp_tools_share_100_requests_and_the_bot_has_10_more(self):         # 01
+    def test_the_tools_share_100_requests_a_day(self):                                # 01
         self.member(2)
         for used in range(1, 101):
-            answer = self.begin(MCP_TOOLS[used % len(MCP_TOOLS)])
+            answer = self.begin(TOOLS[used % len(TOOLS)])
             self.assertEqual((answer["result"], answer["limit_group"], answer["used"], answer["limit"]),
                              ("ok", "mcp", used, 100))
         answer = self.begin()
         self.assertEqual((answer["result"], answer["used"], answer["limit"]), ("rate_limited", 100, 100))
         self.assertEqual(answer["resets_at"], self.one(f"select to_jsonb({SEOUL_MIDNIGHT} + interval '24 hours')"))
-        for used in range(1, 11):
-            answer = self.call("ax_begin_request", p_id=uuid.uuid4(), p_channel="slack", p_tool="ask_bot",
-                               p_slack_user_id="U0M01")
-            self.assertEqual((answer["result"], answer["limit_group"], answer["used"]), ("ok", "ask", used))
-        self.assertEqual(self.begin("ask_bot")["result"], "rate_limited")
+        answer = self.call("ax_begin_request", p_id=uuid.uuid4(), p_channel="slack", p_tool="slack_search",
+                           p_slack_user_id="U0M01")
+        self.assertEqual(answer["result"], "rate_limited", "the place does not matter")
         self.assertEqual(self.begin(account="ssc02")["used"], 1)
+        self.assertEqual(self.one("select array_agg(name order by name) from ssc.tools"), list(TOOLS))
+
+    def test_an_owner_is_counted_but_not_stopped(self):                                # 01
+        self.owner.execute("update ssc.members set role = 'owner' where id = 1")
+        self.fill(100)
+        answer = self.begin()
+        self.assertEqual((answer["result"], answer["used"], answer["limit"]), ("ok", 101, 100))
+        self.assertEqual(self.one("select count(*) from ssc.requests"), 101)
 
     def test_the_day_begins_at_midnight_in_seoul(self):                              # 02
         self.fill(100, f"{SEOUL_MIDNIGHT} - interval '1 second'")
@@ -58,6 +63,8 @@ class RequestsTest(DatabaseTest):
         self.set_tool("update ssc.request_limits set daily_limit = 0 where name = 'mcp'",
                       "update ssc.request_limits set daily_limit = 100 where name = 'mcp'")
         self.assertEqual(self.begin()["result"], "rate_limited")
+        self.member(2, role="superadmin")
+        self.assertEqual(self.begin(account="ssc02")["result"], "rate_limited", "off is off for everybody")
         self.assertEqual(self.one("select count(*) from ssc.requests"), 0)
 
     def test_a_repeat_is_told_even_after_the_last_request_of_the_day(self):          # 04
@@ -66,9 +73,9 @@ class RequestsTest(DatabaseTest):
         request = str(uuid.uuid4())
         self.assertEqual(self.begin(request=request)["used"], 100)
         self.assertEqual(self.begin(request=request), {"result": "repeat", "outcome": "running", "finished_at": None})
-        self.assertEqual(self.begin("github_repo", request=request)["result"], "id_taken")
+        self.assertEqual(self.begin("slack_search", request=request)["result"], "id_taken")
         self.assertEqual(self.begin(request=request, account="ssc02")["result"], "id_taken")
-        self.assertEqual(self.call("ax_begin_request", p_id=request, p_channel="slack", p_tool="reserve",
+        self.assertEqual(self.call("ax_begin_request", p_id=request, p_channel="slack", p_tool="notion_search",
                                    p_slack_user_id="U0M01")["result"], "id_taken")
 
         done = self.call("ax_finish_request", p_id=request, p_outcome="ok")
@@ -80,16 +87,16 @@ class RequestsTest(DatabaseTest):
     def test_who_may_ask_for_what(self):
         self.member(2, active=False)
         self.member(3, role="owner")
-        self.set_tool("update ssc.tools set owner_only = true where name = 'github_repo'",
-                      "update ssc.tools set owner_only = false where name = 'github_repo'")
+        self.set_tool("update ssc.tools set owner_only = true where name = 'slack_search'",
+                      "update ssc.tools set owner_only = false where name = 'slack_search'")
         self.assertEqual(self.begin(account="ssc99")["result"], "not_found")
         self.assertEqual(self.begin(account="ssc02")["result"], "inactive")
         self.assertEqual(self.begin("no_such_tool")["result"], "unknown_tool")
-        self.assertEqual(self.begin("github_repo")["result"], "forbidden")
-        self.assertEqual(self.begin("github_repo", account="ssc03")["result"], "ok")
+        self.assertEqual(self.begin("slack_search")["result"], "forbidden")
+        self.assertEqual(self.begin("slack_search", account="ssc03")["result"], "ok")
 
     def test_malformed_requests(self):
-        good = {"p_id": str(uuid.uuid4()), "p_channel": "mcp", "p_tool": "reserve", "p_linux_account": "ssc01"}
+        good = {"p_id": str(uuid.uuid4()), "p_channel": "mcp", "p_tool": "notion_search", "p_linux_account": "ssc01"}
         for wrong in ({"p_id": None}, {"p_channel": "web"}, {"p_channel": None}, {"p_tool": ""}, {"p_tool": None},
                       {"p_linux_account": None}, {"p_slack_user_id": "U0M01"}):
             with self.subTest(wrong=wrong):
@@ -127,14 +134,14 @@ class RequestsTest(DatabaseTest):
     def test_p95_with_1000_requests_is_under_20_ms(self):                            # 08
         self.member(2)
         self.owner.execute("insert into ssc.requests (id, member_id, channel, tool, started_at, outcome) "
-                           "select gen_random_uuid(), 1 + n % 2, 'mcp', 'reserve', now() - n * interval '1 hour', 'ok' "
+                           "select gen_random_uuid(), 1 + n % 2, 'mcp', 'notion_search', now() - n * interval '1 hour', 'ok' "
                            "from generate_series(25, 1024) n")
         self.owner.execute("analyze ssc.requests")
         begin_ms, finish_ms = [], []
         for _ in range(55):
             request = uuid.uuid4()
             begin_ms.append(measure_db_call_ms(
-                self.owner, "ssc.ax_begin_request(%s, 'mcp', 'reserve', null, 'ssc01')", (request,), expected_result="ok"))
+                self.owner, "ssc.ax_begin_request(%s, 'mcp', 'notion_search', null, 'ssc01')", (request,), expected_result="ok"))
             finish_ms.append(measure_db_call_ms(
                 self.owner, "ssc.ax_finish_request(%s, 'ok')", (request,), expected_result="ok"))
         for name, times in (("begin", begin_ms[5:]), ("finish", finish_ms[5:])):   # the first five warm up the planner
