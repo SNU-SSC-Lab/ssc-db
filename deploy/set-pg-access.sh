@@ -58,7 +58,6 @@ done
 
 [ -f "$TLS_CERT" ] && [ -f "$TLS_KEY" ] \
   || die "TLS certificate/key missing ($TLS_CERT, $TLS_KEY); run deploy/set-certificate.sh first"
-command -v ip >/dev/null 2>&1 || dnf -q -y install iproute >/dev/null
 
 install -d -m 0700 -o root -g root "$LOCK_DIR"
 exec 9>"$LOCK_FILE"
@@ -69,6 +68,8 @@ trap 'rm -rf "$work"' EXIT
 
 render_args=(
   "$ROOT/deploy/entrance_lib.py" render-pg-access
+  --python-bin "$PYTHON"
+  --script-path "$ROOT/deploy/entrance_lib.py"
   --conf-out "$work/ssc-pg-access.conf"
   --hba-out "$work/pg_hba.conf"
   --dropin-out "$work/ssc-network-wait.conf"
@@ -79,10 +80,9 @@ render_args=(
 "$PYTHON" "${render_args[@]}"
 
 unique_listen_ips=$(printf '%s\n' "$AX_LISTEN_IP" "$TCAD_LISTEN_IP" | awk 'NF && !seen[$0]++')
-for ip in $unique_listen_ips; do
-  ip -4 -o addr show | grep -Fq "inet ${ip}/" \
-    || die "listen IP ${ip} is not assigned to any interface on this host"
-done
+# shellcheck disable=SC2086
+"$PYTHON" "$ROOT/deploy/entrance_lib.py" wait-ips --timeout 0 $unique_listen_ips \
+  || die "one or more listen IPs are not assigned to any interface on this host"
 
 preflight_login_role() { # preflight_login_role <login_role> <group_role> <rotate_flag> <out_file> <flag_name>
   local login_role=$1 group_role=$2 rotate_flag=$3 out_file=$4 flag_name=$5

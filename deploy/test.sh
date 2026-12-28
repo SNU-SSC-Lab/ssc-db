@@ -250,6 +250,10 @@ in_box nginx -t >/dev/null || fail "nginx -t failed after rollback"
 # 3. nginx boundary checks: 13 allowlisted RPCs reachable, 32 KiB 413, valid burst 429,
 #    400 r/s invalid-site-key fake-token flood does NOT starve 30 valid site requests,
 #    /healthz 502 when PostgREST stopped, access log leaks 0 secrets, and 200-call perf + RSS.
+# Confirm nginx strips X-SSC-Site-Key before proxying to PostgREST.
+[ "$(in_box nginx -T 2>/dev/null | grep -Fc 'proxy_set_header X-SSC-Site-Key "";')" -ge 2 ] \
+  || fail "nginx config does not strip X-SSC-Site-Key before proxying"
+
 docker exec -i "$BOX" "$SRC/.venv/bin/python" - <<'PY'
 import concurrent.futures, http.client, json, secrets, statistics, subprocess, sys, threading, time
 from pathlib import Path

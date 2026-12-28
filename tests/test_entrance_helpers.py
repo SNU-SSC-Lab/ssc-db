@@ -88,12 +88,17 @@ class PgAccessRenderingTest(unittest.TestCase):
         plain = entrance_lib.render_systemd_wait_dropin(["192.0.2.10"], wait_tailscale=False)
         self.assertIn("After=network-online.target\n", plain)
         self.assertNotIn("tailscaled.service", plain)
-        self.assertIn("for ip in 192.0.2.10;", plain)
+        self.assertIn("ExecStartPre=/opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy/entrance_lib.py wait-ips --timeout 30 192.0.2.10\n", plain)
+        self.assertNotIn("$", plain)
 
         ts = entrance_lib.render_systemd_wait_dropin(["192.0.2.10", "198.51.100.10"], wait_tailscale=True)
         self.assertIn("After=network-online.target tailscaled.service\n", ts)
         self.assertIn("Wants=network-online.target tailscaled.service\n", ts)
-        self.assertIn("for ip in 192.0.2.10 198.51.100.10;", ts)
+        self.assertIn("wait-ips --timeout 30 192.0.2.10 198.51.100.10\n", ts)
+
+    def test_wait_ips_fails_immediately_for_unassigned_test_net_ip(self):
+        rc = entrance_lib.main(["wait-ips", "--timeout", "0", "192.0.2.254"])
+        self.assertEqual(rc, 1)
 
     def test_cli_render_requires_paired_listen_and_client_flags(self):
         with tempfile.TemporaryDirectory() as tmp:

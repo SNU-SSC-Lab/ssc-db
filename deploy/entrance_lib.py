@@ -7,7 +7,11 @@ systemd, or PostgreSQL.
 import argparse
 import ipaddress
 import re
+import shutil
+import socket
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 SLACK_USER_ID_RE = re.compile(r"^[UW][A-Z0-9]{2,}$")
@@ -58,6 +62,33 @@ def validate_login_role_pair(login_role: str, group_role: str) -> tuple[str, str
     if expected_group is None or group_role != expected_group:
         raise ValueError(f"disallowed login/group role pair: {login_role!r} -> {group_role!r}")
     return login_role, group_role
+
+
+def ip_is_local(ip: str) -> bool:
+    """Return True if concrete IPv4 address ip is currently assigned to a local interface."""
+    ip_bin = shutil.which("ip") or ("/usr/sbin/ip" if Path("/usr/sbin/ip").exists() else None)
+    if ip_bin:
+        res = subprocess.run([ip_bin, "-4", "-o", "addr", "show"], capture_output=True, text=True, check=False)
+        if res.returncode == 0:
+            return f"inet {ip}/" in res.stdout
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.bind((ip, 0))
+            return True
+        except OSError:
+            return False
+
+
+def wait_for_ips(ips: list[str], *, timeout_seconds: float = 30.0, poll_interval: float = 1.0) -> None:
+    """Block until every IPv4 listen address is assigned locally, or raise ValueError on timeout."""
+    validated = unique_listen_ips(*ips)
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    for ip in validated:
+        while not ip_is_local(ip):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError(f"listen IP {ip} is not assigned to any local interface")
+            time.sleep(min(poll_interval, remaining))
 
 
 def render_pg_tls_conf(
@@ -115,19 +146,20 @@ def render_pg_hba(
     return "\n".join(lines) + "\n"
 
 
-def render_systemd_wait_dropin(listen_ips: list[str], *, wait_tailscale: bool = False) -> str:
+def render_systemd_wait_dropin(
+    listen_ips: list[str],
+    *,
+    wait_tailscale: bool = False,
+    python_bin: str = "/opt/ssc-db/.venv/bin/python",
+    script_path: str = "/opt/ssc-db/deploy/entrance_lib.py",
+) -> str:
     """Render a postgresql.service systemd drop-in waiting for configured listen IPs on boot."""
+    for label, path in (("python_bin", python_bin), ("script_path", script_path)):
+        if not path or any(c.isspace() for c in path):
+            raise ValueError(f"invalid {label}: {path!r}")
     validated = unique_listen_ips(*listen_ips)
     deps = "network-online.target tailscaled.service" if wait_tailscale else "network-online.target"
-    ip_list = " ".join(validated)
-    wait_cmd = (
-        f"/bin/bash -c 'for ip in {ip_list}; do "
-        "found=0; for _ in $(seq 1 30); do "
-        "if ip -4 -o addr show | grep -Fq \"inet ${ip}/\"; then found=1; break; fi; "
-        "sleep 1; done; "
-        "[ \"$found\" = 1 ] || { echo \"postgresql wait: IP $ip not ready after 30s\" >&2; exit 1; }; "
-        "done'"
-    )
+    ip_args = " ".join(validated)
     return (
         "# Managed by deploy/set-pg-access.sh. Do not edit by hand.\n"
         "[Unit]\n"
@@ -135,7 +167,7 @@ def render_systemd_wait_dropin(listen_ips: list[str], *, wait_tailscale: bool = 
         f"Wants={deps}\n"
         "\n"
         "[Service]\n"
-        f"ExecStartPre={wait_cmd}\n"
+        f"ExecStartPre={python_bin} {script_path} wait-ips --timeout 30 {ip_args}\n"
     )
 
 
@@ -173,9 +205,15 @@ def main(argv: list[str] | None = None) -> int:
     p_render.add_argument("--tcad-listen-ip", default=None)
     p_render.add_argument("--tcad-client-ip", default=None)
     p_render.add_argument("--wait-tailscale", action="store_true")
+    p_render.add_argument("--python-bin", default="/opt/ssc-db/.venv/bin/python")
+    p_render.add_argument("--script-path", default="/opt/ssc-db/deploy/entrance_lib.py")
     p_render.add_argument("--conf-out", required=True, type=Path)
     p_render.add_argument("--hba-out", required=True, type=Path)
     p_render.add_argument("--dropin-out", required=True, type=Path)
+
+    p_wait = sub.add_parser("wait-ips")
+    p_wait.add_argument("--timeout", type=float, default=30.0)
+    p_wait.add_argument("ips", nargs="+")
 
     p_role = sub.add_parser("ensure-login-role")
     p_role.add_argument("--socket", default="/run/postgresql")
@@ -206,9 +244,18 @@ def main(argv: list[str] | None = None) -> int:
                 encoding="utf-8",
             )
             args.dropin_out.write_text(
-                render_systemd_wait_dropin(listen_ips, wait_tailscale=args.wait_tailscale),
+                render_systemd_wait_dropin(
+                    listen_ips,
+                    wait_tailscale=args.wait_tailscale,
+                    python_bin=args.python_bin,
+                    script_path=args.script_path,
+                ),
                 encoding="utf-8",
             )
+            return 0
+
+        if args.cmd == "wait-ips":
+            wait_for_ips(args.ips, timeout_seconds=args.timeout)
             return 0
 
         if args.cmd == "ensure-login-role":
