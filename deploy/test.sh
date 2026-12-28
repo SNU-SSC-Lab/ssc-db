@@ -1526,18 +1526,75 @@ with psycopg.connect("postgresql:///ssc?host=/run/postgresql", autocommit=True) 
 PY
 verify >/dev/null || fail "verify.py failed after DE-P1b configuration"
 
-# 4. bootstrap-operator.sh promotes first operator idempotently; web_login -> op_members works via nginx.
-boot1=$(in_box bash "$SRC/deploy/bootstrap-operator.sh" U0BOOT01 boot.op@example.com "Boot Operator" --linux-account ssc01) \
-  || fail "bootstrap-operator.sh failed"
-printf '%s\n' "$boot1" | grep -q '^bootstrapped ' || fail "unexpected first bootstrap output: $boot1"
-ev_before=$(in_box runuser -u postgres -- psql -X -At -d ssc \
-  -c "select count(*) from ssc.member_events e join ssc.members m on m.id = e.member_id where m.slack_user_id = 'U0BOOT01'")
-boot2=$(in_box bash "$SRC/deploy/bootstrap-operator.sh" U0BOOT01 boot.op@example.com "Boot Operator" --linux-account ssc01) \
-  || fail "idempotent second bootstrap-operator.sh failed"
-printf '%s\n' "$boot2" | grep -q '^unchanged ' || fail "unexpected second bootstrap output: $boot2"
-ev_after=$(in_box runuser -u postgres -- psql -X -At -d ssc \
-  -c "select count(*) from ssc.member_events e join ssc.members m on m.id = e.member_id where m.slack_user_id = 'U0BOOT01'")
-[ "$ev_before" = "$ev_after" ] || fail "idempotent bootstrap-operator created duplicate member_events ($ev_before -> $ev_after)"
+# 4. members.sh: empty-operator rejection, atomic PII-safe import failure, --plan dry run,
+#    idempotent TSV import, list vs list --full, set rules (duplicate account, last active operator,
+#    session deletion on deactivate, cli:<user> actor), and web_login -> op_members via nginx.
+# (a) Reject import with zero active operators when DB currently has zero active operators.
+no_op_tsv=$(printf 'U0NOOP01\tnoop@example.com\tNo Operator\tssc09\tmember\n')
+if printf '%s' "$no_op_tsv" | docker exec -i "$BOX" bash "$SRC/deploy/members.sh" import >/dev/null 2>&1; then
+  fail "members.sh import accepted a roster with zero operators into an operator-less DB"
+fi
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.members where slack_user_id = 'U0NOOP01'")" = 0 ] \
+  || fail "failed zero-operator import left rows behind"
+
+# (b) Reject malformed line atomically (no partial insert) and never echo email/name/Slack ID.
+bad_tsv=$(printf 'U0BOOT01\tboot.op@example.com\tBoot Operator\tssc01\toperator\nU0BAD99\tsecret.pii@example.com\tSecret Name\tbadacct\tmember\n')
+set +e
+bad_imp_out=$(printf '%s' "$bad_tsv" | docker exec -i "$BOX" bash "$SRC/deploy/members.sh" import 2>&1)
+bad_imp_rc=$?
+set -e
+[ "$bad_imp_rc" -ne 0 ] || fail "members.sh import accepted malformed linux_account"
+printf '%s\n' "$bad_imp_out" | grep -q 'line 2:' || fail "import error missing line number: $bad_imp_out"
+if printf '%s\n' "$bad_imp_out" | grep -Eq 'secret\.pii@example\.com|Secret Name|U0BAD99'; then
+  fail "members.sh import leaked PII in error output: $bad_imp_out"
+fi
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.members where slack_user_id = 'U0BOOT01'")" = 0 ] \
+  || fail "failed atomic import partially committed line 1"
+
+# (c) --plan reports creations without modifying DB or member_events.
+roster_tsv=$(printf 'slack_user_id\temail\tdisplay_name\tlinux_account\trole\nU0BOOT01\tboot.op@example.com\tBoot Operator\tssc01\toperator\nU0MEM01\tmem.one@example.com\tMember One\t\t\n')
+plan_out=$(printf '%s' "$roster_tsv" | docker exec -i "$BOX" env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" import --plan) \
+  || fail "members.sh import --plan failed"
+printf '%s\n' "$plan_out" | grep -q 'plan: created=2 updated=0 unchanged=0' || fail "unexpected --plan output: $plan_out"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.members where slack_user_id in ('U0BOOT01','U0MEM01')")" = 0 ] \
+  || fail "members.sh import --plan modified ssc.members"
+
+# (d) Real import applies both rows, records cli:ssc-admin actor, leaves existing U0TLS01 untouched, and is idempotent.
+imp1=$(printf '%s' "$roster_tsv" | docker exec -i "$BOX" env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" import) \
+  || fail "members.sh import failed"
+printf '%s\n' "$imp1" | grep -q 'imported: created=2 updated=0 unchanged=0' || fail "unexpected import output: $imp1"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.members where slack_user_id = 'U0TLS01'")" = 1 ] \
+  || fail "members.sh import modified member absent from TSV"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.member_events where actor = 'cli:ssc-admin'")" = 2 ] \
+  || fail "members.sh import did not record cli:ssc-admin actor"
+ev_before=$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.member_events")
+imp2=$(printf '%s' "$roster_tsv" | docker exec -i "$BOX" env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" import) \
+  || fail "idempotent second members.sh import failed"
+printf '%s\n' "$imp2" | grep -q 'imported: created=0 updated=0 unchanged=2' || fail "second import was not all unchanged: $imp2"
+ev_after=$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.member_events")
+[ "$ev_before" = "$ev_after" ] || fail "idempotent import created duplicate member_events ($ev_before -> $ev_after)"
+
+# (e) list hides email and Slack ID unless --full is passed.
+list_brief=$(in_box bash "$SRC/deploy/members.sh" list) || fail "members.sh list failed"
+printf '%s\n' "$list_brief" | grep -q 'Boot Operator' || fail "list missing display_name"
+if printf '%s\n' "$list_brief" | grep -Eq 'boot\.op@example\.com|U0BOOT01'; then
+  fail "members.sh list leaked email or Slack ID without --full"
+fi
+list_full=$(in_box bash "$SRC/deploy/members.sh" list --full) || fail "members.sh list --full failed"
+printf '%s\n' "$list_full" | grep -q 'U0BOOT01.*boot\.op@example\.com.*Boot Operator' || fail "list --full missing fields"
+
+# (f) set enforces op_update_member rules (duplicate account, last active operator, session wipe on deactivate).
+in_box env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" set U0MEM01 --account ssc02 >/dev/null \
+  || fail "members.sh set --account ssc02 failed"
+if in_box env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" set U0MEM01 --account ssc01 >/dev/null 2>&1; then
+  fail "members.sh set allowed duplicate linux_account ssc01"
+fi
+if in_box env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" set U0BOOT01 --role member >/dev/null 2>&1; then
+  fail "members.sh set demoted the last active operator"
+fi
+if in_box env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" set U0BOOT01 --active no >/dev/null 2>&1; then
+  fail "members.sh set deactivated the last active operator"
+fi
 
 docker exec -i "$BOX" "$SRC/.venv/bin/python" - <<'PY'
 import base64, hashlib, json, re, sys, urllib.request
@@ -1576,13 +1633,30 @@ st, body = call_nginx("/rpc/web_login", {
     "p_token_hash": tok_hash,
     "p_ttl": "7 days",
 })
-assert st == 200 and body == "ok", f"bootstrapped operator web_login failed: {st} {body!r}"
+assert st == 200 and body == "ok", f"imported operator web_login failed: {st} {body!r}"
 st, rows = call_nginx("/rpc/op_members", {"p_token_hash": tok_hash})
 assert st == 200 and any(
     r["email"] == "boot.op@example.com" and r["role"] == "operator" and r["linux_account"] == "ssc01"
     for r in rows
-), f"op_members missing bootstrapped operator: {st} {rows!r}"
+), f"op_members missing imported operator: {st} {rows!r}"
+
+mem_hash = "\\x" + hashlib.sha256(b"mem-one-session-1").hexdigest()
+st, body = call_nginx("/rpc/web_login", {
+    "p_email": "mem.one@example.com",
+    "p_google_sub": "sub-mem-one",
+    "p_token_hash": mem_hash,
+    "p_ttl": "7 days",
+})
+assert st == 200 and body == "ok", f"imported member web_login failed: {st} {body!r}"
 PY
+
+# Deactivating U0MEM01 via members.sh set must delete their active session and clear account cleanly with --account none.
+in_box env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" set U0MEM01 --active no --account none >/dev/null \
+  || fail "members.sh set --active no --account none failed"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.sessions s join ssc.members m on m.id = s.member_id where m.slack_user_id = 'U0MEM01'")" = 0 ] \
+  || fail "members.sh set --active no did not delete active sessions"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select coalesce(linux_account, 'NULL') from ssc.members where slack_user_id = 'U0MEM01'")" = NULL ] \
+  || fail "members.sh set --account none did not clear linux_account"
 
 # 5. restore.sh --replace preserves ssc_ax_app, ssc_tcad_app, TLS 1.3 remote access, and nginx.
 run_backup_service
