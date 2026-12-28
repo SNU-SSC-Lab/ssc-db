@@ -1106,10 +1106,37 @@ in_box sshd -t || fail "sshd -t failed after config rollback (fresh)"
 in_box mv /tmp/good-50-ssc-backup.conf "$SRC/deploy/50-ssc-backup.conf"
 in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "install.sh failed after restoring valid 50-ssc-backup.conf"
 [ "$(in_box stat -c '%a %U:%G' /etc/ssh/sshd_config.d)" = "$sshd_d_mode_before" ] || fail "install.sh changed /etc/ssh/sshd_config.d mode"
-sshd_effective=$(in_box sshd -T -C user=ssc-backup)
+sshd_effective=$(in_box sshd -T -C user=ssc-backup,host=localhost,addr=127.0.0.1)
 for want in "disableforwarding yes" "allowagentforwarding no" "x11forwarding no" "permittty no" "passwordauthentication no" "chrootdirectory /var/backups/ssc-db" "forcecommand internal-sftp -R"; do
   printf '%s\n' "$sshd_effective" | grep -qx "$want" || fail "sshd -T missing '$want' for ssc-backup"
 done
+
+# Issue #12: both install.sh and verify.py must fail when sshd ignores 50-ssc-backup.conf
+# (missing Include line in /etc/ssh/sshd_config or earlier Match block overriding a directive).
+in_box cp -p /etc/ssh/sshd_config /tmp/sshd_config.orig
+in_box sed -i '/^[[:space:]]*[Ii]nclude[[:space:]].*sshd_config\.d/d' /etc/ssh/sshd_config
+if in_box bash "$SRC/deploy/install.sh" >/dev/null 2>&1; then
+  in_box mv /tmp/sshd_config.orig /etc/ssh/sshd_config
+  fail "install.sh passed even though /etc/ssh/sshd_config dropped Include sshd_config.d"
+fi
+if verify >/dev/null 2>&1; then
+  in_box mv /tmp/sshd_config.orig /etc/ssh/sshd_config
+  fail "verify.py passed even though /etc/ssh/sshd_config dropped Include sshd_config.d"
+fi
+in_box mv /tmp/sshd_config.orig /etc/ssh/sshd_config
+
+in_box bash -c 'printf "Match User ssc-backup\n    AllowAgentForwarding yes\n" > /etc/ssh/sshd_config.d/00-shadow-test.conf && chmod 0644 /etc/ssh/sshd_config.d/00-shadow-test.conf'
+if in_box bash "$SRC/deploy/install.sh" >/dev/null 2>&1; then
+  in_box rm -f /etc/ssh/sshd_config.d/00-shadow-test.conf
+  fail "install.sh passed even though earlier Match overrode AllowAgentForwarding"
+fi
+if verify >/dev/null 2>&1; then
+  in_box rm -f /etc/ssh/sshd_config.d/00-shadow-test.conf
+  fail "verify.py passed even though earlier Match overrode AllowAgentForwarding"
+fi
+in_box rm -f /etc/ssh/sshd_config.d/00-shadow-test.conf
+in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "install.sh failed after restoring sshd Include"
+verify >/dev/null || fail "verify.py failed after restoring sshd Include"
 
 # Live sshd SFTP chroot test (positive /export get + 8 negative checks using explicit if-then-exit assertions).
 docker exec -i "$BOX" bash -s -- "$(basename "$latest_cms")" "$(basename "$latest_local")" <<'EOF'

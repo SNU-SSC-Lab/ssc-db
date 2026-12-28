@@ -254,7 +254,7 @@ if command -v sshd >/dev/null 2>&1; then
     sshd_can_test=1
   fi
   if [ "$sshd_can_test" = 1 ]; then
-    if ! sshd -t; then
+    revert_sshd_conf() {
       if [ "$sshd_updated" = 1 ]; then
         if [ -n "$sshd_prev" ]; then
           cp -p "$sshd_prev" "$BACKUP_SSHD_CONF"
@@ -262,9 +262,22 @@ if command -v sshd >/dev/null 2>&1; then
           rm -f "$BACKUP_SSHD_CONF"
         fi
         [ "$sshd_reload_was_pending" = 1 ] || rm -f "$SSHD_RELOAD_PENDING"
+        return 0
+      fi
+      return 1
+    }
+    if ! sshd -t; then
+      if revert_sshd_conf; then
         die "sshd -t failed after installing $BACKUP_SSHD_CONF; reverted config"
       fi
       die "sshd -t failed (existing sshd config invalid; $BACKUP_SSHD_CONF was not changed)"
+    fi
+    if ! "$ROOT/.venv/bin/python" "$ROOT/deploy/backup_lib.py" check-sshd-effective \
+      --conf "$ROOT/deploy/50-ssc-backup.conf" --user "$BACKUP_USER" >/dev/null; then
+      if revert_sshd_conf; then
+        die "sshd does not apply $BACKUP_SSHD_CONF for $BACKUP_USER (check Include or earlier Match); reverted config"
+      fi
+      die "sshd does not apply $BACKUP_SSHD_CONF for $BACKUP_USER (check Include /etc/ssh/sshd_config.d/*.conf or earlier Match)"
     fi
   fi
   if systemctl is-active -q sshd 2>/dev/null && [ -e "$SSHD_RELOAD_PENDING" ]; then

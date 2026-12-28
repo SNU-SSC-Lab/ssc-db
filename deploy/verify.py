@@ -7,6 +7,8 @@ Run as root on the DB machine:
 import argparse
 import os
 import secrets
+import shutil
+import subprocess
 import sys
 import time
 import urllib.error
@@ -182,6 +184,18 @@ def main(argv: list[str] | None = None) -> int:
     else:
         failed += 1
         print(f"FAIL  backup freshness: {msg}")
+
+    if shutil.which("sshd") and (
+        subprocess.run(["systemctl", "is-active", "-q", "sshd"], check=False).returncode == 0
+        or any(Path("/etc/ssh").glob("ssh_host_*_key"))
+    ):
+        sshd_errors = backup_lib.verify_sshd_backup_effective(DEPLOY_DIR / "50-ssc-backup.conf")
+        if sshd_errors:
+            failed += 1
+            for err in sshd_errors:
+                print(f"FAIL  {err}")
+        else:
+            print("ok    sshd applies 50-ssc-backup.conf for ssc-backup")
     return 1 if failed else 0
 
 
