@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Configure role-scoped PostgreSQL TLS 1.3 TCP access (ssc_ax_app and optional ssc_tcad_app),
-# hostssl /32 pg_hba.conf, and boot-time interface wait drop-in. Pass every active caller's flags
-# on each run; pg_hba.conf and ssc-pg-access.conf are rendered declaratively. Idempotent when
-# re-run with the same flags (keeps passwords and PostgreSQL PID unless listen/ssl changed).
+# hostssl /32 pg_hba.conf, and net.ipv4.ip_nonlocal_bind = 1 so PostgreSQL boots cleanly even if
+# a secondary/VPN interface comes up late. Pass every active caller's flags on each run;
+# pg_hba.conf and ssc-pg-access.conf are rendered declaratively. Idempotent when re-run with
+# the same flags (keeps passwords and PostgreSQL PID unless listen/ssl changed).
 #   sudo bash /opt/ssc-db/deploy/set-pg-access.sh \
 #     --ax-listen-ip <ip> --ax-client-ip <ip> [--rotate-ax-password] [--ax-password-out <file>] \
-#     [--tcad-listen-ip <ip> --tcad-client-ip <ip> [--rotate-tcad-password] [--tcad-password-out <file>]] \
-#     [--wait-tailscale]
+#     [--tcad-listen-ip <ip> --tcad-client-ip <ip> [--rotate-tcad-password] [--tcad-password-out <file>]]
 set -euo pipefail
 umask 077
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -18,8 +18,9 @@ PGACCESS_CONF=$PGCONFD/ssc-pg-access.conf
 PGHBA=$PGDATA/pg_hba.conf
 TLS_CERT=/etc/ssc-db/pg-tls/server.crt
 TLS_KEY=/etc/ssc-db/pg-tls/server.key
-DROPIN_DIR=/etc/systemd/system/postgresql.service.d
-DROPIN_FILE=$DROPIN_DIR/ssc-network-wait.conf
+SYSCTL_FILE=/etc/sysctl.d/60-ssc-db-nonlocal-bind.conf
+LEGACY_DROPIN_DIR=/etc/systemd/system/postgresql.service.d
+LEGACY_DROPIN_FILE=$LEGACY_DROPIN_DIR/ssc-network-wait.conf
 LOCK_DIR=/run/ssc-db
 LOCK_FILE=$LOCK_DIR/set-pg-access.lock
 PYTHON="$ROOT/.venv/bin/python"
@@ -39,7 +40,6 @@ TCAD_LISTEN_IP=""
 TCAD_CLIENT_IP=""
 ROTATE_TCAD=0
 TCAD_PW_OUT=""
-WAIT_TAILSCALE=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -51,7 +51,6 @@ while [ "$#" -gt 0 ]; do
     --tcad-client-ip) [ "$#" -ge 2 ] || die "missing value for $1"; TCAD_CLIENT_IP=$2; shift 2 ;;
     --rotate-tcad-password) ROTATE_TCAD=1; shift ;;
     --tcad-password-out) [ "$#" -ge 2 ] || die "missing value for $1"; TCAD_PW_OUT=$2; shift 2 ;;
-    --wait-tailscale) WAIT_TAILSCALE=1; shift ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -68,20 +67,18 @@ trap 'rm -rf "$work"' EXIT
 
 render_args=(
   "$ROOT/deploy/entrance_lib.py" render-pg-access
-  --python-bin "$PYTHON"
-  --script-path "$ROOT/deploy/entrance_lib.py"
   --conf-out "$work/ssc-pg-access.conf"
   --hba-out "$work/pg_hba.conf"
-  --dropin-out "$work/ssc-network-wait.conf"
+  --sysctl-out "$work/60-ssc-db-nonlocal-bind.conf"
 )
 [ -z "$AX_LISTEN_IP" ] || render_args+=(--ax-listen-ip "$AX_LISTEN_IP" --ax-client-ip "$AX_CLIENT_IP")
 [ -z "$TCAD_LISTEN_IP" ] || render_args+=(--tcad-listen-ip "$TCAD_LISTEN_IP" --tcad-client-ip "$TCAD_CLIENT_IP")
-[ "$WAIT_TAILSCALE" = 0 ] || render_args+=(--wait-tailscale)
 "$PYTHON" "${render_args[@]}"
 
 unique_listen_ips=$(printf '%s\n' "$AX_LISTEN_IP" "$TCAD_LISTEN_IP" | awk 'NF && !seen[$0]++')
+# Catch typos up front by checking real interface addresses (works even when ip_nonlocal_bind = 1).
 # shellcheck disable=SC2086
-"$PYTHON" "$ROOT/deploy/entrance_lib.py" wait-ips --timeout 0 $unique_listen_ips \
+"$PYTHON" "$ROOT/deploy/entrance_lib.py" check-local-ips $unique_listen_ips \
   || die "one or more listen IPs are not assigned to any interface on this host"
 
 preflight_login_role() { # preflight_login_role <login_role> <group_role> <rotate_flag> <out_file> <flag_name>
@@ -129,12 +126,13 @@ ensure_login_role() { # ensure_login_role <login_role> <group_role> <rotate_flag
 [ -z "$AX_LISTEN_IP" ] || ensure_login_role ssc_ax_app ssc_ax "$ROTATE_AX" "$AX_PW_OUT"
 [ -z "$TCAD_LISTEN_IP" ] || ensure_login_role ssc_tcad_app ssc_tcad "$ROTATE_TCAD" "$TCAD_PW_OUT"
 
-# Back up existing PostgreSQL and systemd files so a failed restart/reload leaves the service healthy.
+# Back up existing PostgreSQL and sysctl files so a failed restart/reload leaves the service healthy.
 mkdir -m 0700 "$work/prev"
 had_pgconf_bak=0; cp -p "$PGCONF" "$work/prev/postgresql.conf" && had_pgconf_bak=1
 had_pgaccess=0; [ -f "$PGACCESS_CONF" ] && cp -p "$PGACCESS_CONF" "$work/prev/ssc-pg-access.conf" && had_pgaccess=1
 had_pghba=0; [ -f "$PGHBA" ] && cp -p "$PGHBA" "$work/prev/pg_hba.conf" && had_pghba=1
-had_dropin=0; [ -f "$DROPIN_FILE" ] && cp -p "$DROPIN_FILE" "$work/prev/ssc-network-wait.conf" && had_dropin=1
+had_sysctl=0; [ -f "$SYSCTL_FILE" ] && cp -p "$SYSCTL_FILE" "$work/prev/60-ssc-db-nonlocal-bind.conf" && had_sysctl=1
+prev_nonlocal=$(cat /proc/sys/net/ipv4/ip_nonlocal_bind 2>/dev/null || echo 0)
 
 rollback_pg_config() {
   [ "$had_pgconf_bak" = 1 ] && install -m 0600 -o postgres -g postgres "$work/prev/postgresql.conf" "$PGCONF"
@@ -146,14 +144,35 @@ rollback_pg_config() {
   if [ "$had_pghba" = 1 ]; then
     install -m 0600 -o postgres -g postgres "$work/prev/pg_hba.conf" "$PGHBA"
   fi
-  if [ "$had_dropin" = 1 ]; then
-    install -m 0644 -o root -g root "$work/prev/ssc-network-wait.conf" "$DROPIN_FILE"
+  if [ "$had_sysctl" = 1 ]; then
+    install -m 0644 -o root -g root "$work/prev/60-ssc-db-nonlocal-bind.conf" "$SYSCTL_FILE"
   else
-    rm -f "$DROPIN_FILE"
+    rm -f "$SYSCTL_FILE"
   fi
-  systemctl daemon-reload >/dev/null 2>&1 || true
+  printf '%s\n' "$prev_nonlocal" > /proc/sys/net/ipv4/ip_nonlocal_bind 2>/dev/null || true
   systemctl restart postgresql >/dev/null 2>&1 || true
 }
+
+# Remove any legacy ExecStartPre wait drop-in so a missing secondary IP never blocks PostgreSQL boot.
+if [ -e "$LEGACY_DROPIN_FILE" ]; then
+  rm -f "$LEGACY_DROPIN_FILE"
+  rmdir "$LEGACY_DROPIN_DIR" 2>/dev/null || true
+  systemctl daemon-reload
+fi
+
+install -d -m 0755 -o root -g root "$(dirname "$SYSCTL_FILE")"
+if ! same_content "$work/60-ssc-db-nonlocal-bind.conf" "$SYSCTL_FILE"; then
+  install -m 0644 -o root -g root "$work/60-ssc-db-nonlocal-bind.conf" "$SYSCTL_FILE"
+fi
+if [ "$(cat /proc/sys/net/ipv4/ip_nonlocal_bind 2>/dev/null || echo 0)" != 1 ]; then
+  if command -v sysctl >/dev/null 2>&1; then
+    sysctl -q -p "$SYSCTL_FILE"
+  else
+    printf '1\n' > /proc/sys/net/ipv4/ip_nonlocal_bind
+  fi
+fi
+[ "$(cat /proc/sys/net/ipv4/ip_nonlocal_bind 2>/dev/null || echo 0)" = 1 ] \
+  || { rollback_pg_config; die "failed to enable net.ipv4.ip_nonlocal_bind = 1"; }
 
 pg_need_restart=0
 pg_need_reload=0
@@ -170,12 +189,6 @@ fi
 if ! same_content "$work/pg_hba.conf" "$PGHBA"; then
   install -m 0600 -o postgres -g postgres "$work/pg_hba.conf" "$PGHBA"
   pg_need_reload=1
-fi
-
-install -d -m 0755 -o root -g root "$DROPIN_DIR"
-if ! same_content "$work/ssc-network-wait.conf" "$DROPIN_FILE"; then
-  install -m 0644 -o root -g root "$work/ssc-network-wait.conf" "$DROPIN_FILE"
-  systemctl daemon-reload
 fi
 
 if [ "$pg_need_restart" = 1 ]; then

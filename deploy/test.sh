@@ -1601,8 +1601,56 @@ docker exec -e PGPASSWORD="$tcad_pw" "$CLIENT" psql -X -q -At -v ON_ERROR_STOP=1
   || fail "nginx /healthz failed after restore.sh --replace"
 verify >/dev/null || fail "verify.py failed after DE-P1b restore.sh --replace"
 
-# Confirm ExecStartPre interface-wait drop-in succeeds on postgresql restart.
-in_box systemctl restart postgresql || fail "postgresql restart failed with ssc-network-wait.conf drop-in"
+# 6. ip_nonlocal_bind boot resilience:
+#    (a) Any legacy ssc-network-wait.conf drop-in is removed by set-pg-access.sh.
+#    (b) With a configured listen IP absent from the host, systemctl restart postgresql succeeds and Unix socket works.
+#    (c) Once that IP is attached to the interface, remote TLS 1.3 succeeds WITHOUT restarting PostgreSQL.
+in_box bash -c '
+  set -euo pipefail
+  command -v ip >/dev/null 2>&1 || dnf -q -y install iproute >/dev/null
+  mkdir -p /etc/systemd/system/postgresql.service.d
+  printf "[Service]\nExecStartPre=/bin/false\n" > /etc/systemd/system/postgresql.service.d/ssc-network-wait.conf
+  systemctl daemon-reload
+'
+iface_cidr=$(in_box bash -c "ip -4 -o addr show | awk '\$4 ~ /^${address}\// {print \$2, \$4; exit}'")
+box_iface=$(printf '%s\n' "$iface_cidr" | awk '{print $1}')
+box_prefix=$(printf '%s\n' "$iface_cidr" | awk '{print $2}' | cut -d/ -f2)
+[ -n "$box_iface" ] && [ -n "$box_prefix" ] || fail "could not determine box interface/prefix for $address"
+late_ip="${address%.*}.250"
+[ "$late_ip" != "$address" ] && [ "$late_ip" != "$client_ip" ] || late_ip="${address%.*}.249"
+
+in_box ip addr add "${late_ip}/${box_prefix}" dev "$box_iface"
+in_box bash "$SRC/deploy/set-pg-access.sh" \
+  --ax-listen-ip "$address" --ax-client-ip "$client_ip" \
+  --tcad-listen-ip "$late_ip" --tcad-client-ip "$client_ip" >/dev/null \
+  || fail "set-pg-access.sh with secondary listen IP failed"
+if in_box test -e /etc/systemd/system/postgresql.service.d/ssc-network-wait.conf; then
+  fail "set-pg-access.sh did not remove legacy ssc-network-wait.conf drop-in"
+fi
+[ "$(in_box cat /proc/sys/net/ipv4/ip_nonlocal_bind)" = 1 ] \
+  || fail "net.ipv4.ip_nonlocal_bind is not 1"
+# Confirm typo check still rejects an unassigned IP even with ip_nonlocal_bind = 1.
+if in_box bash "$SRC/deploy/set-pg-access.sh" \
+  --ax-listen-ip 192.0.2.99 --ax-client-ip "$client_ip" >/dev/null 2>&1; then
+  fail "set-pg-access.sh accepted unassigned IP after ip_nonlocal_bind = 1"
+fi
+
+# Detach late_ip, restart PostgreSQL, and verify local socket + PostgREST work with late_ip absent.
+in_box ip addr del "${late_ip}/${box_prefix}" dev "$box_iface"
+in_box systemctl restart postgresql || fail "postgresql restart failed when secondary listen IP was absent"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select 1')" = 1 ] \
+  || fail "local Unix socket query failed while secondary listen IP was absent"
 wait_for 30 verify
+pg_pid_nonlocal=$(in_box systemctl show -p MainPID --value postgresql)
+
+# Attach late_ip back WITHOUT restarting PostgreSQL and verify remote TLS 1.3 works on late_ip.
+in_box ip addr add "${late_ip}/${box_prefix}" dev "$box_iface"
+docker exec -e PGPASSWORD="$tcad_pw" "$CLIENT" psql -X -q -At -v ON_ERROR_STOP=1 \
+  "host=db-test.example.invalid hostaddr=$late_ip port=5432 dbname=ssc user=ssc_tcad_app sslmode=verify-full sslrootcert=/tmp/ca.crt" \
+  -c "select ssc.tcad_machines('ssc01', now(), now() + interval '1 hour')->>'result'" | grep -qx 'ok' \
+  || fail "remote TLS 1.3 to newly attached IP failed without PostgreSQL restart"
+[ "$(in_box systemctl show -p MainPID --value postgresql)" = "$pg_pid_nonlocal" ] \
+  || fail "PostgreSQL PID changed unexpectedly"
+in_box ip addr del "${late_ip}/${box_prefix}" dev "$box_iface"
 
 printf '\nok: %s\n' "$IMAGE"

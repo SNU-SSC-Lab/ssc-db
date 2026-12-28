@@ -77,14 +77,13 @@ sudo bash /opt/ssc-db/deploy/set-certificate.sh /path/to/server.crt /path/to/ser
 #    첫 생성이나 --rotate-*-password 시에만 --*-password-out <파일>에 0600으로 비밀번호를 기록한다.
 sudo bash /opt/ssc-db/deploy/set-pg-access.sh \
   --ax-listen-ip <DB_AX_IP> --ax-client-ip <AX_CLIENT_IP> --ax-password-out /root/ax-app.pw \
-  --tcad-listen-ip <DB_TCAD_IP> --tcad-client-ip <TCAD_CLIENT_IP> --tcad-password-out /root/tcad-app.pw \
-  --wait-tailscale
+  --tcad-listen-ip <DB_TCAD_IP> --tcad-client-ip <TCAD_CLIENT_IP> --tcad-password-out /root/tcad-app.pw
 
 # 3. 빈 DB에서 유닉스 소켓 peer 인증으로 첫 운영진 등록·승격 (재실행 멱등, 중복 member_events 없음)
 sudo bash /opt/ssc-db/deploy/bootstrap-operator.sh U0OP01 operator@example.com "Operator" --linux-account ssc01
 ```
 
-- `set-pg-access.sh`는 `conf.d/ssc-pg-access.conf` (`ssl = on`, `ssl_min_protocol_version = 'TLSv1.3'`, `password_encryption = 'scram-sha-256'`), 역할별 `/32` `hostssl`만 허용하고 나머지 TCP를 전부 `reject`하는 `pg_hba.conf`, 부팅 시 바인딩 IP를 기다리는 `postgresql.service.d/ssc-network-wait.conf`를 선언적으로 관리한다.
+- `set-pg-access.sh`는 `conf.d/ssc-pg-access.conf` (`ssl = on`, `ssl_min_protocol_version = 'TLSv1.3'`, `password_encryption = 'scram-sha-256'`), 역할별 `/32` `hostssl`만 허용하고 나머지 TCP를 전부 `reject`하는 `pg_hba.conf`, `/etc/sysctl.d/60-ssc-db-nonlocal-bind.conf` (`net.ipv4.ip_nonlocal_bind = 1`)을 선언적으로 관리한다. 부팅 시 사설망 주소가 아직 없어도 PostgreSQL이 정상 기동하고, 주소가 붙는 순간 재시작 없이 원격 TLS 연결을 받는다.
 - 같은 플래그로 다시 실행하면 비밀번호를 바꾸지 않고 PostgreSQL도 재시작하지 않는다. 재시작·리로드·TLS 1.3 핸드셰이크에 실패하면 이전 설정으로 자동 되돌린다.
 - `ssc_ax_app`과 `ssc_tcad_app`은 각각 `ssc_ax`와 `ssc_tcad`의 `LOGIN INHERIT` 멤버이며 직접 표·함수 권한을 가지지 않는다. `deploy/backup_lib.py`의 권한 불변식과 `tests/test_contract.py`가 이를 유지한다.
 
