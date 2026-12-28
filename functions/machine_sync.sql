@@ -32,7 +32,7 @@ begin
   perform ssc._measured_at(seat ->> 'last_used_at') from jsonb_array_elements(p_sample -> 'seats') seat;
   s := jsonb_populate_record(null::ssc.machine_samples, p_sample);
   s.machine_id := p_machine;
-  s.sampled_at := ssc._measured_at(p_sample ->> 'taken_at');
+  s.sampled_at := least(ssc._measured_at(p_sample ->> 'taken_at'), now());
   return s;
 end $$;
 
@@ -66,28 +66,43 @@ as $$
 $$;
 
 -- p_waiting is [{"reservation_id", "linux_account", "since"}]: a reservation that runs without its seats, an account
--- whose calculation holds them, and since when. After an hour one event tells it, once for each reservation.
-create or replace function ssc._note_waiting(p_machine text, p_waiting jsonb)
+-- whose calculation holds them, and since when. Waiting counts as use, so nobody loses a reservation that way.
+-- After an hour one event tells it, once for each reservation.
+create or replace function ssc._note_waiting(s ssc.machine_samples, p_waiting jsonb)
 returns void
 language sql volatile
 as $$
+  update ssc.reservations r set last_used_at = greatest(r.last_used_at, s.sampled_at)
+   where r.machine_id = s.machine_id and ssc._runs(r)
+     and r.id in (select (w ->> 'reservation_id')::uuid from jsonb_array_elements(p_waiting) w);
   insert into ssc.reservation_events (machine_id, reservation_id, member_id, actor, action, detail)
   select r.machine_id, r.id, r.member_id, 'tcad', 'waiting_for_calculation',
          jsonb_build_object('linux_accounts', jsonb_agg(w.linux_account), 'since', min(ssc._measured_at(w.since)))
     from jsonb_to_recordset(p_waiting) w (reservation_id uuid, linux_account text, since text)
-    join ssc.reservations r on r.id = w.reservation_id and r.machine_id = p_machine
+    join ssc.reservations r on r.id = w.reservation_id and r.machine_id = s.machine_id and ssc._runs(r)
    where ssc._measured_at(w.since) <= now() - interval '1 hour'
    group by r.id
   on conflict (reservation_id) where action = 'waiting_for_calculation' do nothing
 $$;
 
+-- Whether a reservation of the account's member runs now.
+create or replace function ssc._has_reservation(p_machine text, p_account text)
+returns boolean
+language sql stable
+as $$
+  select exists (select from ssc.reservations r join ssc.members m on m.id = r.member_id
+                  where r.machine_id = p_machine and m.linux_account = p_account and ssc._runs(r))
+$$;
+
+-- A request is over when the PC has done it, or when the account has a reservation again: that protects what it runs.
 create or replace function ssc._finish_stop_requests(p_machine text, p_stopped jsonb)
 returns void
 language sql volatile
 as $$
   update ssc.stop_requests set finished_at = now()
    where machine_id = p_machine and finished_at is null
-     and id in (select value::bigint from jsonb_array_elements_text(p_stopped))
+     and (id in (select value::bigint from jsonb_array_elements_text(p_stopped))
+          or ssc._has_reservation(p_machine, linux_account))
 $$;
 
 -- What the PC acts on: the reservations that run or start within a day, the capacities and what is asked of it.
@@ -129,10 +144,11 @@ begin
   if not found then
     return ssc._answer('not_found');
   end if;
+  perform ssc._begin_the_ten_minutes(p_machine);
   perform ssc._store_sample(s);
   perform ssc._note_use(s);
+  perform ssc._note_waiting(s, p_sample -> 'waiting');
   perform ssc._settle_takeovers(p_machine, s.sampled_at);
-  perform ssc._note_waiting(p_machine, p_sample -> 'waiting');
   perform ssc._finish_stop_requests(p_machine, p_sample -> 'stopped');
   return ssc._answer('ok', ssc._work_for_pc(p_machine));
 end $$;
@@ -158,9 +174,7 @@ begin
                   where machine_id = p_machine and linux_account = p_account and finished_at is null)
       then 'already_asked'
     when ssc._no_news(p_machine) then 'no_news'
-    when exists (select from ssc.reservations r join ssc.members m on m.id = r.member_id
-                  where r.machine_id = p_machine and m.linux_account = p_account and ssc._runs(r))
-      then 'has_reservation'
+    when ssc._has_reservation(p_machine, p_account) then 'has_reservation'
     when not exists (select from ssc._newest_sample(p_machine) s, jsonb_array_elements(s.seats) seat
                       where seat ->> 'linux_account' = p_account)
       then 'nothing_runs' end;

@@ -28,6 +28,15 @@ as $$
   select * from ssc.members where linux_account = p_linux_account and active
 $$;
 
+-- Whether a member may have reservations: active, with an account on the PC. A writer that waited for the lock on
+-- the machine asks again, because the member may just have lost one of the two.
+create or replace function ssc._may_reserve(p_member_id bigint)
+returns boolean
+language sql stable
+as $$
+  select exists (select from ssc.members where id = p_member_id and active and linux_account is not null)
+$$;
+
 create or replace function ssc._answer(p_result text, p_fields jsonb default '{}')
 returns jsonb
 language sql immutable
@@ -238,9 +247,7 @@ begin
   if not found then
     return ssc._answer('not_found');
   end if;
-  -- Read again under the lock: the member may just have been deactivated.
-  perform from ssc.members where id = p_me.id and active and linux_account is not null for update;
-  if not found then
+  if not ssc._may_reserve(p_me.id) then
     return ssc._answer('no_account');
   end if;
   v_refusal := coalesce(
@@ -290,7 +297,7 @@ declare
   r ssc.reservations := ssc._lock_reservation(p_id);
   v_end timestamptz := case when r.starts_at > now() then p_ends_at else greatest(p_ends_at, now()) end;
   v_refusal jsonb := case
-    when p_me.id is null then ssc._answer('no_account')
+    when not ssc._may_reserve(p_me.id) then ssc._answer('no_account')
     when r.id is null or r.member_id <> p_me.id then ssc._answer('not_found')
     when r.state = 'cancelled' or r.ends_at <= now() then ssc._answer('finished')
     when not ssc._is_time(p_ends_at) or v_end <= r.starts_at then ssc._answer('bad_time')
@@ -333,7 +340,7 @@ begin
   return ssc._answer(v_result);
 end $$;
 
--- A deactivated member keeps nothing: what runs ends now, what waits is cancelled, a takeover is withdrawn.
+-- A member who may not reserve keeps nothing: what runs ends now, what waits is cancelled, a takeover is withdrawn.
 -- The caller has locked the machines with _lock_machines.
 create or replace function ssc._end_reservations(p_member_id bigint, p_actor text)
 returns void

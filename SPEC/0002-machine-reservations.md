@@ -20,10 +20,10 @@
 2. **묶음은 표의 한 줄이다.** 예약의 자리는 `bundles`의 한 줄과 똑같아야 한다. 메모리는 1 이상, `resources.per_reservation` 이하의 정수다. 아니면 `out_of_range`다.
 3. **겹침은 기계마다 본다.** 한 부원의 예약은 같은 기계에서 겹칠 수 없다. 자기가 연 이어받기도 요청한 때부터 예약으로 센다.
 4. **열린 이어받기는 시간을 잡아 둔다.** 앞 예약과 새 예약 가운데 하나만 돌게 된다. 그래서 둘이 겹치는 동안은 자원마다 큰 쪽을 세고, 앞 예약이 끝난 뒤는 새 예약의 양을 센다. 앞 예약을 늘릴 때는 이 몫을 세지 않는다.
-5. **쓴 기록은 늦게 와도 센다.** 쓰지 않은 시간은 예약의 시작과 `last_used_at` 가운데 늦은 쪽부터 센다. 요청한 뒤에 쓴 기록이 오면 이어받기는 `withdrawn`이 된다. 요청할 때 이미 `in_use`였어야 하는 기록이 뒤늦게 와도 같다.
-6. **PC가 말하기 전에는 예약을 빼앗지 않는다.** 앞 예약은 `closes_at`이거나 그 뒤에 잰 표본이 와야 끝난다. 앞 예약이 먼저 끝나거나 취소되면 새 예약을 바로 넣는다. 끝 시각이 되어 저절로 끝났으면 다음 `tcad_sync`가 넣는다.
+5. **쓴 기록은 늦게 와도 센다.** 쓰지 않은 시간은 예약의 시작과 `last_used_at` 가운데 늦은 쪽부터 센다. 요청한 뒤에 쓴 기록이 오면 이어받기는 `withdrawn`이 된다. 요청할 때 이미 `in_use`였어야 하는 기록이 뒤늦게 와도 같다. 자기 예약의 자리를 남의 계산 때문에 받지 못하고 기다린 시간도 쓴 것으로 센다. PC가 `waiting`으로 알린다.
+6. **PC가 말하기 전에는 예약을 빼앗지 않는다.** 앞사람의 10분은 PC가 이어받기를 안 때부터 센다. PC가 꺼져 있어 10분이 지나도록 몰랐으면, 돌아온 첫 `tcad_sync`에서 `closes_at`을 10분 뒤로 다시 정한다. 앞 예약은 `closes_at`이거나 그 뒤에 잰 표본이 와야 끝난다. 앞 예약이 먼저 끝나거나 취소되면 새 예약을 바로 넣는다. 끝 시각이 되어 저절로 끝났으면 다음 `tcad_sync`가 넣는다.
 7. **새 예약을 넣지 못하면 앞 예약이 이어진다.** 그사이 운영자가 한도를 낮췄거나, 새 예약의 끝이 이미 지났을 때다. 이어받기는 `done`이 되고 이유는 `takeover_refused` 기록에 남는다.
-8. **부원이 비활성이 되면** 진행 중인 예약은 지금 끝나고, 앞으로의 예약은 취소되고, 그 부원이 연 이어받기는 `withdrawn`이 된다. `op_update_member`와 `ax_set_active`가 한다.
+8. **예약은 활성이고 PC 계정이 있는 부원만 갖는다.** 부원이 비활성이 되거나 계정을 잃으면 진행 중인 예약은 지금 끝나고, 앞으로의 예약은 취소되고, 그 부원이 연 이어받기는 `withdrawn`이 된다. `op_update_member`와 `ax_set_active`가 한다.
 9. **이름은 본인과 운영자에게만 보인다.** 자리를 쥔 사람의 이름도 같다. 부원 명단에 없는 계정은 운영자에게 계정 이름으로 보인다.
 
 규칙의 숫자는 한 곳에만 있다.
@@ -34,7 +34,7 @@
 | 묶음과 기본 메모리 | 표 `bundles`. 바꾸는 함수는 없다. 새 migration으로 바꾼다 |
 | 시작 전 예약의 수 | 함수 `_waiting` |
 | 이어받기까지의 시간 | 함수 `_in_use` |
-| 앞사람이 돌아올 시간 | 함수 `_take_over` |
+| 앞사람이 돌아올 시간 | 함수 `_take_over`, `_begin_the_ten_minutes`, `_takeover_refusal` |
 | 표본이 끊겼다고 보는 시간(5분) | 함수 `_no_news` |
 | 기다린다고 알리기까지의 시간 | 함수 `_note_waiting` |
 
@@ -111,7 +111,7 @@
 | `operator_cancelled` | 운영자가 예약을 끝냈다 | 예약한 부원 |
 | `takeover_asked` | 이어받기를 눌렀다 | 앞사람 |
 | `taken_over` | 앞 예약이 끝나고 새 예약이 시작했다 | 앞사람 |
-| `takeover_withdrawn` | 앞사람이 다시 썼거나, 누른 부원이 비활성이 됐다 | 누른 부원 |
+| `takeover_withdrawn` | 앞사람이 다시 썼거나, 누른 부원이 비활성이 되거나 계정을 잃었다 | 누른 부원 |
 | `takeover_refused` | 새 예약을 넣지 못했다 | 누른 부원 |
 | `waiting_for_calculation` | 예약이 시작했는데 남의 계산을 오래 기다린다. 예약마다 한 번이다 | 기다리는 부원 |
 | `calculation_stop_asked` | 운영자가 계산을 끊어 달라고 했다 | 계정의 부원. 명단에 없으면 비어 있다 |
@@ -123,7 +123,7 @@
 
 - `p_sample`에 꼭 있어야 하는 것: `taken_at`, `cpu_percent`, `ram_used_gib`, `ram_total_gib`, `disk_free_gib`, `accounts`, `seats`. 자리 하나는 `resource`, `linux_account`, `last_used_at`이다.
 - 없어도 되는 것: `stopped`(끊기를 마친 요청의 ID)와 `waiting`(자리를 받지 못한 예약). `waiting` 하나는 `reservation_id`, 막고 있는 `linux_account`, 기다리기 시작한 때 `since`다.
-- 시각에는 시간대가 있어야 하고 지금보다 5분 넘게 앞설 수 없다. 틀린 표본은 오류 코드 `22023`이고 아무것도 저장하지 않는다.
+- 시각에는 시간대가 있어야 하고 지금보다 5분 넘게 앞설 수 없다. 틀린 표본은 오류 코드 `22023`이고 아무것도 저장하지 않는다. `taken_at`이 5분 안에서 앞서면 지금으로 본다.
 - 답은 `not_found`(기계가 없음)이거나 `ok`다. `ok`에는 아래가 있다.
 
 | 항목 | 내용 |
@@ -132,7 +132,7 @@
 | `reservations` | 진행 중이거나 24시간 안에 시작할 예약. `linux_account`가 더 있다 |
 | `capacity` | 자원마다의 용량 |
 | `takeovers` | 열린 이어받기. `id`, `reservation_id`, 앞사람의 `linux_account`, `requested_at`, `closes_at` |
-| `stop_requests` | 끝나지 않은 요청. `id`, `linux_account`, `reason`, `requested_at` |
+| `stop_requests` | 끝나지 않은 요청. `id`, `linux_account`, `reason`, `requested_at`. 그 계정의 예약이 시작하면 요청은 끝난다 |
 
 ## 정상 흐름·장애·충돌·복구
 
@@ -150,16 +150,16 @@
 | ID | Given / When | Then | 검증 증거 |
 | --- | --- | --- | --- |
 | 01 | 부원 여덟 명의 무작위 요청 1,500건. 시간이 흐르고 쓰는 사람이 바뀐다 | 모든 답이 느린 기준 구현과 같다. 요청마다 표의 행이 아래의 여섯 가지를 지킨다 | `test_1500_requests_get_the_answers_of_the_rules` |
-| 02 | 3시간 넘게 쓰지 않은 예약을 이어받는다. 한 번도 쓰지 않은 예약도 같다 | `asked`. 10분 뒤의 표본에서 앞 예약이 끝나고 새 예약이 시작한다 | `test_defect_1_an_idle_holder_kept_the_pc_for_three_weeks`, `test_defect_2_a_holder_who_never_came_could_not_be_replaced`, `test_the_one_before_is_told_and_has_ten_minutes` |
+| 02 | 3시간 넘게 쓰지 않은 예약을 이어받는다. 한 번도 쓰지 않은 예약도 같다 | `asked`. PC가 알고 10분 뒤의 표본에서 앞 예약이 끝나고 새 예약이 시작한다. PC의 시계가 앞서도 10분은 줄지 않는다 | `test_defect_1_an_idle_holder_kept_the_pc_for_three_weeks`, `test_defect_2_a_holder_who_never_came_could_not_be_replaced`, `test_the_one_before_is_told_and_has_ten_minutes`, `test_the_ten_minutes_begin_when_the_pc_hears_of_it`, `test_a_pc_whose_clock_is_ahead_ends_nothing_early` |
 | 03 | 그 10분 안에 앞사람이 다시 쓴다. 또는 늘리기만 한다 | 쓰면 `withdrawn`이고 앞 예약이 이어진다. 늘리기만 하면 이어받기가 그대로 간다 | `test_who_uses_tcad_again_keeps_the_reservation`, `test_extending_is_no_use` |
 | 04 | 이어받기가 열린 동안 다른 부원이 그 시간을 예약한다 | `short`. 앞 예약과 새 예약이 모두 쓰지 않는 양은 예약된다 | `test_nobody_else_gets_the_time_while_it_is_open`, `test_what_neither_of_the_two_needs_stays_free` |
-| 05 | 화면이 보여 준 예약마다 이어받기를 누른다 | `can_take_over`가 참인 것만 `asked`다 | `test_defect_4_the_page_offered_what_the_action_refused` |
-| 06 | 예약이 있는 부원이 비활성이 된다. 예약과 비활성이 같은 순간에 온다 | 남는 예약이 없다 | `test_defect_3_a_deactivated_member_kept_the_reservations`, `test_a_member_deactivated_at_the_same_moment_keeps_no_reservation` |
+| 05 | 화면이 보여 준 예약마다 이어받기를 누른다 | `can_take_over`가 참인 것만 `asked`다 | `test_defect_4_the_page_offered_what_the_action_refused`, `test_a_closed_machine_takes_no_questions`, `test_the_page_offers_nothing_to_who_has_a_reservation_now` |
+| 06 | 예약이 있는 부원이 비활성이 되거나 계정을 잃는다. 예약이나 연장과 비활성이 같은 순간에 온다 | 남는 예약이 없다 | `test_defect_3_a_deactivated_member_kept_the_reservations`, `test_a_member_deactivated_at_the_same_moment_keeps_no_reservation`, `test_an_extension_that_waited_for_the_deactivation_gets_nothing`, `test_who_loses_the_account_leaves_the_place_too` |
 | 07 | 24명이 같은 순간에 PC 전체를 예약한다. 다섯 번 되풀이한다 | 한 명만 `booked`이고 23명은 `short`다. 잠금을 뺀 복사본에서는 여럿이 `booked`다 | `test_one_of_24_who_reserve_at_once_gets_the_pc`, `test_without_the_lock_more_than_one_gets_the_pc` |
 | 08 | 묶음이 아닌 자리, 한도를 넘는 메모리, 말이 안 되는 시각, 겹치는 예약, 세 번째 시작 전 예약 | `out_of_range`, `bad_time`, `overlaps`, `too_many` | `test_only_a_bundle_can_be_reserved`, `test_times_that_make_no_sense`, `test_the_reservations_of_one_member_never_overlap`, `test_two_reservations_may_wait_and_the_running_one_does_not_count` |
 | 09 | 다른 부원과 운영자가 화면을 본다 | 이름과 계정은 본인과 운영자에게만 온다 | `test_names_are_for_the_member_and_for_operators`, `test_who_holds_a_seat_is_for_the_holder_and_for_operators` |
-| 10 | 운영자가 계산 끊기를 요청하고 PC가 답한다. 부원이 요청한다 | `asked`, 다음 `tcad_sync`에 요청이 온다. PC가 `stopped`로 답하면 사라진다. 부원은 거절된다 | `test_an_operator_asks_and_the_pc_answers`, `test_only_an_operator_may` |
-| 11 | 자리를 받지 못한 예약이 1시간을 넘긴다 | 기록 `waiting_for_calculation`이 예약마다 한 번 남는다 | `test_an_hour_of_waiting_for_a_calculation_is_told_once` |
+| 10 | 운영자가 계산 끊기를 요청하고 PC가 답한다. 부원이 요청한다 | `asked`, 다음 `tcad_sync`에 요청이 온다. PC가 `stopped`로 답하거나 그 계정이 다시 예약하면 사라진다. 부원은 거절된다 | `test_an_operator_asks_and_the_pc_answers`, `test_a_new_reservation_ends_the_request`, `test_only_an_operator_may` |
+| 11 | 자리를 받지 못한 예약이 1시간을 넘긴다 | 기록 `waiting_for_calculation`이 예약마다 한 번 남는다. 기다린 예약은 이어받을 수 없다 | `test_an_hour_of_waiting_for_a_calculation_is_told_once`, `test_waiting_is_told_of_reservations_that_run`, `test_who_waits_for_a_calculation_does_not_lose_the_reservation` |
 | 12 | 틀린 표본과 같은 표본 두 번 | `22023`이고 저장하지 않는다. 두 번째는 바꾸는 것이 없다 | `test_a_malformed_sample_is_refused`, `test_the_same_sample_twice_changes_nothing` |
 | 13 | 예약 250건이 있는 DB에서 함수를 50번씩 부른다 | DB 안의 실행 시간 p95가 `ax_reserve`와 `ax_take_over`는 20 ms 이하, `tcad_sync`는 50 ms 이하다 | `test_p95_with_250_reservations_is_under_20_ms`, `test_p95_with_250_reservations_is_under_50_ms` |
 | 14 | 역할이 자기 것이 아닌 함수를 부르거나 표를 읽는다. 설치한 PostgREST에 `ssc_tcad`의 토큰을 보낸다 | 모두 403이다 | `tests/test_contract.py`, `deploy/verify.py` |
@@ -169,7 +169,7 @@
 
 - 겹치는 예약의 합이 용량을 넘지 않는다.
 - 3시간 안에 쓴 예약은 남의 요청으로 끝나지 않는다.
-- 3시간 넘게 쓰지 않은 예약은 요청하고 10분 뒤의 `tcad_sync`에서 끝난다. 그사이에 쓰면 끝나지 않는다.
+- 3시간 넘게 쓰지 않은 예약은 PC가 이어받기를 알고 10분 뒤의 `tcad_sync`에서 끝난다. 그사이에 쓰면 끝나지 않는다.
 - 이어받기가 `done`이면 요청한 부원의 예약이 시작했거나, 넣지 못한 이유가 기록에 있다.
 - 이어받기가 열린 동안 다른 부원의 예약과 연장은 잡아 둔 시간에 들어가지 못한다.
 - 한 부원의 예약은 한 번에 하나만 진행된다.

@@ -122,6 +122,21 @@ class WorkTest(TcadTest):
         self.assertEqual(set(detail["linux_accounts"]), {"ssc02", "ssc-admin"})
         self.assertEqual(round((self.at(0) - utc(detail["since"])).total_seconds() / 3600), 1)
 
+    def test_waiting_is_told_of_reservations_that_run(self):
+        over, later = self.reserve(1, 0, 1), self.reserve(2, 5, 6)
+        self.pass_time(2)
+        self.sync(waiting=[{"reservation_id": r, "linux_account": "ssc03", "since": self.at(-1)} for r in (over, later)])
+        self.assertNotIn("waiting_for_calculation", [action for action, _ in self.events()])
+
+    def test_who_waits_for_a_calculation_does_not_lose_the_reservation(self):
+        held = self.reserve(1, 0, 24)
+        self.pass_time(4)
+        self.sync(waiting=[{"reservation_id": held, "linux_account": "ssc-admin", "since": self.at(-4)}])
+        self.assertEqual(self.take_over(2, held, 6)["result"], "in_use")
+        self.pass_time(3)
+        self.sync()
+        self.assertEqual(self.take_over(2, held, 6)["result"], "asked")
+
     def test_p95_with_250_reservations_is_under_50_ms(self):
         self.fill_calendar(250)
         self.reserve(1, 0, 20, EDIT)
@@ -155,6 +170,13 @@ class StopTest(TcadTest):
         self.assertEqual([(s["linux_account"], s["reason"]) for s in asked], [("ssc01", "the next one waits")])
         self.assertEqual(self.sync(stopped=[asked[0]["id"]])["stop_requests"], [])
         self.assertEqual(self.stop(), "nothing_runs")
+
+    def test_a_new_reservation_ends_the_request(self):
+        self.sync(("sdevice", 1, 0))
+        self.assertEqual(self.stop(), "asked")
+        self.reserve(1, 0, 2)
+        self.assertEqual(self.sync(("sdevice", 1, 0))["stop_requests"], [])
+        self.assertEqual(self.stop(), "has_reservation")
 
     def test_an_account_without_a_member_can_be_stopped(self):
         self.sync(seats=[{"resource": "sprocess", "linux_account": "ssc-admin", "last_used_at": self.at(0)}])

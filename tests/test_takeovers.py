@@ -23,6 +23,7 @@ class DefectTest(TcadTest):
         self.pass_time(5)
         self.sync(("swb", 1, 4))
         self.assertEqual(self.take_over(2, held, 4)["result"], "asked")
+        self.sync(("swb", 1, 4))
         self.pass_time(TEN_MINUTES)
         self.sync(("swb", 1, 4 + TEN_MINUTES))
         self.assertEqual([r["amounts"] for r in self.mine(2)], [ALL])
@@ -33,6 +34,7 @@ class DefectTest(TcadTest):
         self.pass_time(3)
         self.sync()
         self.assertEqual(self.take_over(2, held, 4)["result"], "asked")
+        self.sync()
         self.pass_time(TEN_MINUTES)
         self.sync()
         self.assertEqual([r["amounts"] for r in self.mine(2)], [ALL])
@@ -81,7 +83,8 @@ class TakeoverTest(TcadTest):
         return new
 
     def later(self) -> None:
-        """Ten minutes pass, and the PC tells that nobody came."""
+        """The PC hears of the takeover, ten minutes pass, and it tells that nobody came."""
+        self.sync()
         self.pass_time(TEN_MINUTES)
         self.sync()
 
@@ -116,6 +119,24 @@ class TakeoverTest(TcadTest):
         self.pass_time(TEN_MINUTES)
         self.sync(("swb", 1, TEN_MINUTES + 0.005))
         self.assertEqual((self.ids(1), self.ids(2)), ([self.held], []))
+
+    def test_the_ten_minutes_begin_when_the_pc_hears_of_it(self):
+        new = self.ask()
+        self.pass_time(0.5)
+        told = self.sync()["takeovers"]
+        self.assertEqual([(t["id"], round((utc(t["closes_at"]) - self.at(0)).total_seconds() / 60)) for t in told],
+                         [(told[0]["id"], 10)])
+        self.assertEqual((self.ids(1), self.ids(2)), ([self.held], []))
+        self.pass_time(TEN_MINUTES)
+        self.sync()
+        self.assertEqual((self.ids(1), self.ids(2)), ([], [new]))
+
+    def test_a_pc_whose_clock_is_ahead_ends_nothing_early(self):
+        self.ask()
+        self.sync()
+        self.pass_time(0.1)
+        self.sync(ago=-0.08)
+        self.assertEqual(self.ids(1), [self.held])
 
     def test_extending_is_no_use(self):
         new = self.ask()
@@ -153,6 +174,19 @@ class TakeoverTest(TcadTest):
         self.assertEqual(self.ids(1), [self.held])
         self.assertEqual(self.events()[-1], ("takeover_withdrawn", "ssc02"))
 
+    def test_who_loses_the_account_leaves_the_place_too(self):
+        def without_account(member: int) -> None:
+            self.assertEqual(self.call("op_update_member", p_token_hash=digest("9"), p_member_id=member, p_role="member",
+                                       p_linux_account=None, p_active=True), "updated")
+        self.ask()
+        without_account(2)
+        self.later()
+        self.assertEqual(self.ids(1), [self.held])
+        self.assertEqual(self.events()[-1], ("takeover_withdrawn", None))
+        self.reserve(1, 48, 50)
+        without_account(1)
+        self.reserve(3, 0, 100)
+
     def test_the_one_before_stays_when_the_new_one_no_longer_fits(self):
         self.addCleanup(self.owner.execute,
                         "update ssc.resources set capacity = 36, per_reservation = 36 where name = 'ram_gib'")
@@ -166,7 +200,7 @@ class TakeoverTest(TcadTest):
     def test_the_one_before_stays_when_the_pc_was_away_until_the_new_end(self):
         self.ask(ends=1)
         self.pass_time(2)
-        self.sync()
+        self.later()
         self.assertEqual((self.ids(1), self.ids(2)), ([self.held], []))
         self.assertEqual(self.events()[-1], ("takeover_refused", "ssc02"))
 
@@ -220,7 +254,14 @@ class TakeoverTest(TcadTest):
     def test_a_closed_machine_takes_no_questions(self):
         self.addCleanup(self.owner.execute, "update ssc.machines set open = true, closed_reason = null")
         self.call("op_set_open", p_token_hash=digest("9"), p_machine="pc", p_open=False, p_reason="repair")
+        self.assertFalse(self.page(2)["reservations"][0]["can_take_over"])
         self.assertEqual(self.take_over(2, self.held, 6), {"result": "closed", "reason": "repair"})
+
+    def test_the_page_offers_nothing_to_who_has_a_reservation_now(self):
+        own = self.reserve(3, 0.1, 1, EDIT)
+        shown = {r["id"]: r["can_take_over"] for r in self.page(3)["reservations"]}
+        self.assertEqual(shown, {self.held: False, own: False})
+        self.assertEqual(self.take_over(3, self.held, 6), {"result": "overlaps", "id": own})
 
     # ---------------------------------------------------------------- the time that it holds
 
@@ -256,6 +297,7 @@ class TakeoverTest(TcadTest):
     def test_a_deactivation_and_a_sample_at_the_same_moment_start_it_once(self):
         for _ in range(10):
             new = self.ask()
+            self.sync()
             self.pass_time(TEN_MINUTES)
             sample = {"taken_at": self.at(0).isoformat(), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60,
                       "disk_free_gib": 1, "accounts": [], "seats": []}

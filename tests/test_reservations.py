@@ -1,6 +1,8 @@
 """Reserving a machine, changing it, and what an operator sets (SPEC-0002)."""
 import json
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 import psycopg
@@ -272,6 +274,20 @@ class ReservationsTest(TcadTest):
             race(self.stack.owner_url, [(RESERVE, ("ssc01", Jsonb(ALL))),
                                         ("select ssc.ax_set_active('U0M01', false, 'test')", ())])
             self.assertEqual(self.one("select count(*) from ssc.reservations where state = 'booked'"), 0)
+
+    def test_an_extension_that_waited_for_the_deactivation_gets_nothing(self):
+        held = self.reserve(1, 0, 2)
+        url = self.stack.owner_url
+        with psycopg.connect(url) as extending, psycopg.connect(url) as deactivating, ThreadPoolExecutor(1) as pool:
+            extending.execute("select now()")          # so its now() is before the end that the deactivation writes
+            deactivating.execute("select ssc.ax_set_active('U0M01', false, 'test')")
+            answer = pool.submit(lambda: extending.execute(EXTEND, ("ssc01", held)).fetchone()[0])
+            waited = time.monotonic() + 30
+            while not self.one("select count(*) from pg_stat_activity where wait_event_type = 'Lock'"):
+                self.assertLess(time.monotonic(), waited)
+            deactivating.commit()
+            self.assertEqual(answer.result(30), "no_account")
+        self.assertEqual(self.one("select count(*) from ssc.reservations where ends_at > now()"), 0)
 
     def test_p95_with_250_reservations_is_under_20_ms(self):
         self.fill_calendar(250)

@@ -34,6 +34,8 @@ as $$
     when not ssc._runs(r) then ssc._answer('not_running')
     when ssc._no_news(r.machine_id) then ssc._answer('no_news')
     when ssc._in_use(r, now()) then ssc._answer('in_use', jsonb_build_object('last_used_at', r.last_used_at))
+    else coalesce(ssc._closed(r.machine_id),
+                  ssc._overlaps(p_me.id, r.machine_id, now(), now() + interval '10 minutes'))
   end
 $$;
 
@@ -105,6 +107,19 @@ begin
   end if;
   perform ssc._book(t.member_id, v_actor, t.new_id, r.machine_id, now(), t.ends_at, t.amounts);
 end $$;
+
+-- The member before has ten minutes from when the PC can tell it. If the PC was away since the question, they begin
+-- now. The caller has not stored the new sample yet.
+create or replace function ssc._begin_the_ten_minutes(p_machine text)
+returns void
+language sql volatile
+as $$
+  update ssc.takeovers t set closes_at = now() + interval '10 minutes'
+    from ssc.reservations r
+   where r.id = t.reservation_id and r.machine_id = p_machine and t.state = 'open' and t.closes_at <= now()
+     and not exists (select from ssc.machine_samples
+                      where machine_id = p_machine and sampled_at >= t.requested_at)
+$$;
 
 -- Closes every open takeover that is decided. p_known_until is the time of the last sample, so nobody loses a
 -- reservation before the PC could tell that it is used again.

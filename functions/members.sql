@@ -103,9 +103,10 @@ declare
   me ssc.members;
   m ssc.members;
   account text := nullif(lower(btrim(coalesce(p_linux_account, ''))), '');
+  loses_reservations boolean := not p_active or account is null;
 begin
   me := ssc._require_operator(p_token_hash);
-  if not p_active then
+  if loses_reservations then
     perform ssc._lock_machines();
   end if;
   select * into m from ssc.members where id = p_member_id for update;
@@ -130,6 +131,8 @@ begin
    where id = m.id;
   if not p_active then
     delete from ssc.sessions where member_id = m.id;
+  end if;
+  if loses_reservations then
     perform ssc._end_reservations(m.id, 'web:' || me.id);
   end if;
   insert into ssc.member_events (member_id, actor, action, detail)
