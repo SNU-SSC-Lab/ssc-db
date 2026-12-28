@@ -6,8 +6,8 @@
 
 ## 사용자 시나리오·범위·제외 범위
 
-- 부원이 Slack에서 가입하면 ax-server가 부원을 등록한다. 부원은 사이트에 Google 계정으로 로그인한다. 운영자는 사이트에서 부원의 역할과 활성 여부를 바꾼다.
-- 범위: 스키마 `ssc`, 역할 `ssc_web`과 `ssc_ax`, `functions/members.sql`의 함수 여덟 개.
+- 부원이 Slack에서 가입하면 ax-server가 부원을 등록한다. 부원은 사이트에 Google 계정으로 로그인한다. 운영자는 사이트에서 부원의 단계, 계정, 분과, 기수, 활성 여부를 바꾼다. 처음 등록하는 사람은 DB 기계에서 `deploy/members.sh`로 넣는다.
+- 범위: 스키마 `ssc`, 역할 `ssc_web`과 `ssc_ax`, `functions/members.sql`의 함수 여덟 개와 부원을 바꾸는 규칙(`functions/member_changes.sql`).
 - 제외: 예약과 서버 측정값은 [SPEC-0002](./0002-machine-reservations.md), 요청 기록은 [SPEC-0003](./0003-requests-and-limits.md)에 있다. 문서 사본과 파일 목록은 아래 구조 표에 자리만 있고 migration은 아직 없다. DB 서버의 설치와 백업도 이 문서의 범위가 아니다.
 
 ## 전제·미결정 사항
@@ -30,20 +30,46 @@
 
 | 함수 | 역할 | 하는 일 |
 | --- | --- | --- |
-| `ax_register_member` | `ssc_ax` | 부원을 등록하거나 고친다. 결과는 `created`, `updated`, `unchanged` 등 |
-| `ax_set_active` | `ssc_ax` | 부원을 활성 또는 비활성으로 바꾼다. 비활성이 되면 세션과 예약도 끝난다 |
-| `ax_members` | `ssc_ax` | 부원 목록 |
+| `ax_register_member` | `ssc_ax` | 부원을 등록하거나 이메일과 이름을 고친다. 결과는 `created`, `updated`, `reactivated`, `unchanged`, `email_taken` |
+| `ax_set_active` | `ssc_ax` | 부원을 활성 또는 비활성으로 바꾼다. 결과는 `updated`, `unchanged`, `not_found`, `last_operator` |
+| `ax_members` | `ssc_ax` | 부원 목록. 이메일은 없다 |
 | `web_login` | `ssc_web` | 등록된 이메일이면 세션을 만든다 |
 | `web_session` | `ssc_web` | 세션 토큰의 해시로 부원을 찾는다. 없거나 만료면 빈 결과 |
 | `web_logout` | `ssc_web` | 세션을 지운다 |
 | `op_members` | `ssc_web` | 운영자의 세션이면 부원 목록 |
-| `op_update_member` | `ssc_web` | 운영자의 세션이면 역할, 서버 계정, 활성 여부를 바꾼다. 비활성이 되면 세션과 예약도 끝난다 |
+| `op_update_member` | `ssc_web` | 운영자의 세션이면 단계, 서버 계정, 활성 여부, 분과, 기수를 바꾼다. 다섯 값을 모두 보내고, 빈 값은 그 칸을 비운다. 결과는 `updated`, `unchanged`, `not_found`, `account_taken`, `last_operator` |
+
+### 부원의 단계
+
+`members.role`은 네 단계이고 `member`, `owner`, `admin`, `superadmin` 순서로 커진다. 이 저장소에서 운영자는 `owner` 이상이다.
+
+| 할 수 있는 일 | superadmin | admin | owner | member |
+| --- | --- | --- | --- | --- |
+| 자기 예약 | O | O | O | O |
+| 예약 관리, 계산 끊기, 부원 목록, 새 부원을 `member`로 등록 | O | O | O | X |
+| `member`의 계정, 분과, 기수, 활성 여부, 이름 바꾸기 | O | O | O | X |
+| `member`와 `owner`의 단계를 바꾸고 `owner`의 나머지도 바꾸기 | O | O | X | X |
+| `admin`과 `superadmin`을 바꾸고 정하기 | O | X | X | X |
+
+### 부원을 바꾸는 규칙
+
+사이트, AX, `deploy/members.sh`가 모두 `ssc._change_members` 하나를 부른다.
+
+- **자기보다 낮은 단계만 바꾼다.** 그 사람의 지금 단계와 새 단계가 모두 바꾸는 사람보다 낮아야 한다. 그래서 자기 단계를 스스로 올릴 수 없다. superadmin은 모두를 바꾼다. 허락되지 않은 변경은 오류 코드 `42501`이다.
+- **활성인 superadmin이 한 명 이상 남는다.** 없어질 변경은 `last_operator`다. 이름은 단계가 둘이던 때의 것이다.
+- **`ax_register_member`와 `ax_set_active`의 `p_actor`는 단추를 누른 사람의 Slack ID다.** 활성인 운영자가 아니면 `42501`이다.
+- `deploy/members.sh`는 DB 기계의 root가 돌린다. superadmin이 할 수 있는 일을 모두 할 수 있고, 활성인 superadmin이 남아야 하는 것도 같다. 그래서 빈 DB에 처음 넣는 명단에는 superadmin이 있어야 한다.
+- 이메일과 서버 계정은 한 사람의 것이다. 한 명단 안에서 두 사람이 서로 맞바꾸는 것은 된다. 한 명단에 같은 사람은 한 번만 나온다.
+- 비활성이 되면 세션이 지워진다. 비활성이 되거나 서버 계정을 잃으면 예약도 끝난다. 이메일이 바뀌어도 세션이 지워지고, 다음 로그인에서 Google 계정을 다시 연결한다.
+- 변경은 한 번에 하나씩 된다. 모두 `machines`의 행을 먼저 잠근다. 바꾸는 사람의 단계는 잠근 뒤에 다시 읽는다.
+- 분과(`division`, 50자까지)와 기수(`generation`, 1부터 99)는 비어 있어도 된다.
+- 바뀔 때마다 `member_events`에 한 줄이 남는다. `action`은 `registered`, `updated`, `activated`, `deactivated`이고 `detail.fields`가 바뀐 열의 이름이다. 이메일과 이름의 값은 적지 않는다.
 
 DB 구조. 굵은 묶음만 지금 migration이 있다.
 
 | 묶음 | 담는 것 | 규칙 |
 | --- | --- | --- |
-| **사람** | 부원, 역할, 서버별 계정, 변경 이력 | 종류마다 쓰기 경로 하나. 변경 이력은 같은 트랜잭션 |
+| **사람** | 부원, 단계, 서버 계정, 분과, 기수, 변경 이력 | 종류마다 쓰기 경로 하나. 변경 이력은 같은 트랜잭션 |
 | **만료 데이터** | 로그인 세션, 예약 임시 점유 | `expires_at`과 정리 작업 |
 | **예약** | 서버, 점검 시간, 예약, 이어받기 | 서버 행 잠금으로 순서를 지킨다 |
 | **시계열** | 서버 측정값, 요청 기록 | 넣기만 한다. 묶음마다 보관 기간 |
@@ -65,7 +91,7 @@ DB 구조. 굵은 묶음만 지금 migration이 있다.
 
 ## 수락 기준
 
-01~16은 HTTP(PostgREST)로 확인한다. 증거는 `tests/test_contract.py`의 테스트 이름이다. 2026-12-25에 일회용 PostgreSQL 16에서 통과했다. 17~20은 소유자의 SQL 연결로 확인한다. 2026-12-26에 같은 환경에서 통과했다. 운영 DB에서 확인한 것은 아니다.
+01~16은 HTTP(PostgREST)로 확인한다. 증거는 `tests/test_contract.py`의 테스트 이름이다. 2026-12-25에 일회용 PostgreSQL 16에서 통과했다. 17~20은 소유자의 SQL 연결로 확인한다. 2026-12-26에 같은 환경에서 통과했다. 15, 16과 21~28은 `tests/test_members.py`와 `tests/test_members_cli.py`에도 있고 2026-12-29에 통과했다. 운영 DB에서 확인한 것은 아니다.
 
 | ID | Given / When | Then | 검증 증거 |
 | --- | --- | --- | --- |
@@ -83,12 +109,20 @@ DB 구조. 굵은 묶음만 지금 migration이 있다.
 | 12 | `p_ttl`이 `1 second`인 로그인 뒤 1.6초 | `web_session`이 200, `[]` | `test_expired_session_is_not_valid` |
 | 13 | 1바이트짜리 `p_token_hash` 또는 31일짜리 `p_ttl` | 400, code `22023` | `test_malformed_login_is_rejected` |
 | 14 | 등록되지 않은 이메일로 로그인 | 200, `"not_registered"` | `test_unknown_email_cannot_log_in` |
-| 15 | 운영자가 부원을 비활성으로 바꾼다 | 200, `"updated"`. 그 부원의 `web_session`이 `[]` | `test_operator_deactivates_a_member` |
-| 16 | 하나뿐인 운영자를 비활성으로 바꾼다 | 200, `"last_operator"` | `test_operator_deactivates_a_member` |
+| 15 | superadmin이 부원을 비활성으로 바꾼다 | 200, `"updated"`. 그 부원의 `web_session`이 `[]` | `test_a_superadmin_deactivates_a_member_but_not_the_last_superadmin` |
+| 16 | 하나뿐인 superadmin을 비활성으로 바꾸거나 단계를 낮춘다 | 200, `"last_operator"` | 15의 테스트, `test_the_last_active_superadmin_stays` |
 | 17 | 모든 migration을 적용한 뒤 스키마 `ssc`의 함수를 모두 본다 | `PUBLIC`이 실행할 수 있는 함수가 없다 | `test_public_can_execute_no_function` |
 | 18 | migration을 적용한 역할이 스키마 `ssc`에 함수를 새로 만든다 | `PUBLIC`에도, 슈퍼유저가 아닌 어느 역할에도 실행 권한이 없다. 역할은 19와 같은 방식으로 센다 | `test_a_new_function_starts_with_no_caller` |
 | 19 | 모든 migration을 적용한 뒤 스키마 `ssc`의 함수마다 실행할 수 있는 역할을 모두 본다. 슈퍼유저는 뺀다. 로그인할 수 있는 역할은 직접 받은 권한만 센다. 로그인할 수 없는 역할은 권한을 받은 역할의 멤버이기만 해도 센다. 상속이 꺼져 있어도 `SET ROLE`로 닿기 때문이다 | 접두사가 말하는 역할과 정확히 같다. `web_`과 `op_`는 `ssc_web`, `ax_`는 `ssc_ax`, `tcad_`는 `ssc_tcad`, `_`는 없음. 다른 접두사는 실패다. 다시 줄 수 있게 받은 권한(`WITH GRANT OPTION`)이 없다. 함수의 소유자는 스키마의 소유자다 | `test_each_function_is_executable_by_its_prefix_role_only` |
 | 20 | 모든 migration을 적용한 뒤 `ssc` 밖의 스키마를 본다. DB를 만든 뒤에 생긴 함수만 보고, 확장이 만든 함수는 뺀다 | 함수가 없다 | `test_no_function_is_outside_the_schema` |
+| 21 | 네 단계가 저마다 네 단계의 사람을 다른 단계로 바꾼다. 자기 자신도 바꿔 본다 | 위 표대로 `updated`이거나 `42501` | `test_a_role_changes_only_below_an_admin_or_by_a_superadmin`, `test_nobody_raises_themselves` |
+| 22 | 네 단계가 저마다 네 단계의 사람의 분과, 계정, 활성 여부, 이름을 바꾼다 | 위 표대로 `updated`이거나 `42501` | `test_anything_else_changes_only_from_a_tier_above` |
+| 23 | 네 단계가 저마다 새 부원을 등록하고 예약을 관리한다 | `owner`부터 된다. 새 부원은 `member`다 | `test_owners_and_above_register_new_people_as_members`, `test_owners_and_above_manage_reservations` |
+| 24 | `p_actor`가 부원, 비활성인 운영자, 모르는 ID, 빈 값이다 | 403, code `42501` | `test_a_button_counts_only_from_an_active_owner_or_above` |
+| 25 | superadmin 둘이 동시에 서로를 `member`로 바꾼다. 20번 | 언제나 한 명이 남는다 | `test_one_of_two_who_demote_each_other_stays` |
+| 26 | 부원 30명의 명단을 `import --plan`, `import`, `import`로 넣는다 | 미리보기는 등록과 같은 줄을 보이고 DB를 바꾸지 않는다. 두 번째 등록은 아무것도 바꾸지 않는다 | `test_thirty_members_go_through_plan_and_import_once` |
+| 27 | 한 명단에서 두 부원의 이메일과 서버 계정을 맞바꾼다 | 둘 다 바뀌고 예약은 남는다 | `test_two_members_swap_their_emails_and_accounts` |
+| 28 | `members.sh set`이 부원을 비활성으로 바꾸거나 서버 계정을 뺀다 | 그 부원의 예약이 끝난다 | `test_set_ends_the_reservations_and_the_sessions_of_a_member_who_leaves` |
 
 ## rollout·rollback·관측
 

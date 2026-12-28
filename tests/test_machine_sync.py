@@ -1,4 +1,4 @@
-"""What the PC tells the database, what it gets back, and the calculations an operator stops (SPEC-0002)."""
+"""What the PC tells the database, what it gets back, and the calculations an owner stops (SPEC-0002)."""
 import uuid
 
 from psycopg.types.json import Jsonb
@@ -39,10 +39,10 @@ class SampleTest(TcadTest):
         self.assertEqual({**self.sync(**sample), "now": first["now"]}, first)
         self.assertEqual(rows(), before)
 
-    def test_who_holds_a_seat_is_for_the_holder_and_for_operators(self):
+    def test_who_holds_a_seat_is_for_the_holder_and_for_owners(self):
         for number in (1, 2):
             self.member(number)
-        self.member(9, role="operator")
+        self.member(9, role="owner")
         self.sync(seats=[{"resource": "swb", "linux_account": "ssc01", "last_used_at": self.at(-2)},
                          {"resource": "sde", "linux_account": "ssc-admin", "last_used_at": self.at(0)}])
 
@@ -151,18 +151,18 @@ class WorkTest(TcadTest):
 
 
 class StopTest(TcadTest):
-    """Member 1 runs a calculation. Member 9 is an operator."""
+    """Member 1 runs a calculation. Member 9 is an owner."""
 
     def setUp(self):
         super().setUp()
         self.member(1)
-        self.member(9, role="operator")
+        self.member(9, role="owner")
 
     def stop(self, account: str = "ssc01", reason: str = "the next one waits", machine: str = "pc") -> str:
         return self.call("tcad_stop_calculation", p_linux_account="ssc09", p_machine=machine, p_account=account,
                          p_reason=reason)["result"]
 
-    def test_an_operator_asks_and_the_pc_answers(self):
+    def test_an_owner_asks_and_the_pc_answers(self):
         self.sync(("sdevice", 1, 0))
         self.assertEqual((self.stop(), self.stop()), ("asked", "already_asked"))
         self.assertEqual(self.events(), [("calculation_stop_asked", "ssc01")])
@@ -193,7 +193,7 @@ class StopTest(TcadTest):
         self.pass_time(0.1)
         self.assertEqual(self.stop(), "no_news")
 
-    def test_only_an_operator_may(self):
+    def test_only_an_owner_may(self):
         self.sync(("sdevice", 1, 0))
         for account in ("ssc01", "ssc99"):
             self.assertEqual(self.call("tcad_stop_calculation", p_linux_account=account, p_machine="pc",

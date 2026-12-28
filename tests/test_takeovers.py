@@ -40,11 +40,11 @@ class DefectTest(TcadTest):
         self.assertEqual([r["amounts"] for r in self.mine(2)], [ALL])
 
     def test_defect_3_a_deactivated_member_kept_the_reservations(self):
-        self.member(9, role="operator")
+        self.member(9, role="owner")
         for number, deactivate in (
                 (1, lambda: self.call("ax_set_active", p_slack_user_id="U0M01", p_active=False, p_actor="U0M09")),
                 (2, lambda: self.call("op_update_member", p_token_hash=digest("9"), p_role="member", p_active=False,
-                                      p_linux_account="ssc02", p_member_id=2))):
+                                      p_linux_account="ssc02", p_member_id=2, p_division=None, p_generation=None))):
             with self.subTest(number=number):
                 self.owner.execute("truncate ssc.reservations cascade")
                 self.reserve(number, 0, 24)
@@ -71,7 +71,7 @@ class TakeoverTest(TcadTest):
         super().setUp()
         for number in range(1, 4):
             self.member(number)
-        self.member(9, role="operator")
+        self.member(9, role="owner")
         self.held = self.reserve(1, 0, 24)
         self.pass_time(4)
         self.sync()
@@ -150,7 +150,7 @@ class TakeoverTest(TcadTest):
         self.call("ax_change_end", p_linux_account="ssc01", p_id=self.held, p_ends_at=self.at(-1))
         self.assertEqual(self.ids(2), [new])
 
-    def test_it_begins_at_once_when_an_operator_cancels_the_one_before(self):
+    def test_it_begins_at_once_when_an_owner_cancels_the_one_before(self):
         new = self.ask()
         self.call("op_cancel", p_token_hash=digest("9"), p_id=self.held, p_reason="broken")
         self.assertEqual(self.ids(2), [new])
@@ -177,7 +177,8 @@ class TakeoverTest(TcadTest):
     def test_who_loses_the_account_leaves_the_place_too(self):
         def without_account(member: int) -> None:
             self.assertEqual(self.call("op_update_member", p_token_hash=digest("9"), p_member_id=member, p_role="member",
-                                       p_linux_account=None, p_active=True), "updated")
+                                       p_linux_account=None, p_active=True, p_division=None, p_generation=None),
+                             "updated")
         self.ask()
         without_account(2)
         self.later()
@@ -301,7 +302,7 @@ class TakeoverTest(TcadTest):
             self.pass_time(TEN_MINUTES)
             sample = {"taken_at": self.at(0).isoformat(), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60,
                       "disk_free_gib": 1, "accounts": [], "seats": []}
-            race(self.stack.owner_url, [("select ssc.ax_set_active('U0M01', false, 'test')", ()),
+            race(self.stack.owner_url, [("select ssc.ax_set_active('U0M01', false, 'U0M09')", ()),
                                         ("select ssc.tcad_sync('pc', %s) ->> 'result'", (Jsonb(sample),))])
             self.assertEqual(self.ids(2), [new])
             self.owner.execute("truncate ssc.reservations cascade")

@@ -119,11 +119,12 @@ class MigrateTest(unittest.TestCase):
                 conn.execute("insert into ssc.schema_migrations (name) values (%s)", (name,))
             self.assertEqual(backup_lib._check_privileges(conn), [])        # a dump from then can still be checked
             conn.execute("select ssc.ax_register_member('U0OLD01', 'old@example.com', 'Old', 'test')")
+            conn.execute("update ssc.members set role = 'operator', linux_account = 'ssc01'")
         self.assertEqual(migrate(self.url, log=quiet), ALL[2:])
         with psycopg.connect(self.url) as conn:
             self.assertEqual(backup_lib._check_privileges(conn), [])
-            conn.execute("update ssc.members set linux_account = 'ssc01'")
             self.assertEqual(conn.execute("select ssc.ax_my_reservations('ssc01') ->> 'result'").fetchone(), ("ok",))
+            self.assertEqual(conn.execute("select role::text from ssc.ax_members()").fetchall(), [("owner",)])
 
     def test_a_second_run_changes_no_table(self):
         columns = ("select string_agg(concat_ws(' ', attrelid::regclass, attname, atttypid::regtype, attnotnull), ', ' "

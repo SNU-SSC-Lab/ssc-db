@@ -1,4 +1,4 @@
--- The page of the machines, and what an operator sets on them (SPEC-0002).
+-- The page of the machines, and what an owner sets on them (SPEC-0002).
 
 -- ---------------------------------------------------------------- the page
 
@@ -9,7 +9,7 @@ as $$
   select * from ssc.machine_samples where machine_id = p_machine order by sampled_at desc limit 1
 $$;
 
--- The last sample as p_me may see it: who holds a seat is for that member and for operators. Null before the first.
+-- The last sample as p_me may see it: who holds a seat is for that member and for owners. Null before the first.
 create or replace function ssc._state_json(p_me ssc.members, p_machine text)
 returns jsonb
 language sql stable
@@ -22,9 +22,9 @@ as $$
                'resource', seat.resource,
                'holder', case when seat.linux_account = p_me.linux_account then 'me' else 'other' end,
                'holder_name', case when seat.linux_account = p_me.linux_account then p_me.display_name
-                                   when p_me.role = 'operator'
+                                   when p_me.role >= 'owner'
                                    then coalesce(nullif(m.display_name, ''), seat.linux_account) end,
-               'linux_account', case when p_me.role = 'operator' then seat.linux_account end,
+               'linux_account', case when p_me.role >= 'owner' then seat.linux_account end,
                'idle_minutes', greatest(0, floor(extract(epoch from now() - seat.last_used_at) / 60)))
         from rows from (jsonb_to_recordset(s.seats) as (resource text, linux_account text, last_used_at timestamptz))
              with ordinality seat (resource, linux_account, last_used_at, position)
@@ -49,7 +49,7 @@ as $$
     'reservations', to_jsonb(array(
       select ssc._reservation_json(r) || jsonb_build_object(
                'mine', r.member_id = p_me.id,
-               'name', case when r.member_id = p_me.id or p_me.role = 'operator' then holder.display_name end,
+               'name', case when r.member_id = p_me.id or p_me.role >= 'owner' then holder.display_name end,
                'can_take_over', ssc._takeover_refusal(p_me, r, t.closes_at) is null,
                'takeover_closes_at', t.closes_at)
         from ssc.reservations r
@@ -87,7 +87,7 @@ returns jsonb
 language sql stable security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$ select ssc._machines(ssc._member_by_linux_account(p_linux_account), p_from, p_to) $$;
 
--- ---------------------------------------------------------------- operators
+-- ---------------------------------------------------------------- owners
 
 -- Stops or allows new reservations. Those that exist stay.
 create or replace function ssc.op_set_open(p_token_hash bytea, p_machine text, p_open boolean, p_reason text)
@@ -95,7 +95,7 @@ returns jsonb
 language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$
 declare
-  v_operator ssc.members := ssc._require_operator(p_token_hash);
+  v_owner ssc.members := ssc._require_owner(ssc._session_member(p_token_hash));
   v_reason text := case when not p_open then ssc._reason(p_reason) end;
   m ssc.machines;
 begin
@@ -111,7 +111,7 @@ begin
   end if;
   update ssc.machines set open = p_open, closed_reason = v_reason where id = p_machine;
   insert into ssc.reservation_events (machine_id, member_id, actor, action, detail)
-  values (p_machine, v_operator.id, 'web:' || v_operator.id, 'machine_open_changed',
+  values (p_machine, v_owner.id, 'web:' || v_owner.id, 'machine_open_changed',
           jsonb_build_object('open', p_open, 'reason', v_reason));
   return ssc._answer('updated');
 end $$;
@@ -142,7 +142,7 @@ returns jsonb
 language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$
 declare
-  v_operator ssc.members := ssc._require_operator(p_token_hash);
+  v_owner ssc.members := ssc._require_owner(ssc._session_member(p_token_hash));
   v_resource ssc.resources;
   v_over jsonb;
 begin
@@ -161,7 +161,7 @@ begin
    where machine_id = p_machine and name = p_resource;
   v_over := ssc._over(p_machine, p_resource);
   insert into ssc.reservation_events (machine_id, member_id, actor, action, detail)
-  values (p_machine, v_operator.id, 'web:' || v_operator.id, 'resource_changed', jsonb_build_object(
+  values (p_machine, v_owner.id, 'web:' || v_owner.id, 'resource_changed', jsonb_build_object(
             'resource', p_resource, 'capacity', p_capacity, 'per_reservation', p_per_reservation,
             'over_count', jsonb_array_length(v_over)));
   return ssc._answer('updated', jsonb_build_object('over', v_over));

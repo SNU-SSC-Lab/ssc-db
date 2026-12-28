@@ -10,7 +10,7 @@
 
 - 부원은 사이트, 자기 AI 세션(ax-server), PC의 터미널에서 TCAD PC의 현황을 본다. 묶음 하나를 예약하고, 끝 시각을 바꾸고, 취소한다. 쓰지 않는 예약을 이어받는다.
 - PC의 프로그램(TCAD 에이전트)은 측정값을 올리고, 예약과 할 일을 받아 간다. 예약을 이어받을 수 있는지는 DB가 판단한다.
-- 운영자는 예약 받기를 멈추거나 다시 열고, 자원의 한도를 바꾼다. 이유를 적고 예약을 끝내거나, 예약 시간을 넘긴 계산을 끊어 달라고 PC에 요청한다.
+- 운영자(`owner` 이상, [SPEC-0001](0001-club-record-db.md))는 예약 받기를 멈추거나 다시 열고, 자원의 한도를 바꾼다. 이유를 적고 예약을 끝내거나, 예약 시간을 넘긴 계산을 끊어 달라고 PC에 요청한다.
 - 범위: 역할 `ssc_tcad`와 표 여덟 개(`migrations/0003_machine_reservations.sql`), 함수(`functions/`의 `reservations.sql`, `takeovers.sql`, `machines.sql`, `machine_sync.sql`).
 - 제외: PC의 프로그램, 사이트의 화면, 알림 발송.
 
@@ -23,7 +23,7 @@
 5. **쓴 기록은 늦게 와도 센다.** 쓰지 않은 시간은 예약의 시작과 `last_used_at` 가운데 늦은 쪽부터 센다. 요청한 뒤에 쓴 기록이 오면 이어받기는 `withdrawn`이 된다. 요청할 때 이미 `in_use`였어야 하는 기록이 뒤늦게 와도 같다. 자기 예약의 자리를 남의 계산 때문에 받지 못하고 기다린 시간도 쓴 것으로 센다. PC가 `waiting`으로 알린다.
 6. **PC가 말하기 전에는 예약을 빼앗지 않는다.** 앞사람의 10분은 PC가 이어받기를 안 때부터 센다. PC가 꺼져 있어 10분이 지나도록 몰랐으면, 돌아온 첫 `tcad_sync`에서 `closes_at`을 10분 뒤로 다시 정한다. 앞 예약은 `closes_at`이거나 그 뒤에 잰 표본이 와야 끝난다. 앞 예약이 먼저 끝나거나 취소되면 새 예약을 바로 넣는다. 끝 시각이 되어 저절로 끝났으면 다음 `tcad_sync`가 넣는다.
 7. **새 예약을 넣지 못하면 앞 예약이 이어진다.** 그사이 운영자가 한도를 낮췄거나, 새 예약의 끝이 이미 지났을 때다. 이어받기는 `done`이 되고 이유는 `takeover_refused` 기록에 남는다.
-8. **예약은 활성이고 PC 계정이 있는 부원만 갖는다.** 부원이 비활성이 되거나 계정을 잃으면 진행 중인 예약은 지금 끝나고, 앞으로의 예약은 취소되고, 그 부원이 연 이어받기는 `withdrawn`이 된다. `op_update_member`와 `ax_set_active`가 한다.
+8. **예약은 활성이고 PC 계정이 있는 부원만 갖는다.** 부원이 비활성이 되거나 계정을 잃으면 진행 중인 예약은 지금 끝나고, 앞으로의 예약은 취소되고, 그 부원이 연 이어받기는 `withdrawn`이 된다. 부원을 바꾸는 함수가 한다([SPEC-0001](0001-club-record-db.md)).
 9. **이름은 본인과 운영자에게만 보인다.** 자리를 쥔 사람의 이름도 같다. 부원 명단에 없는 계정은 운영자에게 계정 이름으로 보인다.
 
 규칙의 숫자는 한 곳에만 있다.
@@ -141,8 +141,6 @@
 - PC가 5분 넘게 소식이 없으면 이어받기와 계산 끊기는 `no_news`다. 예약은 계속 된다. 열린 이어받기는 PC가 돌아올 때까지 기다린다.
 - `0002`까지만 적용한 때의 덤프도 복구 대조를 통과한다. 그 덤프에는 `ssc_tcad`의 권한이 없는 것이 맞다.
 
-알려진 빈틈은 하나다. `deploy/members.sh set`은 자기 `UPDATE`로 부원을 비활성으로 바꾼다. 위의 8번이 돌지 않아 그 부원의 예약이 남는다. 고치기 전에는 사이트의 운영자 화면이나 Slack의 단추로 바꾼다.
-
 ## 수락 기준
 
 증거는 `tests/`의 테스트 이름이다. 일회용 PostgreSQL 16과 PostgREST에서 돈다. 운영 DB에서 확인한 것은 아니다.
@@ -157,8 +155,8 @@
 | 06 | 예약이 있는 부원이 비활성이 되거나 계정을 잃는다. 예약이나 연장과 비활성이 같은 순간에 온다 | 남는 예약이 없다 | `test_defect_3_a_deactivated_member_kept_the_reservations`, `test_a_member_deactivated_at_the_same_moment_keeps_no_reservation`, `test_an_extension_that_waited_for_the_deactivation_gets_nothing`, `test_who_loses_the_account_leaves_the_place_too` |
 | 07 | 24명이 같은 순간에 PC 전체를 예약한다. 다섯 번 되풀이한다 | 한 명만 `booked`이고 23명은 `short`다. 잠금을 뺀 복사본에서는 여럿이 `booked`다 | `test_one_of_24_who_reserve_at_once_gets_the_pc`, `test_without_the_lock_more_than_one_gets_the_pc` |
 | 08 | 묶음이 아닌 자리, 한도를 넘는 메모리, 말이 안 되는 시각, 겹치는 예약, 세 번째 시작 전 예약 | `out_of_range`, `bad_time`, `overlaps`, `too_many` | `test_only_a_bundle_can_be_reserved`, `test_times_that_make_no_sense`, `test_the_reservations_of_one_member_never_overlap`, `test_two_reservations_may_wait_and_the_running_one_does_not_count` |
-| 09 | 다른 부원과 운영자가 화면을 본다 | 이름과 계정은 본인과 운영자에게만 온다 | `test_names_are_for_the_member_and_for_operators`, `test_who_holds_a_seat_is_for_the_holder_and_for_operators` |
-| 10 | 운영자가 계산 끊기를 요청하고 PC가 답한다. 부원이 요청한다 | `asked`, 다음 `tcad_sync`에 요청이 온다. PC가 `stopped`로 답하거나 그 계정이 다시 예약하면 사라진다. 부원은 거절된다 | `test_an_operator_asks_and_the_pc_answers`, `test_a_new_reservation_ends_the_request`, `test_only_an_operator_may` |
+| 09 | 다른 부원과 운영자가 화면을 본다 | 이름과 계정은 본인과 운영자에게만 온다 | `test_names_are_for_the_member_and_for_owners`, `test_who_holds_a_seat_is_for_the_holder_and_for_owners` |
+| 10 | 운영자가 계산 끊기를 요청하고 PC가 답한다. 부원이 요청한다 | `asked`, 다음 `tcad_sync`에 요청이 온다. PC가 `stopped`로 답하거나 그 계정이 다시 예약하면 사라진다. 부원은 거절된다 | `test_an_owner_asks_and_the_pc_answers`, `test_a_new_reservation_ends_the_request`, `test_only_an_owner_may` |
 | 11 | 자리를 받지 못한 예약이 1시간을 넘긴다 | 기록 `waiting_for_calculation`이 예약마다 한 번 남는다. 기다린 예약은 이어받을 수 없다 | `test_an_hour_of_waiting_for_a_calculation_is_told_once`, `test_waiting_is_told_of_reservations_that_run`, `test_who_waits_for_a_calculation_does_not_lose_the_reservation` |
 | 12 | 틀린 표본과 같은 표본 두 번 | `22023`이고 저장하지 않는다. 두 번째는 바꾸는 것이 없다 | `test_a_malformed_sample_is_refused`, `test_the_same_sample_twice_changes_nothing` |
 | 13 | 예약 250건이 있는 DB에서 함수를 50번씩 부른다 | DB 안의 실행 시간 p95가 `ax_reserve`와 `ax_take_over`는 20 ms 이하, `tcad_sync`는 50 ms 이하다 | `test_p95_with_250_reservations_is_under_20_ms`, `test_p95_with_250_reservations_is_under_50_ms` |

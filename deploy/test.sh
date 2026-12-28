@@ -436,8 +436,8 @@ run_backup_service() {
 
 step "backup service dumps ssc, checks counts and privileges, keeps 0600 permissions, and passes 48h verify"
 docker exec -i "$BOX" runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc <<'SQL'
-select ssc.ax_register_member('U0SYNTH01', 'one@example.com', 'One', 'test');
-select ssc.ax_register_member('U0SYNTH02', 'two@example.com', 'Two', 'test');
+select ssc._change_members(null, 'test', '[{"slack_user_id": "U0SYNTH01", "email": "one@example.com", "display_name": "One", "role": "superadmin"}]');
+select ssc.ax_register_member('U0SYNTH02', 'two@example.com', 'Two', 'U0SYNTH01');
 select ssc.web_login('one@example.com', 'sub-1', decode(repeat('11', 32), 'hex'), '7 days');
 SQL
 in_box bash -c "echo 'deadbeef' > $SRC/DEPLOYED_COMMIT"
@@ -574,7 +574,7 @@ with tempfile.TemporaryDirectory() as td:
     def inject(_snap):
         with psycopg.connect("postgresql:///ssc?host=/run/postgresql", autocommit=True) as c2:
             res = c2.execute(
-                "select ssc.ax_register_member('U0SYNTH03', 'three@example.com', 'Three', 'test')"
+                "select ssc.ax_register_member('U0SYNTH03', 'three@example.com', 'Three', 'U0SYNTH01')"
             ).fetchone()[0]
             assert res == "created", res
 
@@ -808,7 +808,7 @@ in_box bash -c '
 step "restore.sh rollback restores ssc and PostgREST on swap failure, and reports swap on post-swap install.sh failure"
 # Add a 4th member after the dump so pre-restore live DB (4 members) is distinguishable from restored ssc (3 members).
 in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc \
-  -c "select ssc.ax_register_member('U0SYNTH04', 'four@example.com', 'Four', 'test')" >/dev/null
+  -c "select ssc.ax_register_member('U0SYNTH04', 'four@example.com', 'Four', 'U0SYNTH01')" >/dev/null
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.sessions')" = 1 ] || fail "expected 1 pre-restore session"
 
 # Inject a failure during the atomic rename transaction (after PostgREST is stopped and connections are blocked).
@@ -895,7 +895,7 @@ printf '%s\n' "$restore_out" | grep -q 'preserved previous database(s): ssc_old_
 [ "$(in_box runuser -u postgres -- psql -X -At -d postgres -c "select datcollate from pg_database where datname = 'ssc'")" = "C.UTF-8" ] || fail "restored ssc is not C.UTF-8"
 in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py" verify-privileges --database ssc >/dev/null \
   || fail "restored ssc failed privilege invariants"
-[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select ssc.ax_register_member('U0SYNTH05', 'five@example.com', 'Five', 'test')")" = created ] \
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select ssc.ax_register_member('U0SYNTH05', 'five@example.com', 'Five', 'U0SYNTH01')")" = created ] \
   || fail "sequence did not continue after restore"
 verify >/dev/null || fail "verify.py failed after restore.sh --replace"
 in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "follow-up install.sh failed after restore"
@@ -1004,8 +1004,8 @@ in_box rm -f /etc/ssc-db/backup-recipient.crt
 step "GCM DER encrypted export, 0640 setgid permissions, sshd rollback/reload, SFTP chroot boundary, and verified stdin restore"
 # Seed clean synthetic members + session so we verify no plaintext email leaks and stdin restore truncates sessions.
 docker exec -i "$BOX" runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc <<'SQL'
-select ssc.ax_register_member('U0EXP01', 'export.one@example.com', 'Export One', 'test');
-select ssc.ax_register_member('U0EXP02', 'export.two@example.com', 'Export Two', 'test');
+select ssc._change_members(null, 'test', '[{"slack_user_id": "U0EXP01", "email": "export.one@example.com", "display_name": "Export One", "role": "superadmin"}]');
+select ssc.ax_register_member('U0EXP02', 'export.two@example.com', 'Export Two', 'U0EXP01');
 select ssc.web_login('export.one@example.com', 'sub-exp-1', decode(repeat('22', 32), 'hex'), '7 days');
 SQL
 # Generate synthetic RSA-3072 recipient cert + a second wrong keypair; install ONLY public cert on the machine.
@@ -1447,7 +1447,7 @@ def run_psql(user, pw, sql, *, host="db-test.example.invalid", sslmode="verify-f
 # Positive: ssc_ax_app works over verify-full + hostaddr without DNS and sees TLSv1.3.
 res = run_psql("ssc_ax_app", ax_pw, "select ssl, version from pg_stat_ssl where pid = pg_backend_pid()")
 assert res.returncode == 0 and res.stdout.strip() == "t|TLSv1.3", f"ax TLS check failed: {res.stdout!r} {res.stderr!r}"
-res = run_psql("ssc_ax_app", ax_pw, "select ssc.ax_register_member('U0TLS01', 'tls.one@example.com', 'TLS One', 'test')")
+res = run_psql("ssc_ax_app", ax_pw, "select ssc.ax_register_member('U0TLS01', 'tls.one@example.com', 'TLS One', 'U0EXP01')")
 assert res.returncode == 0 and res.stdout.strip() == "created", f"ax_register_member failed: {res.stdout!r} {res.stderr!r}"
 res = run_psql("ssc_ax_app", ax_pw, "select count(*) from ssc.ax_members()")
 assert res.returncode == 0 and int(res.stdout.strip()) >= 1, f"ax_members failed: {res.stdout!r} {res.stderr!r}"
@@ -1531,19 +1531,10 @@ in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py
   || fail "backup_lib verify-privileges failed with ssc_ax_app/ssc_tcad_app present"
 verify >/dev/null || fail "verify.py failed after DE-P1b configuration"
 
-# 4. members.sh: empty-operator rejection, atomic PII-safe import failure, --plan dry run,
-#    idempotent TSV import, list vs list --full, set rules (duplicate account, last active operator,
-#    session deletion on deactivate, cli:<user> actor), and web_login -> op_members via nginx.
-# (a) Reject import with zero active operators when DB currently has zero active operators.
-no_op_tsv=$(printf 'U0NOOP01\tnoop@example.com\tNo Operator\tssc09\tmember\n')
-if printf '%s' "$no_op_tsv" | docker exec -i "$BOX" bash "$SRC/deploy/members.sh" import >/dev/null 2>&1; then
-  fail "members.sh import accepted a roster with zero operators into an operator-less DB"
-fi
-[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.members where slack_user_id = 'U0NOOP01'")" = 0 ] \
-  || fail "failed zero-operator import left rows behind"
-
-# (b) Reject malformed line atomically (no partial insert) and never echo email/name/Slack ID.
-bad_tsv=$(printf 'U0BOOT01\tboot.op@example.com\tBoot Operator\tssc01\toperator\nU0BAD99\tsecret.pii@example.com\tSecret Name\tbadacct\tmember\n')
+# 4. members.sh as root over the socket: atomic PII-safe import failure, --plan, idempotent import, list vs list --full,
+#    set, the cli:<user> actor, and web_login -> op_members via nginx. The rules themselves are in tests/test_members*.py.
+# (a) Reject malformed line atomically (no partial insert) and never echo email/name/Slack ID.
+bad_tsv=$(printf 'U0BOOT01\tboot.top@example.com\tBoot Top\tssc01\tsuperadmin\nU0BAD99\tsecret.pii@example.com\tSecret Name\tbadacct\tmember\n')
 set +e
 bad_imp_out=$(printf '%s' "$bad_tsv" | docker exec -i "$BOX" bash "$SRC/deploy/members.sh" import 2>&1)
 bad_imp_rc=$?
@@ -1556,15 +1547,15 @@ fi
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.members where slack_user_id = 'U0BOOT01'")" = 0 ] \
   || fail "failed atomic import partially committed line 1"
 
-# (c) --plan reports creations without modifying DB or member_events.
-roster_tsv=$(printf 'slack_user_id\temail\tdisplay_name\tlinux_account\trole\nU0BOOT01\tboot.op@example.com\tBoot Operator\tssc01\toperator\nU0MEM01\tmem.one@example.com\tMember One\t\t\n')
+# (b) --plan reports creations without modifying DB or member_events.
+roster_tsv=$(printf 'slack_user_id\temail\tdisplay_name\tlinux_account\trole\nU0BOOT01\tboot.top@example.com\tBoot Top\tssc01\tsuperadmin\nU0MEM01\tmem.one@example.com\tMember One\t\t\n')
 plan_out=$(printf '%s' "$roster_tsv" | docker exec -i "$BOX" env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" import --plan) \
   || fail "members.sh import --plan failed"
 printf '%s\n' "$plan_out" | grep -q 'plan: created=2 updated=0 unchanged=0' || fail "unexpected --plan output: $plan_out"
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.members where slack_user_id in ('U0BOOT01','U0MEM01')")" = 0 ] \
   || fail "members.sh import --plan modified ssc.members"
 
-# (d) Real import applies both rows, records cli:ssc-admin actor, leaves existing U0TLS01 untouched, and is idempotent.
+# (c) Real import applies both rows, records cli:ssc-admin actor, leaves existing U0TLS01 untouched, and is idempotent.
 imp1=$(printf '%s' "$roster_tsv" | docker exec -i "$BOX" env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" import) \
   || fail "members.sh import failed"
 printf '%s\n' "$imp1" | grep -q 'imported: created=2 updated=0 unchanged=0' || fail "unexpected import output: $imp1"
@@ -1579,26 +1570,20 @@ printf '%s\n' "$imp2" | grep -q 'imported: created=0 updated=0 unchanged=2' || f
 ev_after=$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select count(*) from ssc.member_events")
 [ "$ev_before" = "$ev_after" ] || fail "idempotent import created duplicate member_events ($ev_before -> $ev_after)"
 
-# (e) list hides email and Slack ID unless --full is passed.
+# (d) list hides email and Slack ID unless --full is passed.
 list_brief=$(in_box bash "$SRC/deploy/members.sh" list) || fail "members.sh list failed"
-printf '%s\n' "$list_brief" | grep -q 'Boot Operator' || fail "list missing display_name"
-if printf '%s\n' "$list_brief" | grep -Eq 'boot\.op@example\.com|U0BOOT01'; then
+printf '%s\n' "$list_brief" | grep -q 'Boot Top' || fail "list missing display_name"
+if printf '%s\n' "$list_brief" | grep -Eq 'boot\.top@example\.com|U0BOOT01'; then
   fail "members.sh list leaked email or Slack ID without --full"
 fi
 list_full=$(in_box bash "$SRC/deploy/members.sh" list --full) || fail "members.sh list --full failed"
-printf '%s\n' "$list_full" | grep -q 'U0BOOT01.*boot\.op@example\.com.*Boot Operator' || fail "list --full missing fields"
+printf '%s\n' "$list_full" | grep -q 'U0BOOT01.*boot\.top@example\.com.*Boot Top' || fail "list --full missing fields"
 
-# (f) set enforces op_update_member rules (duplicate account, last active operator, session wipe on deactivate).
+# (e) set changes a member, and fails for an account that is taken.
 in_box env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" set U0MEM01 --account ssc02 >/dev/null \
   || fail "members.sh set --account ssc02 failed"
 if in_box env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" set U0MEM01 --account ssc01 >/dev/null 2>&1; then
   fail "members.sh set allowed duplicate linux_account ssc01"
-fi
-if in_box env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" set U0BOOT01 --role member >/dev/null 2>&1; then
-  fail "members.sh set demoted the last active operator"
-fi
-if in_box env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" set U0BOOT01 --active no >/dev/null 2>&1; then
-  fail "members.sh set deactivated the last active operator"
 fi
 
 docker exec -i "$BOX" "$SRC/.venv/bin/python" - <<'PY'
@@ -1631,19 +1616,19 @@ def call_nginx(path, payload):
         return r.status, json.loads(r.read().decode())
 
 
-tok_hash = "\\x" + hashlib.sha256(b"boot-op-session-1").hexdigest()
+tok_hash = "\\x" + hashlib.sha256(b"boot-top-session-1").hexdigest()
 st, body = call_nginx("/rpc/web_login", {
-    "p_email": "boot.op@example.com",
-    "p_google_sub": "sub-boot-op",
+    "p_email": "boot.top@example.com",
+    "p_google_sub": "sub-boot-top",
     "p_token_hash": tok_hash,
     "p_ttl": "7 days",
 })
-assert st == 200 and body == "ok", f"imported operator web_login failed: {st} {body!r}"
+assert st == 200 and body == "ok", f"imported superadmin web_login failed: {st} {body!r}"
 st, rows = call_nginx("/rpc/op_members", {"p_token_hash": tok_hash})
 assert st == 200 and any(
-    r["email"] == "boot.op@example.com" and r["role"] == "operator" and r["linux_account"] == "ssc01"
+    r["email"] == "boot.top@example.com" and r["role"] == "superadmin" and r["linux_account"] == "ssc01"
     for r in rows
-), f"op_members missing imported operator: {st} {rows!r}"
+), f"op_members missing imported superadmin: {st} {rows!r}"
 
 mem_hash = "\\x" + hashlib.sha256(b"mem-one-session-1").hexdigest()
 st, body = call_nginx("/rpc/web_login", {
@@ -1663,18 +1648,18 @@ in_box env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" set U0MEM01 --activ
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c "select coalesce(linux_account, 'NULL') from ssc.members where slack_user_id = 'U0MEM01'")" = NULL ] \
   || fail "members.sh set --account none did not clear linux_account"
 
-# Re-importing a TSV containing an inactive member tags their line with (inactive) for both unchanged and update.
+# Re-importing a TSV containing an inactive member says active=no and does not bring them back.
 inactive_plan=$(printf '%s' "$roster_tsv" | docker exec -i "$BOX" env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" import --plan) \
   || fail "members.sh import --plan with inactive member failed"
-printf '%s\n' "$inactive_plan" | grep -qx 'line 2: unchanged' \
-  || fail "active member line unexpectedly tagged inactive: $inactive_plan"
-printf '%s\n' "$inactive_plan" | grep -qx 'line 3: unchanged (inactive)' \
-  || fail "inactive unchanged member line missing (inactive): $inactive_plan"
-inactive_upd_tsv=$(printf 'slack_user_id\temail\tdisplay_name\tlinux_account\trole\nU0BOOT01\tboot.op@example.com\tBoot Operator\tssc01\toperator\nU0MEM01\tmem.one@example.com\tMember One Renamed\t\t\n')
+printf '%s\n' "$inactive_plan" | grep -qx 'line 2: unchanged: role=superadmin, account=ssc01, active=yes' \
+  || fail "unexpected line for the active member: $inactive_plan"
+printf '%s\n' "$inactive_plan" | grep -qx 'line 3: unchanged: role=member, account=-, active=no' \
+  || fail "unexpected line for the inactive member: $inactive_plan"
+inactive_upd_tsv=$(printf 'slack_user_id\temail\tdisplay_name\tlinux_account\trole\nU0BOOT01\tboot.top@example.com\tBoot Top\tssc01\tsuperadmin\nU0MEM01\tmem.one@example.com\tMember One Renamed\t\t\n')
 inactive_upd=$(printf '%s' "$inactive_upd_tsv" | docker exec -i "$BOX" env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" import --plan) \
   || fail "members.sh import --plan update with inactive member failed"
-printf '%s\n' "$inactive_upd" | grep -qx 'line 3: update (display_name) (inactive)' \
-  || fail "inactive updated member line missing (inactive): $inactive_upd"
+printf '%s\n' "$inactive_upd" | grep -qx 'line 3: updated (display_name): role=member, account=-, active=no' \
+  || fail "unexpected line for the renamed member: $inactive_upd"
 
 # 5. restore.sh --replace preserves ssc_ax_app, ssc_tcad_app, TLS 1.3 remote access, and nginx.
 run_backup_service

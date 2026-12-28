@@ -1,0 +1,208 @@
+"""Who may change whom, and what a change does (SPEC-0001). The commands of members.sh are in test_members_cli.py."""
+from itertools import product
+
+import psycopg
+from psycopg.types.json import Jsonb
+
+from stack import TcadTest, digest, race
+
+TIERS = ("member", "owner", "admin", "superadmin")
+
+
+class MembersTest(TcadTest):
+    def update(self, asker: int, member: int, *, expect: int = 200, **changed):
+        """Send the owners' screen of a member, who has the same number and ID, with some fields changed."""
+        columns = ("role", "linux_account", "active", "division", "generation")
+        now = self.owner.execute(f"select {', '.join(columns)} from ssc.members where id = %s", (member,)).fetchone()
+        return self.call("op_update_member", expect=expect, p_token_hash=digest(str(asker)), p_member_id=member,
+                         **{f"p_{column}": value for column, value in (dict(zip(columns, now)) | changed).items()})
+
+    def register(self, asker: int, member: int, *, expect: int = 200, **changed):
+        return self.call("ax_register_member", expect=expect, **{
+            "p_slack_user_id": f"U0M{member:02}", "p_email": f"m{member:02}@example.com",
+            "p_display_name": f"Member {member}", "p_actor": f"U0M{asker:02}", **changed})
+
+    def set_active(self, asker: int, member: int, active: bool, *, expect: int = 200):
+        return self.call("ax_set_active", expect=expect, p_slack_user_id=f"U0M{member:02}", p_active=active,
+                         p_actor=f"U0M{asker:02}")
+
+    def member_row(self, member: int, columns: str) -> tuple:
+        return self.owner.execute(f"select {columns} from ssc.members where slack_user_id = %s",
+                                  (f"U0M{member:02}",)).fetchone()
+
+
+class TiersTest(MembersTest):
+    """The table of the tiers. Member 1 asks, member 2 is changed, and member 9 is always a superadmin."""
+
+    def tiers(self, *roles: str) -> None:
+        self.owner.execute("truncate ssc.members restart identity cascade")
+        for number, role in enumerate(roles, start=1):
+            self.member(number, role=role)
+        self.member(9, role="superadmin")
+
+    def check(self, allowed: bool, ask, *arguments, **changed) -> None:
+        answer = ask(*arguments, expect=200 if allowed else 403, **changed)
+        self.assertEqual(answer if allowed else answer["code"], "updated" if allowed else "42501")
+
+    def test_a_role_changes_only_below_an_admin_or_by_a_superadmin(self):
+        may_make = {"member": (), "owner": (), "admin": ("member", "owner"), "superadmin": TIERS}
+        for asker, before, after in product(TIERS, repeat=3):
+            if before != after:
+                with self.subTest(asker=asker, before=before, after=after):
+                    self.tiers(asker, before)
+                    allowed = {before, after} <= set(may_make[asker])
+                    self.check(allowed, self.update, 1, 2, role=after)
+                    self.assertEqual(self.member_row(2, "role::text"), (after if allowed else before,))
+
+    def test_anything_else_changes_only_from_a_tier_above(self):
+        below = {"member": (), "owner": ("member",), "admin": ("member", "owner"), "superadmin": TIERS}
+        for asker, target in product(TIERS, repeat=2):
+            for ask, change in ((self.update, {"division": "Analog"}), (self.update, {"linux_account": None}),
+                                (self.update, {"active": False}), (self.set_active, {"active": False}),
+                                (self.register, {"p_display_name": "New name"})):
+                with self.subTest(asker=asker, target=target, ask=ask.__name__, change=change):
+                    self.tiers(asker, target)
+                    self.check(target in below[asker], ask, 1, 2, **change)
+
+    def test_nobody_raises_themselves(self):
+        for role, wanted in product(TIERS[:3], TIERS):
+            if role != wanted:
+                with self.subTest(role=role, wanted=wanted):
+                    self.tiers(role)
+                    self.check(False, self.update, 1, 1, role=wanted)
+        self.tiers("superadmin")
+        self.check(True, self.update, 1, 1, role="member")
+        self.check(False, self.update, 1, 1, role="superadmin")
+
+    def test_owners_and_above_register_new_people_as_members(self):
+        self.tiers("member")
+        self.assertEqual(self.register(1, 7, expect=403)["code"], "42501")
+        self.assertIsNone(self.member_row(7, "id"))
+        for asker in TIERS[1:]:
+            with self.subTest(asker=asker):
+                self.tiers(asker)
+                self.assertEqual(self.register(1, 7), "created")
+                self.assertEqual(self.member_row(7, "role::text, active"), ("member", True))
+
+    def test_owners_and_above_manage_reservations(self):
+        for asker in TIERS:
+            self.tiers(asker, "member")
+            self.sync(("swb", 2, 0))
+            is_owner = asker != "member"
+            for function, arguments in {
+                "op_members": {},
+                "op_set_open": {"p_machine": "pc", "p_open": True, "p_reason": None},
+                "op_set_resource": {"p_machine": "pc", "p_resource": "swb", "p_capacity": 1, "p_per_reservation": 1},
+                "op_stop_calculation": {"p_machine": "pc", "p_account": "ssc02", "p_reason": "too long"},
+                "op_cancel": {"p_id": self.reserve(2, 1, 2), "p_reason": "broken"},
+            }.items():
+                with self.subTest(asker=asker, function=function):
+                    self.call(function, expect=200 if is_owner else 403, p_token_hash=digest("1"), **arguments)
+            with self.subTest(asker=asker):
+                self.assertEqual(self.call("tcad_stop_calculation", p_linux_account="ssc01", p_machine="pc",
+                                           p_account="ssc09", p_reason="too long")["result"],
+                                 "nothing_runs" if is_owner else "forbidden")
+                self.assertEqual(self.page(1)["state"]["seats"][0]["linux_account"], "ssc02" if is_owner else None)
+
+    def test_a_button_counts_only_from_an_active_owner_or_above(self):
+        self.tiers("owner", "member")
+        self.owner.execute("update ssc.members set active = false where id = 1")
+        for actor in ("U0M01", "U0M02", "U0M77", "ssc09", "", None):
+            with self.subTest(actor=actor):
+                self.assertEqual(self.register(1, 7, p_actor=actor, expect=403)["code"], "42501")
+                self.assertEqual(self.call("ax_set_active", expect=403, p_slack_user_id="U0M02", p_active=False,
+                                           p_actor=actor)["code"], "42501")
+
+
+class ChangesTest(MembersTest):
+    """Member 1 is the only superadmin."""
+
+    def setUp(self):
+        super().setUp()
+        for number, role in enumerate(("superadmin", "member", "member"), start=1):
+            self.member(number, role=role)
+
+    def test_the_last_active_superadmin_stays(self):
+        self.member(4, role="superadmin", active=False)
+        self.assertEqual(self.update(1, 1, role="admin"), "last_operator")
+        self.assertEqual(self.update(1, 1, active=False), "last_operator")
+        self.assertEqual(self.set_active(1, 1, False), "last_operator")
+        self.assertEqual(self.member_row(1, "role::text, active"), ("superadmin", True))
+        self.assertEqual(self.update(1, 4, active=True), "updated")
+        self.assertEqual(self.update(1, 1, active=False), "updated")
+
+    def test_one_of_two_who_demote_each_other_stays(self):                                   # defect 5
+        demote = "select ssc.op_update_member(%s, %s, 'member', %s, true, null, null)"
+        for _ in range(20):
+            self.owner.execute("update ssc.members set role = 'superadmin' where id < 3")
+            answers = race(self.stack.owner_url, [(demote, (digest("1"), 2, "ssc02")),
+                                                  (demote, (digest("2"), 1, "ssc01"))])
+            self.assertEqual(sorted(answers), ["42501", "updated"])
+            self.assertEqual(self.one("select count(*) from ssc.members where role = 'superadmin'"), 1)
+
+    def test_an_empty_field_empties_the_column(self):
+        self.assertEqual(self.update(1, 2, division=" Digital ", generation=2), "updated")
+        shown = next(row for row in self.call("op_members", p_token_hash=digest("1")) if row["member_id"] == 2)
+        self.assertEqual((shown["division"], shown["generation"]), ("Digital", 2))
+        self.assertEqual(self.update(1, 2, division="Digital"), "unchanged")
+        self.assertEqual(self.update(1, 2, division="", generation=None, linux_account=""), "updated")
+        cached = next(row for row in self.call("ax_members") if row["slack_user_id"] == "U0M02")
+        self.assertEqual((cached["division"], cached["generation"], cached["linux_account"]), (None, None, None))
+        for wrong in ({"generation": 0}, {"generation": 100}, {"division": "x" * 51}, {"role": None}, {"active": None}):
+            with self.subTest(wrong=wrong):
+                self.update(1, 2, expect=400, **wrong)
+
+    def test_answers_that_change_nothing(self):
+        self.owner.execute("update ssc.members set active = false where id = 3")
+        for answer, expected in (
+            (self.update(1, 2, linux_account="SSC03"), "account_taken"),
+            (self.update(1, 2, linux_account=" SSC02"), "unchanged"),
+            (self.set_active(1, 77, False), "not_found"),
+            (self.set_active(1, 2, True), "unchanged"),
+            (self.register(1, 2), "unchanged"),
+            (self.register(1, 7, p_email=" M02@example.com"), "email_taken"),
+            (self.register(1, 3, p_email="m02@example.com"), "email_taken"),
+            (self.call("op_update_member", p_token_hash=digest("1"), p_member_id=77, p_role="member", p_linux_account="",
+                       p_active=True, p_division="", p_generation=None), "not_found"),
+        ):
+            self.assertEqual(answer, expected)
+        self.assertEqual(self.one("select count(*) from ssc.member_events"), 0)
+
+    def test_who_comes_back_has_the_same_tier_and_account(self):
+        self.member(4, role="owner")
+        self.assertEqual(self.set_active(1, 4, False), "updated")
+        self.assertEqual(self.one("select count(*) from ssc.sessions where member_id = 4"), 0)
+        self.assertEqual(self.register(1, 4), "reactivated")
+        self.assertEqual(self.member_row(4, "role::text, linux_account, active"), ("owner", "ssc04", True))
+
+    def test_a_new_email_forgets_the_google_account_and_its_sessions(self):
+        self.owner.execute("update ssc.members set google_sub = 'sub-' || id")
+        self.assertEqual(self.register(1, 2, p_display_name="New name"), "updated")
+        self.assertEqual(self.register(1, 3, p_email="new@example.com"), "updated")
+        self.assertEqual((self.member_row(2, "google_sub"), self.member_row(3, "google_sub")), (("sub-2",), (None,)))
+        self.assertEqual(self.one("select array_agg(member_id order by member_id) from ssc.sessions"), [1, 2])
+
+    def test_a_list_that_names_a_member_twice_is_refused(self):
+        twice = Jsonb([{"slack_user_id": "U0M01", "role": role} for role in ("member", "superadmin")])
+        with self.assertRaises(psycopg.errors.InvalidParameterValue):
+            self.owner.execute("select ssc._change_members(null, 'cli:test', %s)", (twice,))
+        self.assertEqual(self.member_row(1, "role::text"), ("superadmin",))
+
+    def test_names_have_no_tab_and_no_line_break(self):
+        self.assertEqual(self.register(1, 2, p_display_name=" New\tname\n"), "updated")
+        self.assertEqual(self.update(1, 2, division="Analog\r\nRF"), "updated")
+        self.assertEqual(self.member_row(2, "display_name, division"), ("New name", "Analog RF"))
+
+    def test_an_event_says_who_changed_what(self):
+        self.register(1, 4)
+        self.update(1, 4, role="admin", linux_account="ssc04")
+        self.set_active(1, 4, False)
+        self.register(1, 4, p_email="new@example.com")
+        events = self.owner.execute("select actor, action, detail from ssc.member_events order by id").fetchall()
+        self.assertEqual(events, [
+            (actor, action, {"fields": fields, "role": role, "linux_account": account, "active": active})
+            for actor, action, fields, role, account, active in (
+                ("ax:U0M01", "registered", [], "member", None, True),
+                ("web:1", "updated", ["role", "linux_account"], "admin", "ssc04", True),
+                ("ax:U0M01", "deactivated", ["active"], "admin", "ssc04", False),
+                ("ax:U0M01", "activated", ["email", "active"], "admin", "ssc04", True))])
