@@ -88,7 +88,7 @@ sudo bash /opt/ssc-db/deploy/members.sh list --full       # 이메일·Slack ID 
 sudo bash /opt/ssc-db/deploy/members.sh set U0MEM01 --account ssc02 --role member --active yes
 ```
 
-- `members.sh import`는 단일 트랜잭션으로 동작하며 한 줄이라도 틀리면 아무것도 바꾸지 않고 줄 번호와 이유만 출력한다(줄 내용·이메일·이름 미출력). 같은 파일을 두 번 넣으면 두 번째는 모두 `unchanged`이고, 파일에 없는 부원은 건드리지 않는다. 운영자가 0명인 DB에는 운영자가 없는 명단을 넣을 수 없다.
+- `members.sh import`는 단일 트랜잭션으로 동작하며 한 줄이라도 틀리면 아무것도 바꾸지 않고 줄 번호와 이유만 출력한다(줄 내용·이메일·이름 미출력). 같은 파일을 두 번 넣으면 두 번째는 모두 `unchanged`이고, 파일에 없는 부원은 건드리지 않으며, 이미 비활성인 기존 부원 줄에는 `(inactive)`를 함께 표시한다(자동으로 재활성화하지 않음). 운영자가 0명인 DB에는 운영자가 없는 명단을 넣을 수 없다.
 - `members.sh set`은 `op_update_member`와 같은 규칙을 따른다(마지막 활성 운영자 보호, 서버 계정 중복 거절, 비활성화 시 `ssc.sessions` 삭제, `member_events`에 `cli:<실행한 Linux 계정>` 기록).
 - `set-pg-access.sh`는 `conf.d/ssc-pg-access.conf` (`ssl = on`, `ssl_min_protocol_version = 'TLSv1.3'`, `password_encryption = 'scram-sha-256'`), 역할별 `/32` `hostssl`만 허용하고 나머지 TCP를 전부 `reject`하는 `pg_hba.conf`, `/etc/sysctl.d/60-ssc-db-nonlocal-bind.conf` (`net.ipv4.ip_nonlocal_bind = 1`)을 선언적으로 관리한다. 부팅 시 사설망 주소가 아직 없어도 PostgreSQL이 정상 기동하고, 주소가 붙는 순간 재시작 없이 원격 TLS 연결을 받는다.
 - 같은 플래그로 다시 실행하면 비밀번호를 바꾸지 않고 PostgreSQL도 재시작하지 않는다. 재시작·리로드·TLS 1.3 핸드셰이크에 실패하면 이전 설정으로 자동 되돌린다.

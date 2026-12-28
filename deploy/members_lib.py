@@ -157,6 +157,17 @@ def parse_import_tsv(text: str) -> list[ImportRow]:
     return rows
 
 
+def format_import_action(line_no: int, kind: str, changed: list[str], rec: dict) -> str:
+    """Format one import/plan summary line without PII, tagging inactive existing members."""
+    suffix = "" if rec.get("active", True) else " (inactive)"
+    if kind == "create":
+        acct_lbl = rec["linux_account"] or "-"
+        return f"line {line_no}: create (role={rec['role']}, account={acct_lbl})"
+    if kind == "update":
+        return f"line {line_no}: update ({', '.join(changed)}){suffix}"
+    return f"line {line_no}: unchanged{suffix}"
+
+
 def format_member_list(rows: list[tuple], *, full: bool = False) -> str:
     """Format DB member rows as tab-separated output; hide email and Slack ID unless full=True."""
     if full:
@@ -310,10 +321,9 @@ def _cmd_import(conninfo: str, *, actor: str, plan: bool, tsv_text: str) -> int:
                 )
 
         for row, kind, changed, rec in actions:
+            report_lines.append(format_import_action(row.line_no, kind, changed, rec))
             if kind == "create":
                 created += 1
-                acct_lbl = rec["linux_account"] or "-"
-                report_lines.append(f"line {row.line_no}: create (role={rec['role']}, account={acct_lbl})")
                 if not plan:
                     mid = conn.execute(
                         "insert into ssc.members "
@@ -336,7 +346,6 @@ def _cmd_import(conninfo: str, *, actor: str, plan: bool, tsv_text: str) -> int:
                     )
             elif kind == "update":
                 updated += 1
-                report_lines.append(f"line {row.line_no}: update ({', '.join(changed)})")
                 if not plan:
                     conn.execute(
                         "update ssc.members "
@@ -368,7 +377,6 @@ def _cmd_import(conninfo: str, *, actor: str, plan: bool, tsv_text: str) -> int:
                     )
             else:
                 unchanged += 1
-                report_lines.append(f"line {row.line_no}: unchanged")
 
         if plan:
             conn.rollback()
