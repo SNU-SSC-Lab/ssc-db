@@ -407,7 +407,8 @@ def check_other_backups() -> None:                                              
 
 
 def check_the_speed() -> None:                                                              # 46
-    """The limits are 10 minutes for 3 GB of new files, and 3 minutes to compare 20 GB."""
+    """The limits are 10 minutes for 3 GB of new files, and 3 minutes to compare 20 GB. A machine whose disk alone is too
+    slow for the second one, as those of GitHub sometimes are, has to come close to its disk."""
     step("the files keep their time limits")
     size, count = 64 * 1024 * 1024, 4
     contents = [os.urandom(size) for _ in range(count)]
@@ -415,9 +416,17 @@ def check_the_speed() -> None:                                                  
     began = time.monotonic()
     run_service("ssc-db-files.service")
     received = time.monotonic() - began
-    for content in contents:                        # the kernel must read them from the disk again
-        with open(DISK / sha(content)[:2] / sha(content), "rb") as file:
-            os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    stored = [DISK / sha(content)[:2] / sha(content) for content in contents]
+
+    def forget() -> None:                           # the kernel must read them from the disk again
+        for path in stored:
+            with open(path, "rb") as file:
+                os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    forget()
+    began = time.monotonic()
+    subprocess.run(["cat", *map(str, stored)], stdout=subprocess.DEVNULL, check=True)
+    read = time.monotonic() - began
+    forget()
     environment = {**os.environ, "SSC_DB_FILES_KEEP_FREE_GB": "0"}
     command = ("runuser", "-u", "postgres", "--", sys.executable, str(DEPLOY / "files.py"), "run")
     durations = []
@@ -428,9 +437,9 @@ def check_the_speed() -> None:                                                  
     compared = durations[1] - durations[0]
     megabytes = size * count / 1e6
     print(f"   {megabytes:.0f} MB: received and encrypted in {received:.1f} s, compared in {compared:.1f} s, "
-          f"a run with nothing to do {durations[0]:.2f} s")
+          f"only read in {read:.1f} s, a run with nothing to do {durations[0]:.2f} s")
     check("3 GB in 10 minutes", received / megabytes * 3000 < 600, True)
-    check("20 GB in 3 minutes", compared / megabytes * 20000 < 180, True)
+    check("20 GB in 3 minutes, or as fast as the disk", compared / megabytes * 20000 < 180 or compared < 1.5 * read, True)
 
 
 def main() -> None:
