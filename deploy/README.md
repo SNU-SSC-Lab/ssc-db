@@ -80,16 +80,17 @@ sudo bash /opt/ssc-db/deploy/set-pg-access.sh \
   --tcad-listen-ip <DB_TCAD_IP> --tcad-client-ip <TCAD_CLIENT_IP> --tcad-password-out /root/tcad-app.pw
 
 # 3. 유닉스 소켓 peer 인증으로 부원 명단 관리 (명단 파일은 Git에 넣지 않음; 개인정보는 표준 입력으로만 전달)
-#    TSV 열: slack_user_id<TAB>email<TAB>display_name[<TAB>linux_account[<TAB>role]]
+#    TSV 열: slack_user_id<TAB>email<TAB>display_name[<TAB>linux_account[<TAB>role[<TAB>division[<TAB>generation]]]]
 sudo bash /opt/ssc-db/deploy/members.sh import --plan < roster.tsv
 sudo bash /opt/ssc-db/deploy/members.sh import < roster.tsv
-sudo bash /opt/ssc-db/deploy/members.sh list              # 이름·역할·서버 계정·활성·Google 연결
+sudo bash /opt/ssc-db/deploy/members.sh list              # 이름·단계·서버 계정·분과·기수·활성·Google 연결
 sudo bash /opt/ssc-db/deploy/members.sh list --full       # 이메일·Slack ID 포함
 sudo bash /opt/ssc-db/deploy/members.sh set U0MEM01 --account ssc02 --role member --active yes
 ```
 
-- `members.sh import`는 단일 트랜잭션으로 동작하며 한 줄이라도 틀리면 아무것도 바꾸지 않고 줄 번호와 이유만 출력한다(줄 내용·이메일·이름 미출력). 같은 파일을 두 번 넣으면 두 번째는 모두 `unchanged`이고, 파일에 없는 부원은 건드리지 않으며, 이미 비활성인 기존 부원 줄에는 `(inactive)`를 함께 표시한다(자동으로 재활성화하지 않음). 운영자가 0명인 DB에는 운영자가 없는 명단을 넣을 수 없다.
-- `members.sh set`은 `op_update_member`와 같은 규칙을 따른다(마지막 활성 운영자 보호, 서버 계정 중복 거절, 비활성화 시 `ssc.sessions` 삭제, `member_events`에 `cli:<실행한 Linux 계정>` 기록). 아직 다른 것이 하나 있다. 비활성으로 바꾼 부원의 예약을 끝내지 않는다([SPEC-0002](../SPEC/0002-machine-reservations.md)의 알려진 빈틈).
+- `members.sh import`는 한 트랜잭션이다. 한 줄이라도 틀리면 아무것도 바꾸지 않고 줄 번호와 이유만 출력한다(줄 내용·이메일·이름 미출력). `--plan`은 실제로 쓰고 되돌리므로 등록할 때와 같은 줄을 보여 준다. 빈 칸은 지금 값을 그대로 둔다. 같은 파일을 두 번 넣으면 두 번째는 모두 `unchanged`다. 파일에 없는 부원은 건드리지 않고, 비활성인 부원(`active=no`)을 다시 활성으로 만들지 않는다.
+- 처음 넣는 명단에는 `superadmin`이 한 명 이상 있어야 한다. 단계가 둘이던 DB를 올리면 `operator`는 `owner`가 되고 superadmin이 없다. 그때는 `members.sh set <Slack_ID> --role superadmin`을 먼저 한다.
+- `members.sh`는 사이트와 Slack의 단추가 부르는 것과 같은 함수를 부른다. 규칙은 [SPEC-0001](../SPEC/0001-club-record-db.md)에 있다. `member_events`에는 `cli:<실행한 Linux 계정>`으로 남는다.
 - `set-pg-access.sh`는 `conf.d/ssc-pg-access.conf` (`ssl = on`, `ssl_min_protocol_version = 'TLSv1.3'`, `password_encryption = 'scram-sha-256'`), 역할별 `/32` `hostssl`만 허용하고 나머지 TCP를 전부 `reject`하는 `pg_hba.conf`, `/etc/sysctl.d/60-ssc-db-nonlocal-bind.conf` (`net.ipv4.ip_nonlocal_bind = 1`)을 선언적으로 관리한다. 부팅 시 사설망 주소가 아직 없어도 PostgreSQL이 정상 기동하고, 주소가 붙는 순간 재시작 없이 원격 TLS 연결을 받는다.
 - 같은 플래그로 다시 실행하면 비밀번호를 바꾸지 않고 PostgreSQL도 재시작하지 않는다. 재시작·리로드·TLS 1.3 핸드셰이크에 실패하면 이전 설정으로 자동 되돌린다.
 - `ssc_ax_app`과 `ssc_tcad_app`은 각각 `ssc_ax`와 `ssc_tcad`의 `LOGIN INHERIT` 멤버이며 직접 표·함수 권한을 가지지 않는다. `deploy/backup_lib.py`의 권한 불변식과 `tests/test_contract.py`가 `ssc_db/contract.py`로 이를 유지한다.

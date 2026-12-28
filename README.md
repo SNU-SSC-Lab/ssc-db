@@ -24,7 +24,7 @@ SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 여섯
 
 - 함수의 목록은 `ssc_db/contract.py`에 있고, 인자와 답은 SPEC에 있다. 테스트가 DB와 사이트 앞의 nginx를 이 목록과 비교한다.
 - `ssc_web`, `ssc_ax`, `ssc_tcad`는 로그인할 수 없는 역할이다. 로그인 역할과 비밀번호는 Git 밖에서 만든다.
-- 운영자 권한은 `members.role = 'operator'`다. `op_*` 함수가 세션에서 확인한다.
+- 부원은 `member`, `owner`, `admin`, `superadmin` 네 단계다. 운영자는 `owner` 이상이다. `op_*` 함수는 세션에서, `ax_*`의 단추는 누른 사람의 Slack ID로 확인한다. 부원을 바꾸는 규칙은 `functions/member_changes.sql` 한 곳에 있다.
 - 캠퍼스 안의 서비스는 PostgreSQL 프로토콜로, 사이트는 PostgREST가 내보내는 HTTP로 같은 함수를 부른다.
 
 ## 실행
