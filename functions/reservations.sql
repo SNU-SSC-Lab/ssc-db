@@ -44,7 +44,7 @@ as $$
   select jsonb_build_object('result', p_result) || p_fields
 $$;
 
--- An operator's reason, or null when it says nothing.
+-- An owner's reason, or null when it says nothing.
 create or replace function ssc._reason(p_reason text)
 returns text
 language sql immutable
@@ -314,13 +314,13 @@ begin
   return ssc._answer('changed');
 end $$;
 
--- An operator may end any reservation, also one that runs.
+-- An owner may end any reservation, also one that runs.
 create or replace function ssc.op_cancel(p_token_hash bytea, p_id uuid, p_reason text)
 returns jsonb
 language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$
 declare
-  v_operator ssc.members := ssc._require_operator(p_token_hash);
+  v_owner ssc.members := ssc._require_owner(ssc._session_member(p_token_hash));
   v_reason text := ssc._reason(p_reason);
   r ssc.reservations := ssc._lock_reservation(p_id);
   v_result text := case
@@ -332,8 +332,8 @@ declare
 begin
   if v_result = 'cancelled' then
     update ssc.reservations set state = 'cancelled' where id = r.id;
-    perform ssc._log('web:' || v_operator.id, 'operator_cancelled', r,
-                     jsonb_build_object('reason', v_reason, 'operator_member_id', v_operator.id));
+    perform ssc._log('web:' || v_owner.id, 'operator_cancelled', r,
+                     jsonb_build_object('reason', v_reason, 'operator_member_id', v_owner.id));
     perform ssc._settle_takeovers(r.machine_id);
   end if;
   return ssc._answer(v_result);

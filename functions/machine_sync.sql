@@ -1,4 +1,4 @@
--- What the PC tells and what it gets back, and the calculations that an operator stops (SPEC-0002).
+-- What the PC tells and what it gets back, and the calculations that an owner stops (SPEC-0002).
 
 -- ---------------------------------------------------------------- tcad_sync, step by step
 
@@ -167,7 +167,7 @@ declare
 begin
   perform from ssc.machines where id = p_machine for update;
   v_refusal := case
-    when p_me.role is distinct from 'operator' then 'forbidden'
+    when (p_me.role >= 'owner') is not true then 'forbidden'
     when not found then 'not_found'
     when v_reason is null then 'reason_required'
     when exists (select from ssc.stop_requests
@@ -193,7 +193,8 @@ create or replace function ssc.op_stop_calculation(p_token_hash bytea, p_machine
 returns jsonb
 language sql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$
-  select ssc._stop_calculation(ssc._require_operator(p_token_hash), 'web', p_machine, p_account, p_reason)
+  select ssc._stop_calculation(ssc._require_owner(ssc._session_member(p_token_hash)), 'web', p_machine, p_account,
+                               p_reason)
 $$;
 
 -- Answers 'forbidden' and raises nothing, because the PC reads every error of the database as "not reached".

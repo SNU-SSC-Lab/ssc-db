@@ -29,10 +29,12 @@ class ContractTest(unittest.TestCase):
         with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
             assert_test_database(conn.execute("select current_database()").fetchone()[0])
             conn.execute("truncate ssc.members restart identity cascade")
+            conn.execute("insert into ssc.members (slack_user_id, email, role, updated_by) "
+                         "values ('U0SYNTH09', 'top@example.com', 'superadmin', 'test')")
 
     def register(self, slack_id: str = "U0SYNTH01", email: str = MAIL):
         return rpc(self.stack, "ax_register_member", self.ax,
-                   {"p_slack_user_id": slack_id, "p_email": email, "p_display_name": "synthetic", "p_actor": "test"})
+                   {"p_slack_user_id": slack_id, "p_email": email, "p_display_name": "synthetic", "p_actor": "U0SYNTH09"})
 
     def login(self, email: str = MAIL, seed: str = "s1", ttl: str = "7 days", sub: str = "sub-1"):
         return rpc(self.stack, "web_login", self.web,
@@ -40,10 +42,6 @@ class ContractTest(unittest.TestCase):
 
     def session(self, seed: str = "s1", bearer: str | None = "web"):
         return rpc(self.stack, "web_session", self.web if bearer == "web" else bearer, {"p_token_hash": digest(seed)})
-
-    def make_operator(self, slack_id: str):
-        with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
-            conn.execute("update ssc.members set role = 'operator' where slack_user_id = %s", (slack_id,))
 
     def test_register_login_session(self):                                   # 01, 04
         self.assertEqual(self.register(), (200, "created"))
@@ -121,25 +119,23 @@ class ContractTest(unittest.TestCase):
     def test_unknown_email_cannot_log_in(self):                              # 14
         self.assertEqual(self.login(email="nobody@example.com"), (200, "not_registered"))
 
-    def test_operator_deactivates_a_member(self):                            # 15, 16
-        self.register("U0SYNTH01", MAIL)
-        self.register("U0SYNTH02", "second@example.com")
-        self.make_operator("U0SYNTH01")
-        self.assertEqual(self.login(MAIL, seed="op", sub="sub-op"), (200, "ok"))
-        self.assertEqual(self.login("second@example.com", seed="m2", sub="sub-m2"), (200, "ok"))
-        status, rows = rpc(self.stack, "op_members", self.web, {"p_token_hash": digest("op")})
+    def test_a_superadmin_deactivates_a_member_but_not_the_last_superadmin(self):   # 15, 16
+        self.register()
+        self.assertEqual(self.login("top@example.com", seed="top", sub="sub-top"), (200, "ok"))
+        self.assertEqual(self.login(), (200, "ok"))
+        status, rows = rpc(self.stack, "op_members", self.web, {"p_token_hash": digest("top")})
         ids = {row["slack_user_id"]: row["member_id"] for row in rows}
-        self.assertEqual((status, set(ids)), (200, {"U0SYNTH01", "U0SYNTH02"}))
+        self.assertEqual((status, set(ids)), (200, {"U0SYNTH01", "U0SYNTH09"}))
 
-        def update(member_id: int, role: str, active: bool):
+        def deactivate(member_id: int, role: str):
             return rpc(self.stack, "op_update_member", self.web,
-                       {"p_token_hash": digest("op"), "p_member_id": member_id, "p_role": role,
-                        "p_linux_account": "", "p_active": active})
+                       {"p_token_hash": digest("top"), "p_member_id": member_id, "p_role": role, "p_linux_account": "",
+                        "p_active": False, "p_division": "", "p_generation": None})
 
-        self.assertEqual(len(self.session(seed="m2")[1]), 1)
-        self.assertEqual(update(ids["U0SYNTH02"], "member", False), (200, "updated"))
-        self.assertEqual(self.session(seed="m2"), (200, []))
-        self.assertEqual(update(ids["U0SYNTH01"], "operator", False), (200, "last_operator"))
+        self.assertEqual(len(self.session()[1]), 1)
+        self.assertEqual(deactivate(ids["U0SYNTH01"], "member"), (200, "updated"))
+        self.assertEqual(self.session(), (200, []))
+        self.assertEqual(deactivate(ids["U0SYNTH09"], "superadmin"), (200, "last_operator"))
 
     def test_public_can_execute_no_function(self):                           # 17
         with psycopg.connect(self.stack.owner_url) as conn:
@@ -165,7 +161,7 @@ class ContractTest(unittest.TestCase):
             answer = pool.submit(lambda: entering.execute(
                 "select ssc.web_login(%s, 'sub', %s, interval '1 day')", (MAIL, bytes(32))).fetchone()[0])
             wait_for_lock(leaving)
-            leaving.execute("select ssc.ax_set_active('U0SYNTH01', false, 'test')")
+            leaving.execute("select ssc.ax_set_active('U0SYNTH01', false, 'U0SYNTH09')")
             leaving.commit()
             self.assertEqual(answer.result(30), "inactive")
 

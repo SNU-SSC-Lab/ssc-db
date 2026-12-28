@@ -87,7 +87,7 @@ as $$
 $$;
 
 -- Ends the reservation before, r, and books the new one from now. If the new one does not fit any more, because an
--- operator lowered a limit or the PC was away until its end, r goes on and an event says why.
+-- owner lowered a limit or the PC was away until its end, r goes on and an event says why.
 create or replace function ssc._start_takeover(t ssc.takeovers, r ssc.reservations)
 returns void
 language plpgsql volatile

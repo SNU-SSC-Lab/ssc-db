@@ -43,7 +43,7 @@ begin
   if not found then
     return jsonb_build_object('result', 'unknown_tool');
   end if;
-  if v_tool.operator_only and v_member.role <> 'operator' then
+  if v_tool.owner_only and v_member.role < 'owner' then
     return jsonb_build_object('result', 'forbidden');
   end if;
 

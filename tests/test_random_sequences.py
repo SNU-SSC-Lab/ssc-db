@@ -179,6 +179,7 @@ class RandomSequenceTest(TcadTest):
         super().setUp()
         for member in MEMBERS:
             self.member(member)
+        self.member(99, role="owner")
         self.rng = random.Random(20261228)
         self.passed = timedelta(0)            # the story is this far ahead of the clock of the database
         self.rules = Rules(self.one("select now()"))
@@ -255,7 +256,7 @@ class RandomSequenceTest(TcadTest):
     def deactivate(self) -> None:
         member = self.rng.choice(MEMBERS)
         theirs = {id for id, row in self.rows.items() if row["member"] == member}
-        self.ask("ax_set_active", f"U0M{member:02}", False, "test")
+        self.ask("ax_set_active", f"U0M{member:02}", False, "U0M99")
         self.owner.execute("update ssc.members set active = true")
         self.rules.deactivate(member)
         self.check(allowed=theirs)
@@ -263,7 +264,7 @@ class RandomSequenceTest(TcadTest):
     # ---------------------------------------------------------------- the six promises
 
     def check(self, allowed: set = frozenset()) -> None:
-        """allowed holds the reservations whose own member, or an operator, changed them in this step."""
+        """allowed holds the reservations whose own member, or an owner, changed them in this step."""
         before, now = self.rows, self.rules.now
         self.rows = {row[0]: {"member": row[1], "starts": row[2] + self.passed, "ends": row[3] + self.passed,
                               "amounts": row[4], "booked": row[5]} for row in self.owner.execute(

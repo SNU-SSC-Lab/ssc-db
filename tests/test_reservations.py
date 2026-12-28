@@ -1,4 +1,4 @@
-"""Reserving a machine, changing it, and what an operator sets (SPEC-0002)."""
+"""Reserving a machine, changing it, and what an owner sets (SPEC-0002)."""
 import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -158,10 +158,10 @@ class ReservationsTest(TcadTest):
         self.assertEqual(self.change_end(1, held, 3), {"result": "finished"})
         self.reserve(2, 1, 2)
 
-    # ---------------------------------------------------------------- operators
+    # ---------------------------------------------------------------- owners
 
-    def test_an_operator_closes_and_opens_the_machine(self):
-        self.member(9, role="operator")
+    def test_an_owner_closes_and_opens_the_machine(self):
+        self.member(9, role="owner")
         self.addCleanup(self.owner.execute, "update ssc.machines set open = true, closed_reason = null")
 
         def set_open(is_open: bool, reason: str | None = None, machine: str = "pc") -> str:
@@ -178,8 +178,8 @@ class ReservationsTest(TcadTest):
         self.assertEqual([set_open(True), set_open(True)], ["updated", "unchanged"])
         self.reserve(2, 3, 4)
 
-    def test_an_operator_lowers_a_limit_and_sees_what_no_longer_fits(self):
-        self.member(9, role="operator")
+    def test_an_owner_lowers_a_limit_and_sees_what_no_longer_fits(self):
+        self.member(9, role="owner")
         self.addCleanup(self.owner.execute,
                         "update ssc.resources set capacity = 36, per_reservation = 36 where name = 'ram_gib'")
 
@@ -202,8 +202,8 @@ class ReservationsTest(TcadTest):
         self.assertEqual(set_ram(24, 24), {"result": "unchanged"})
         self.assertEqual(len(self.mine(2)), 1)
 
-    def test_an_operator_cancels_any_reservation(self):
-        self.member(9, role="operator")
+    def test_an_owner_cancels_any_reservation(self):
+        self.member(9, role="owner")
         held = self.reserve(1, 0, 2)
 
         def cancel(reservation: str, reason: str = "broken") -> str:
@@ -219,8 +219,8 @@ class ReservationsTest(TcadTest):
 
     # ---------------------------------------------------------------- what callers see
 
-    def test_names_are_for_the_member_and_for_operators(self):
-        self.member(9, role="operator")
+    def test_names_are_for_the_member_and_for_owners(self):
+        self.member(9, role="owner")
         self.reserve(1, 0, 2, EDIT)
         for viewer, mine, name in ((1, True, "Member 1"), (2, False, None), (9, False, "Member 1")):
             shown = self.page(viewer)["reservations"][0]
@@ -284,19 +284,22 @@ class ReservationsTest(TcadTest):
         self.assertGreater(self.book_together(url).count("booked"), 1)
 
     def test_a_member_deactivated_at_the_same_moment_keeps_no_reservation(self):
-        for _ in range(10):
-            self.owner.execute("truncate ssc.reservations cascade")
-            self.owner.execute("update ssc.members set active = true")
-            race(self.stack.owner_url, [(RESERVE, ("ssc01", Jsonb(ALL))),
-                                        ("select ssc.ax_set_active('U0M01', false, 'test')", ())])
-            self.assertEqual(self.one("select count(*) from ssc.reservations where state = 'booked'"), 0)
+        self.member(9, role="owner")
+        for deactivate in (("select ssc.ax_set_active('U0M01', false, 'U0M09')", ()),
+                           ("select ssc.op_update_member(%s, 1, 'member', 'ssc01', false, null, null)", (digest("9"),))):
+            for _ in range(10):
+                self.owner.execute("truncate ssc.reservations cascade")
+                self.owner.execute("update ssc.members set active = true")
+                race(self.stack.owner_url, [(RESERVE, ("ssc01", Jsonb(ALL))), deactivate])
+                self.assertEqual(self.one("select count(*) from ssc.reservations where state = 'booked'"), 0)
 
     def test_an_extension_that_waited_for_the_deactivation_gets_nothing(self):
+        self.member(9, role="owner")
         held = self.reserve(1, 0, 2)
         url = self.stack.owner_url
         with psycopg.connect(url) as extending, psycopg.connect(url) as deactivating, ThreadPoolExecutor(1) as pool:
             extending.execute("select now()")          # so its now() is before the end that the deactivation writes
-            deactivating.execute("select ssc.ax_set_active('U0M01', false, 'test')")
+            deactivating.execute("select ssc.ax_set_active('U0M01', false, 'U0M09')")
             answer = pool.submit(lambda: extending.execute(EXTEND, ("ssc01", held)).fetchone()[0])
             wait_for_lock(self.owner)
             deactivating.commit()

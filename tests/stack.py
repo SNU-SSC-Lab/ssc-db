@@ -60,13 +60,19 @@ def utc(text: str) -> datetime:
 
 
 def race(url: str, calls: list[tuple[str, tuple]]) -> list:
-    """Run every (sql, parameters) in a connection of its own at the same moment. Returns their first values."""
+    """Run every (sql, parameters) in a connection of its own at the same moment.
+
+    Returns their first values, or '42501' for a call that was refused.
+    """
     gate = threading.Barrier(len(calls))
 
     def run(call: tuple[str, tuple]):
         with psycopg.connect(url, autocommit=True) as conn:
             gate.wait(timeout=30)
-            return conn.execute(*call).fetchone()[0]
+            try:
+                return conn.execute(*call).fetchone()[0]
+            except psycopg.errors.InsufficientPrivilege as refused:
+                return refused.sqlstate
 
     with ThreadPoolExecutor(len(calls)) as pool:
         return list(pool.map(run, calls))
