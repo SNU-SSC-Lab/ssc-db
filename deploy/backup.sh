@@ -95,10 +95,17 @@ export_encrypted_copy() {
 
 # The files come first, so that every file that the dump knows is on the disk and among the ciphertexts. A dump is
 # worth having without them too, so neither a failure nor a run that hangs stops it.
+# The files belong to the live database. Another one would take away what it does not use.
 files_rc=0
-DATABASE_URL="postgresql:///$DATABASE?host=$SOCKET" SSC_DB_BACKUP_EXPORT_DIR="$EXPORT_DIR" \
-  SSC_DB_BACKUP_RECIPIENT_CERT="$RECIPIENT_CERT" timeout --kill-after=10s 20m \
-  "$PYTHON" "$ROOT/deploy/files.py" run --compare || files_rc=$?
+if [ "$DATABASE $SOCKET" != "ssc /run/postgresql" ]; then
+  printf 'backup: %s is not the live database; leaving the files of the records alone\n' "$DATABASE"
+elif [ "$EXPORT_DIR" != /var/backups/ssc-db/export ] && [ ! -d "$EXPORT_DIR/files" ]; then
+  printf 'backup: no folder %s/files; leaving the files of the records alone\n' "$EXPORT_DIR"
+else
+  DATABASE_URL="postgresql:///$DATABASE?host=$SOCKET" SSC_DB_BACKUP_EXPORT_DIR="$EXPORT_DIR" \
+    SSC_DB_BACKUP_RECIPIENT_CERT="$RECIPIENT_CERT" timeout --kill-after=10s 20m \
+    "$PYTHON" "$ROOT/deploy/files.py" run --compare || files_rc=$?
+fi
 
 stage_dump="$stage/${stem}.dump"
 stage_counts="$stage/${stem}.counts"
