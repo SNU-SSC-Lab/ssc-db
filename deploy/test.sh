@@ -247,7 +247,7 @@ fi
 in_box mv /tmp/good-nginx-ssc-db.conf "$SRC/deploy/nginx-ssc-db.conf"
 in_box nginx -t >/dev/null || fail "nginx -t failed after rollback"
 
-# 3. nginx boundary checks: 13 allowlisted RPCs reachable, 32 KiB 413, valid burst 429,
+# 3. nginx boundary checks: allowlisted RPCs reachable, 32 KiB 413, valid burst 429,
 #    400 r/s invalid-site-key fake-token flood does NOT starve 30 valid site requests,
 #    /healthz 502 when PostgREST stopped, access log leaks 0 secrets, and 200-call perf + RSS.
 # Confirm nginx strips X-SSC-Site-Key before proxying to PostgREST.
@@ -260,6 +260,7 @@ from pathlib import Path
 sys.path.insert(0, "/opt/ssc-db")
 sys.path.insert(0, "/opt/ssc-db/deploy")
 import jwt_lib
+from ssc_db.contract import CONTRACT
 from ssc_db.rest import Rest, get, rpc, token
 
 jwks = jwt_lib.parse_jwks_text(Path("/etc/ssc-db/jwt.jwks").read_text(encoding="utf-8"))
@@ -271,13 +272,9 @@ hdr = {"X-SSC-Site-Key": site_key}
 tok_seed = secrets.token_hex(32)
 arg = {"p_token_hash": "\\x" + tok_seed}
 
-# All 13 allowlisted web_*/op_* RPC paths reach PostgREST (empty args -> JSON PGRST202 from PostgREST);
+# Every web_*/op_* RPC path of the contract reaches PostgREST (empty args -> JSON PGRST202 from PostgREST);
 # ax_*/tcad_*/_* paths are rejected by nginx itself (404 HTML, never JSON from PostgREST).
-for fn in (
-    "web_login", "web_session", "web_logout",
-    "web_machines", "web_reserve", "web_change_end", "web_cancel", "web_free_seat",
-    "op_members", "op_update_member", "op_cancel", "op_set_open", "op_set_resource",
-):
+for fn in CONTRACT["ssc_web"]:
     st, body = rpc(front, fn, web, {}, headers=hdr)
     assert isinstance(body, dict) and body.get("code") == "PGRST202", f"allowlisted RPC {fn} did not reach PostgREST: {(st, body)}"
 for blocked in ("ax_members", "ax_reserve", "tcad_sync", "tcad_machines", "_session_member"):
@@ -1512,18 +1509,9 @@ served_remote_fp=$(docker exec "$CLIENT" bash -c \
 [ "$served_remote_fp" = "$cert2_fp" ] \
   || fail "remote client did not observe cert2 after reload (got '$served_remote_fp', want '$cert2_fp')"
 
-# 3. Privilege invariants (backup_lib._check_privileges and test_contract.wrong_executors) report 0 errors.
+# 3. Privilege invariants (backup_lib._check_privileges) report 0 errors.
 in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py" verify-privileges --database ssc >/dev/null \
   || fail "backup_lib verify-privileges failed with ssc_ax_app/ssc_tcad_app present"
-docker exec -i "$BOX" runuser -u postgres -- "$SRC/.venv/bin/python" - <<'PY'
-import sys, psycopg
-sys.path.insert(0, "/opt/ssc-db")
-sys.path.insert(0, "/opt/ssc-db/tests")
-import test_contract
-with psycopg.connect("postgresql:///ssc?host=/run/postgresql", autocommit=True) as conn:
-    wrong = test_contract.wrong_executors(conn)
-    assert not wrong, f"wrong_executors reported errors: {wrong}"
-PY
 verify >/dev/null || fail "verify.py failed after DE-P1b configuration"
 
 # 4. members.sh: empty-operator rejection, atomic PII-safe import failure, --plan dry run,

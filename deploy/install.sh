@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install PostgreSQL 16 and PostgREST on the DB machine and apply this checkout's migrations.
+# Install PostgreSQL 16 and PostgREST on the DB machine and apply this checkout's migrations and functions.
 # Run as root from a checkout the postgres user can read:
 #   sudo bash /opt/ssc-db/deploy/install.sh
 # A second run leaves a finished install as it is. deploy/README.md lists what lands on the disk.
@@ -150,7 +150,7 @@ if ! systemctl is-active -q "$UNIT"; then
 elif [ -e "$RESTART_PENDING" ]; then
   systemctl restart "$UNIT"
 else
-  # The migrations above may have added functions. A reload makes PostgREST read the schema again.
+  # The runner above may have added functions. A reload makes PostgREST read the schema again.
   systemctl reload "$UNIT"
 fi
 rm -f "$RESTART_PENDING"

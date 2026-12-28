@@ -15,6 +15,8 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from ssc_db.contract import OUTSIDE, wrong_executors  # noqa: E402
 
 DUMP_RE = re.compile(r"^(ssc-db-(\d{8}T\d{6}Z))\.dump$")
 EXPORT_CMS_RE = re.compile(r"^(ssc-db-(\d{8}T\d{6}Z))\.dump\.cms$")
@@ -22,31 +24,6 @@ MIGRATION_NAME_RE = re.compile(r"^\d{4}_.+\.sql$")
 REQUIRED_ROLES = ("ssc_web", "ssc_ax", "ssc_tcad", "web_anon", "ssc_rest")
 PRIVILEGE_EXIT_CODE = 20
 MAX_FUTURE_SKEW_SECONDS = 300
-CALLERS = {"web_": {"ssc_web"}, "op_": {"ssc_web"}, "ax_": {"ssc_ax"}, "tcad_": {"ssc_tcad"}, "_": set()}
-
-EXECUTORS_SQL = """
-    select f.oid::regprocedure::text, substring(f.proname from '^[^_]*_'), array(
-             select 'public' where has_function_privilege('public', f.oid, 'execute')
-             union all
-             select r.rolname::text from pg_roles r
-              where not r.rolsuper and exists (
-                      select from aclexplode(f.proacl) a
-                       where a.grantee <> 0 and (a.grantee = r.oid or not r.rolcanlogin
-                                                 and pg_has_role(r.oid, a.grantee, 'member')))
-             union all
-             select a.grantee::regrole::text || ' with grant option' from aclexplode(f.proacl) a where a.is_grantable
-             union all
-             select 'owner ' || f.proowner::regrole::text
-              where f.proowner <> (select nspowner from pg_namespace where oid = f.pronamespace))
-      from pg_proc f where f.pronamespace = 'ssc'::regnamespace
-"""
-
-OUTSIDE_SQL = """
-    select f.oid::regprocedure::text from pg_proc f
-     where f.pronamespace <> 'ssc'::regnamespace and f.oid >= 16384
-       and not exists (select from pg_depend
-                        where classid = 'pg_proc'::regclass and objid = f.oid and deptype = 'e')
-"""
 
 TABLE_GRANTS_SQL = """
     select c.relname, coalesce(nullif(a.grantee, 0)::regrole::text, 'public'), a.privilege_type
@@ -511,14 +488,10 @@ def _check_privileges(conn) -> list[str]:
         privilege_errors.append(f"ssc.{tablename}: unexpected RLS policy {policyname}")
 
     # Function execution privileges match the prefix contract and no PUBLIC execute exists.
-    for func, prefix, roles in conn.execute(EXECUTORS_SQL):
-        want = CALLERS.get(prefix)
-        if set(roles) != want:
-            privilege_errors.append(
-                f"function {func}: executors {sorted(roles)} != expected {sorted(want or ())}"
-            )
+    for func, roles in wrong_executors(conn).items():
+        privilege_errors.append(f"function {func}: executors {sorted(roles)} are not those of its prefix")
 
-    for (func,) in conn.execute(OUTSIDE_SQL):
+    for (func,) in conn.execute(OUTSIDE):
         privilege_errors.append(f"unexpected function outside schema ssc: {func}")
 
     # Verify ALTER DEFAULT PRIVILEGES still blocks PUBLIC execute on new functions.
