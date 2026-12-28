@@ -21,7 +21,7 @@
 - 스키마는 `ssc` 하나다. 목록은 `migrations/NNNN_이름.sql` 하나다. 번호는 빈틈 없이 이어지고, 적용한 파일은 고치지 않는다.
 - 어떤 역할도 표 권한을 받지 않는다. 부원 자료가 든 표 세 개(`members`, `sessions`, `member_events`)에 RLS가 켜져 있고 정책은 없다. 실행기의 기록 표 `schema_migrations`에는 RLS가 없고, 권한을 주지 않는 것으로 막는다. 읽기와 쓰기는 `SECURITY DEFINER` 함수뿐이다.
 - 스키마 `ssc`의 함수는 `PUBLIC`에 실행 권한이 없다. migration을 적용하는 역할이 새로 만드는 함수도 처음에는 `PUBLIC`, `ssc_web`, `ssc_ax`가 부를 수 없다. 부를 역할에는 그 migration이 `grant execute`로 권한을 준다. 이 기본값은 그 역할이 이 DB의 어느 스키마에 만드는 함수에나 닿고, 나중에 설치하는 확장의 함수도 같다. 다른 역할이 만드는 함수에는 닿지 않는다.
-- 함수 이름의 접두사가 부르는 쪽을 말한다: `web_`(사이트), `op_`(사이트의 운영자 화면), `ax_`(ax-server).
+- 함수 이름의 접두사가 부르는 쪽을 말한다: `web_`(사이트), `op_`(사이트의 운영자 화면), `ax_`(ax-server), `tcad_`(TCAD 에이전트, [SPEC-0002](0002-machine-reservations.md)).
 - 로그인 역할과 비밀번호는 Git 밖에서 만든다.
 - 세션 토큰은 DB에 SHA-256만 저장한다. 수명은 최대 30일이다.
 
@@ -84,7 +84,7 @@ DB 구조. 굵은 묶음만 지금 migration이 있다.
 | 16 | 하나뿐인 운영자를 비활성으로 바꾼다 | 200, `"last_operator"` | `test_operator_deactivates_a_member` |
 | 17 | 모든 migration을 적용한 뒤 스키마 `ssc`의 함수를 모두 본다 | `PUBLIC`이 실행할 수 있는 함수가 없다 | `test_public_can_execute_no_function` |
 | 18 | migration을 적용한 역할이 스키마 `ssc`에 함수를 새로 만든다 | `PUBLIC`에도, 슈퍼유저가 아닌 어느 역할에도 실행 권한이 없다. 역할은 19와 같은 방식으로 센다 | `test_a_new_function_starts_with_no_caller` |
-| 19 | 모든 migration을 적용한 뒤 스키마 `ssc`의 함수마다 실행할 수 있는 역할을 모두 본다. 슈퍼유저는 뺀다. 로그인할 수 있는 역할은 직접 받은 권한만 센다. 로그인할 수 없는 역할은 권한을 받은 역할의 멤버이기만 해도 센다. 상속이 꺼져 있어도 `SET ROLE`로 닿기 때문이다 | 접두사가 말하는 역할과 정확히 같다. `web_`과 `op_`는 `ssc_web`, `ax_`는 `ssc_ax`, `_`는 없음. 다른 접두사는 실패다. 다시 줄 수 있게 받은 권한(`WITH GRANT OPTION`)이 없다. 함수의 소유자는 스키마의 소유자다 | `test_each_function_is_executable_by_its_prefix_role_only` |
+| 19 | 모든 migration을 적용한 뒤 스키마 `ssc`의 함수마다 실행할 수 있는 역할을 모두 본다. 슈퍼유저는 뺀다. 로그인할 수 있는 역할은 직접 받은 권한만 센다. 로그인할 수 없는 역할은 권한을 받은 역할의 멤버이기만 해도 센다. 상속이 꺼져 있어도 `SET ROLE`로 닿기 때문이다 | 접두사가 말하는 역할과 정확히 같다. `web_`과 `op_`는 `ssc_web`, `ax_`는 `ssc_ax`, `tcad_`는 `ssc_tcad`, `_`는 없음. 다른 접두사는 실패다. 다시 줄 수 있게 받은 권한(`WITH GRANT OPTION`)이 없다. 함수의 소유자는 스키마의 소유자다 | `test_each_function_is_executable_by_its_prefix_role_only` |
 | 20 | 모든 migration을 적용한 뒤 `ssc` 밖의 스키마를 본다. DB를 만든 뒤에 생긴 함수만 보고, 확장이 만든 함수는 뺀다 | 함수가 없다 | `test_no_function_is_outside_the_schema` |
 
 ## rollout·rollback·관측
