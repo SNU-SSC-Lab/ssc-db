@@ -145,6 +145,18 @@ def checks(rest: Rest, front: Rest, *, kid: str | None, site_key: str):
     )
 
 
+UPDATE_SETTINGS = Path("/etc/dnf/automatic.conf")
+
+
+def updates_install_themselves() -> bool:
+    on = [["systemctl", state, "-q", "dnf-automatic.timer"] for state in ("is-enabled", "is-active")]
+    return (
+        UPDATE_SETTINGS.exists()
+        and UPDATE_SETTINGS.read_bytes() == (DEPLOY_DIR / "dnf-automatic.conf").read_bytes()
+        and all(subprocess.run(command, check=False).returncode == 0 for command in on)
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="verify.py")
     backup_mode = parser.add_mutually_exclusive_group()
@@ -172,6 +184,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             failed += 1
             print(f"FAIL  {name}: got {answer}, want {passing}")
+    if updates_install_themselves():
+        print("ok    security updates install themselves")
+    else:
+        failed += 1
+        print("FAIL  security updates do not install themselves; run deploy/install.sh")
     fresh, msg = backup_lib.check_backup_freshness(
         BACKUP_LOCAL_DIR,
         max_age_hours=BACKUP_MAX_AGE_HOURS,
