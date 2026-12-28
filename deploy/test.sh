@@ -17,6 +17,8 @@ if [[ ! "$PREFIX" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,55}$ ]]; then
   exit 2
 fi
 BOX=$PREFIX
+CLIENT="${BOX}-client"
+OTHER="${BOX}-other"
 SRC=/opt/ssc-db
 OPEN_PORT=8099
 
@@ -26,7 +28,12 @@ if docker container inspect "$BOX" >/dev/null 2>&1; then
 fi
 shim=$(mktemp -d)
 box_created=0
+client_created=0
 cleanup() {
+  docker rm -f -v "$OTHER" >/dev/null 2>&1 || true
+  if [ "$client_created" = 1 ]; then
+    docker rm -f -v "$CLIENT" >/dev/null 2>&1 || true
+  fi
   if [ "$box_created" = 1 ]; then
     docker rm -f -v "$BOX" >/dev/null 2>&1 || true
   fi
@@ -243,6 +250,10 @@ in_box nginx -t >/dev/null || fail "nginx -t failed after rollback"
 # 3. nginx boundary checks: 13 allowlisted RPCs reachable, 32 KiB 413, valid burst 429,
 #    400 r/s invalid-site-key fake-token flood does NOT starve 30 valid site requests,
 #    /healthz 502 when PostgREST stopped, access log leaks 0 secrets, and 200-call perf + RSS.
+# Confirm nginx strips X-SSC-Site-Key before proxying to PostgREST.
+[ "$(in_box nginx -T 2>/dev/null | grep -Fc 'proxy_set_header X-SSC-Site-Key "";')" -ge 2 ] \
+  || fail "nginx config does not strip X-SSC-Site-Key before proxying"
+
 docker exec -i "$BOX" "$SRC/.venv/bin/python" - <<'PY'
 import concurrent.futures, http.client, json, secrets, statistics, subprocess, sys, threading, time
 from pathlib import Path
@@ -1309,5 +1320,337 @@ for port in 80 3000 3001 5432 8080; do
     fail "port $port answers from another machine"
   fi
 done
+
+step "DE-P1b: PostgreSQL TLS 1.3 role-scoped access, cert hot-reload, bootstrap-operator, restore, and TLS perf"
+# 1. Generate synthetic CA, two leaf certs with SAN DNS:db-test.example.invalid, a mismatched key, and an encrypted key.
+in_box bash -c '
+  set -euo pipefail
+  rm -rf /tmp/pg-tls-test && mkdir -m 0700 /tmp/pg-tls-test
+  cd /tmp/pg-tls-test
+  openssl req -x509 -newkey rsa:2048 -nodes -days 7 -subj "/CN=ssc-db-test-ca" \
+    -keyout ca.key -out ca.crt >/dev/null 2>&1
+  printf "subjectAltName=DNS:db-test.example.invalid\nextendedKeyUsage=serverAuth\n" > ext.cnf
+  for n in 1 2; do
+    openssl req -newkey rsa:2048 -nodes -subj "/CN=db-test.example.invalid" \
+      -keyout "server${n}.key" -out "server${n}.csr" >/dev/null 2>&1
+    openssl x509 -req -in "server${n}.csr" -CA ca.crt -CAkey ca.key -CAcreateserial \
+      -out "server${n}.crt" -days 7 -extfile ext.cnf >/dev/null 2>&1
+  done
+  openssl genrsa -aes256 -passout pass:testpass 2048 > enc.key 2>/dev/null
+'
+
+# set-certificate.sh rejects mismatched cert/key and passphrase-protected keys before touching disk.
+if in_box bash "$SRC/deploy/set-certificate.sh" /tmp/pg-tls-test/server1.crt /tmp/pg-tls-test/server2.key >/dev/null 2>&1; then
+  fail "set-certificate.sh accepted mismatched cert and key"
+fi
+if in_box bash "$SRC/deploy/set-certificate.sh" /tmp/pg-tls-test/server1.crt /tmp/pg-tls-test/enc.key >/dev/null 2>&1; then
+  fail "set-certificate.sh accepted passphrase-protected key"
+fi
+in_box bash "$SRC/deploy/set-certificate.sh" /tmp/pg-tls-test/server1.crt /tmp/pg-tls-test/server1.key >/dev/null \
+  || fail "set-certificate.sh failed for valid cert1"
+[ "$(in_box stat -c '%a %U:%G' /etc/ssc-db/pg-tls/server.crt)" = "644 root:postgres" ] || fail "bad server.crt perms"
+[ "$(in_box stat -c '%a %U:%G' /etc/ssc-db/pg-tls/server.key)" = "640 root:postgres" ] || fail "bad server.key perms"
+
+# Start a separate client container with psql (libpq) on the same Docker network.
+docker run -d --name "$CLIENT" --entrypoint /bin/sleep "$IMAGE" 600 >/dev/null
+client_created=1
+client_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$CLIENT")
+[ -n "$client_ip" ] || fail "could not determine client container IP"
+docker exec "$CLIENT" bash -c '
+  set -euo pipefail
+  if dnf -q module list postgresql >/dev/null 2>&1; then dnf -q -y module enable postgresql:16 >/dev/null; fi
+  dnf -q -y install postgresql openssl python3 >/dev/null
+'
+in_box cat /tmp/pg-tls-test/ca.crt | docker exec -i "$CLIENT" sh -c 'cat > /tmp/ca.crt && chmod 0644 /tmp/ca.crt'
+
+# set-pg-access.sh fails fast on unassigned listen IP or missing password-out on first creation.
+if in_box bash "$SRC/deploy/set-pg-access.sh" \
+  --ax-listen-ip 192.0.2.99 --ax-client-ip "$client_ip" --ax-password-out /root/bad.pw >/dev/null 2>&1; then
+  fail "set-pg-access.sh accepted unassigned listen IP"
+fi
+if in_box bash "$SRC/deploy/set-pg-access.sh" \
+  --ax-listen-ip "$address" --ax-client-ip "$client_ip" >/dev/null 2>&1; then
+  fail "set-pg-access.sh created ssc_ax_app without --ax-password-out"
+fi
+
+# Configure role-scoped TLS 1.3 access for both ssc_ax_app and ssc_tcad_app.
+in_box bash "$SRC/deploy/set-pg-access.sh" \
+  --ax-listen-ip "$address" --ax-client-ip "$client_ip" --ax-password-out /root/ax-app.pw \
+  --tcad-listen-ip "$address" --tcad-client-ip "$client_ip" --tcad-password-out /root/tcad-app.pw >/dev/null \
+  || fail "set-pg-access.sh failed"
+[ "$(in_box stat -c '%a %U:%G' /root/ax-app.pw)" = "600 root:root" ] || fail "bad ax-app.pw perms"
+[ "$(in_box stat -c '%a %U:%G' /root/tcad-app.pw)" = "600 root:root" ] || fail "bad tcad-app.pw perms"
+ax_pw=$(in_box cat /root/ax-app.pw)
+tcad_pw=$(in_box cat /root/tcad-app.pw)
+
+# Second identical run is idempotent: preserves PostgreSQL PID and existing passwords.
+pg_pid_before=$(in_box systemctl show -p MainPID --value postgresql)
+in_box bash "$SRC/deploy/set-pg-access.sh" \
+  --ax-listen-ip "$address" --ax-client-ip "$client_ip" \
+  --tcad-listen-ip "$address" --tcad-client-ip "$client_ip" >/dev/null \
+  || fail "idempotent second set-pg-access.sh failed"
+[ "$(in_box systemctl show -p MainPID --value postgresql)" = "$pg_pid_before" ] \
+  || fail "second set-pg-access.sh restarted PostgreSQL"
+
+# Password rotation updates ssc_ax_app without restarting PostgreSQL or rotating ssc_tcad_app.
+old_ax_pw=$ax_pw
+in_box bash "$SRC/deploy/set-pg-access.sh" \
+  --ax-listen-ip "$address" --ax-client-ip "$client_ip" --rotate-ax-password --ax-password-out /root/ax-app.pw \
+  --tcad-listen-ip "$address" --tcad-client-ip "$client_ip" >/dev/null \
+  || fail "set-pg-access.sh --rotate-ax-password failed"
+[ "$(in_box systemctl show -p MainPID --value postgresql)" = "$pg_pid_before" ] \
+  || fail "password rotation restarted PostgreSQL"
+ax_pw=$(in_box cat /root/ax-app.pw)
+[ "$ax_pw" != "$old_ax_pw" ] || fail "--rotate-ax-password did not change ssc_ax_app password"
+if docker exec -e PGPASSWORD="$old_ax_pw" "$CLIENT" psql -X -q -At -v ON_ERROR_STOP=1 \
+  "host=db-test.example.invalid hostaddr=$address port=5432 dbname=ssc user=ssc_ax_app sslmode=verify-full sslrootcert=/tmp/ca.crt" \
+  -c "select 1" >/dev/null 2>&1; then
+  fail "old ssc_ax_app password still worked after --rotate-ax-password"
+fi
+
+# Verify cross-container TLS 1.3 verify-full + hostaddr without DNS, role isolation, and negative cases.
+docker exec -i "$CLIENT" env PG_ADDR="$address" AX_PW="$ax_pw" TCAD_PW="$tcad_pw" python3 - <<'PY'
+import os, statistics, subprocess, time
+
+addr = os.environ["PG_ADDR"]
+ax_pw = os.environ["AX_PW"]
+tcad_pw = os.environ["TCAD_PW"]
+
+
+def run_psql(user, pw, sql, *, host="db-test.example.invalid", sslmode="verify-full", extra=()):
+    conn = f"host={host} hostaddr={addr} port=5432 dbname=ssc user={user} sslmode={sslmode}"
+    if sslmode != "disable":
+        conn += " sslrootcert=/tmp/ca.crt"
+    for item in extra:
+        conn += f" {item}"
+    env = dict(os.environ, PGPASSWORD=pw)
+    return subprocess.run(
+        ["psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", conn, "-c", sql],
+        capture_output=True, text=True, env=env, timeout=15,
+    )
+
+
+# Positive: ssc_ax_app works over verify-full + hostaddr without DNS and sees TLSv1.3.
+res = run_psql("ssc_ax_app", ax_pw, "select ssl, version from pg_stat_ssl where pid = pg_backend_pid()")
+assert res.returncode == 0 and res.stdout.strip() == "t|TLSv1.3", f"ax TLS check failed: {res.stdout!r} {res.stderr!r}"
+res = run_psql("ssc_ax_app", ax_pw, "select ssc.ax_register_member('U0TLS01', 'tls.one@example.com', 'TLS One', 'test')")
+assert res.returncode == 0 and res.stdout.strip() == "created", f"ax_register_member failed: {res.stdout!r} {res.stderr!r}"
+res = run_psql("ssc_ax_app", ax_pw, "select count(*) from ssc.ax_members()")
+assert res.returncode == 0 and int(res.stdout.strip()) >= 1, f"ax_members failed: {res.stdout!r} {res.stderr!r}"
+
+# Role isolation for ssc_ax_app: direct table read, web_*, and tcad_* must all fail (42501 / permission denied).
+for sql in (
+    "select * from ssc.members",
+    "select ssc.web_session(decode(repeat('00', 32), 'hex'))",
+    "select ssc.tcad_machines('ssc01', now(), now() + interval '1 hour')",
+):
+    r = run_psql("ssc_ax_app", ax_pw, sql)
+    assert r.returncode != 0 and "permission denied" in r.stderr.lower(), f"ax isolation failed for {sql}: {r.stderr!r}"
+
+# Positive + isolation for ssc_tcad_app.
+res = run_psql("ssc_tcad_app", tcad_pw, "select ssc.tcad_machines('ssc01', now(), now() + interval '1 hour')->>'result'")
+assert res.returncode == 0 and res.stdout.strip() in ("ok", "no_account"), f"tcad_machines failed: {res.stdout!r} {res.stderr!r}"
+for sql in ("select * from ssc.members", "select * from ssc.ax_members()"):
+    r = run_psql("ssc_tcad_app", tcad_pw, sql)
+    assert r.returncode != 0 and "permission denied" in r.stderr.lower(), f"tcad isolation failed for {sql}: {r.stderr!r}"
+
+# Negative connection checks: wrong hostname, plaintext, TLS 1.2 cap, postgres TCP login, ssc_rest TCP login.
+r = run_psql("ssc_ax_app", ax_pw, "select 1", host="wrong.example.invalid")
+assert r.returncode != 0, "verify-full accepted mismatched hostname"
+r = run_psql("ssc_ax_app", ax_pw, "select 1", sslmode="disable")
+assert r.returncode != 0, "plaintext sslmode=disable was accepted"
+r = run_psql("ssc_ax_app", ax_pw, "select 1", extra=("sslmaxprotocolversion=TLSv1.2",))
+assert r.returncode != 0, "TLSv1.2 connection was accepted"
+r = run_psql("postgres", ax_pw, "select 1")
+assert r.returncode != 0, "postgres TCP login was accepted"
+r = run_psql("ssc_rest", ax_pw, "select 1")
+assert r.returncode != 0, "ssc_rest TCP login was accepted"
+
+# Performance: 50 fresh TLS 1.3 connections calling ax_members(), p95 <= 100 ms, 0 errors.
+times_ms = []
+for _ in range(50):
+    t0 = time.perf_counter()
+    r = run_psql("ssc_ax_app", ax_pw, "select count(*) from ssc.ax_members()")
+    times_ms.append((time.perf_counter() - t0) * 1000.0)
+    assert r.returncode == 0, f"TLS perf iteration failed: {r.stderr!r}"
+times_ms.sort()
+p50 = statistics.median(times_ms)
+p95 = times_ms[int(len(times_ms) * 0.95) - 1]
+print(f"TLS 1.3 new-connection ax_members() perf (n=50): p50={p50:.2f}ms, p95={p95:.2f}ms")
+assert p95 <= 100.0, f"TLS 1.3 p95 {p95:.2f}ms > 100.0ms"
+PY
+
+# Unauthorized 3rd container IP must be rejected by pg_hba.conf even over valid TLS 1.3.
+docker run --rm --name "$OTHER" --entrypoint /usr/bin/python3 -i "$IMAGE" - "$address" <<'PY'
+import socket, ssl, struct, sys
+
+addr = sys.argv[1]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+with socket.create_connection((addr, 5432), timeout=5) as raw:
+    raw.sendall(struct.pack("!II", 8, 80877103))  # SSLRequest
+    assert raw.recv(1) == b"S", "server did not accept SSLRequest"
+    with ctx.wrap_socket(raw, server_hostname="db-test.example.invalid") as tls:
+        body = b"\x00\x03\x00\x00user\x00ssc_ax_app\x00database\x00ssc\x00\x00"
+        tls.sendall(struct.pack("!I", len(body) + 4) + body)
+        resp = tls.recv(4096)
+        assert resp.startswith(b"E") and b"pg_hba.conf" in resp, f"expected pg_hba rejection, got {resp!r}"
+PY
+
+# 2. Certificate hot-reload via set-certificate.sh keeps the exact PostgreSQL PID and serves cert2.
+cert1_fp=$(in_box openssl x509 -in /tmp/pg-tls-test/server1.crt -noout -fingerprint -sha256)
+cert2_fp=$(in_box openssl x509 -in /tmp/pg-tls-test/server2.crt -noout -fingerprint -sha256)
+[ "$cert1_fp" != "$cert2_fp" ] || fail "test cert1 and cert2 fingerprints unexpectedly matched"
+in_box bash "$SRC/deploy/set-certificate.sh" /tmp/pg-tls-test/server2.crt /tmp/pg-tls-test/server2.key >/dev/null \
+  || fail "set-certificate.sh cert2 hot-reload failed"
+[ "$(in_box systemctl show -p MainPID --value postgresql)" = "$pg_pid_before" ] \
+  || fail "set-certificate.sh changed PostgreSQL PID during reload"
+served_remote_fp=$(docker exec "$CLIENT" bash -c \
+  "timeout 5 openssl s_client -starttls postgres -connect '${address}:5432' </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256")
+[ "$served_remote_fp" = "$cert2_fp" ] \
+  || fail "remote client did not observe cert2 after reload (got '$served_remote_fp', want '$cert2_fp')"
+
+# 3. Privilege invariants (backup_lib._check_privileges and test_contract.wrong_executors) report 0 errors.
+in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py" verify-privileges --database ssc >/dev/null \
+  || fail "backup_lib verify-privileges failed with ssc_ax_app/ssc_tcad_app present"
+docker exec -i "$BOX" runuser -u postgres -- "$SRC/.venv/bin/python" - <<'PY'
+import sys, psycopg
+sys.path.insert(0, "/opt/ssc-db")
+sys.path.insert(0, "/opt/ssc-db/tests")
+import test_contract
+with psycopg.connect("postgresql:///ssc?host=/run/postgresql", autocommit=True) as conn:
+    wrong = test_contract.wrong_executors(conn)
+    assert not wrong, f"wrong_executors reported errors: {wrong}"
+PY
+verify >/dev/null || fail "verify.py failed after DE-P1b configuration"
+
+# 4. bootstrap-operator.sh promotes first operator idempotently; web_login -> op_members works via nginx.
+boot1=$(in_box bash "$SRC/deploy/bootstrap-operator.sh" U0BOOT01 boot.op@example.com "Boot Operator" --linux-account ssc01) \
+  || fail "bootstrap-operator.sh failed"
+printf '%s\n' "$boot1" | grep -q '^bootstrapped ' || fail "unexpected first bootstrap output: $boot1"
+ev_before=$(in_box runuser -u postgres -- psql -X -At -d ssc \
+  -c "select count(*) from ssc.member_events e join ssc.members m on m.id = e.member_id where m.slack_user_id = 'U0BOOT01'")
+boot2=$(in_box bash "$SRC/deploy/bootstrap-operator.sh" U0BOOT01 boot.op@example.com "Boot Operator" --linux-account ssc01) \
+  || fail "idempotent second bootstrap-operator.sh failed"
+printf '%s\n' "$boot2" | grep -q '^unchanged ' || fail "unexpected second bootstrap output: $boot2"
+ev_after=$(in_box runuser -u postgres -- psql -X -At -d ssc \
+  -c "select count(*) from ssc.member_events e join ssc.members m on m.id = e.member_id where m.slack_user_id = 'U0BOOT01'")
+[ "$ev_before" = "$ev_after" ] || fail "idempotent bootstrap-operator created duplicate member_events ($ev_before -> $ev_after)"
+
+docker exec -i "$BOX" "$SRC/.venv/bin/python" - <<'PY'
+import base64, hashlib, json, re, sys, urllib.request
+from pathlib import Path
+sys.path.insert(0, "/opt/ssc-db")
+from ssc_db.rest import token
+
+jwks = json.loads(Path("/etc/ssc-db/jwt.jwks").read_text(encoding="utf-8"))
+k = jwks["keys"][0]
+secret = base64.urlsafe_b64decode(k["k"] + "=" * (-len(k["k"]) % 4))
+m = re.search(r'"([0-9a-f]{64})"\s+1;', Path("/etc/ssc-db/nginx-site-key.map").read_text(encoding="utf-8"))
+assert m, "site key missing"
+site_key = m.group(1)
+jwt_tok = token("ssc_web", secret, kid=k["kid"])
+
+
+def call_nginx(path, payload):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:8080{path}",
+        data=json.dumps(payload).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "X-SSC-Site-Key": site_key,
+            "Authorization": f"Bearer {jwt_tok}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return r.status, json.loads(r.read().decode())
+
+
+tok_hash = "\\x" + hashlib.sha256(b"boot-op-session-1").hexdigest()
+st, body = call_nginx("/rpc/web_login", {
+    "p_email": "boot.op@example.com",
+    "p_google_sub": "sub-boot-op",
+    "p_token_hash": tok_hash,
+    "p_ttl": "7 days",
+})
+assert st == 200 and body == "ok", f"bootstrapped operator web_login failed: {st} {body!r}"
+st, rows = call_nginx("/rpc/op_members", {"p_token_hash": tok_hash})
+assert st == 200 and any(
+    r["email"] == "boot.op@example.com" and r["role"] == "operator" and r["linux_account"] == "ssc01"
+    for r in rows
+), f"op_members missing bootstrapped operator: {st} {rows!r}"
+PY
+
+# 5. restore.sh --replace preserves ssc_ax_app, ssc_tcad_app, TLS 1.3 remote access, and nginx.
+run_backup_service
+dep1b_dump=$(in_box bash -c 'ls -1 /var/backups/ssc-db/local/ssc-db-*.dump | sort | tail -n 1')
+in_box bash "$SRC/deploy/restore.sh" "$dep1b_dump" --replace >/dev/null \
+  || fail "restore.sh --replace failed with DE-P1b active"
+docker exec -e PGPASSWORD="$ax_pw" "$CLIENT" psql -X -q -At -v ON_ERROR_STOP=1 \
+  "host=db-test.example.invalid hostaddr=$address port=5432 dbname=ssc user=ssc_ax_app sslmode=verify-full sslrootcert=/tmp/ca.crt" \
+  -c "select count(*) from ssc.ax_members()" | grep -Eq '^[1-9][0-9]*$' \
+  || fail "ssc_ax_app remote TLS call failed after restore.sh --replace"
+docker exec -e PGPASSWORD="$tcad_pw" "$CLIENT" psql -X -q -At -v ON_ERROR_STOP=1 \
+  "host=db-test.example.invalid hostaddr=$address port=5432 dbname=ssc user=ssc_tcad_app sslmode=verify-full sslrootcert=/tmp/ca.crt" \
+  -c "select ssc.tcad_machines('ssc01', now(), now() + interval '1 hour')->>'result'" | grep -qx 'ok' \
+  || fail "ssc_tcad_app remote TLS call failed after restore.sh --replace"
+[ "$(in_box curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/healthz)" = 200 ] \
+  || fail "nginx /healthz failed after restore.sh --replace"
+verify >/dev/null || fail "verify.py failed after DE-P1b restore.sh --replace"
+
+# 6. ip_nonlocal_bind boot resilience:
+#    (a) Any legacy ssc-network-wait.conf drop-in is removed by set-pg-access.sh.
+#    (b) With a configured listen IP absent from the host, systemctl restart postgresql succeeds and Unix socket works.
+#    (c) Once that IP is attached to the interface, remote TLS 1.3 succeeds WITHOUT restarting PostgreSQL.
+in_box bash -c '
+  set -euo pipefail
+  command -v ip >/dev/null 2>&1 || dnf -q -y install iproute >/dev/null
+  mkdir -p /etc/systemd/system/postgresql.service.d
+  printf "[Service]\nExecStartPre=/bin/false\n" > /etc/systemd/system/postgresql.service.d/ssc-network-wait.conf
+  systemctl daemon-reload
+'
+iface_cidr=$(in_box bash -c "ip -4 -o addr show | awk '\$4 ~ /^${address}\// {print \$2, \$4; exit}'")
+box_iface=$(printf '%s\n' "$iface_cidr" | awk '{print $1}')
+box_prefix=$(printf '%s\n' "$iface_cidr" | awk '{print $2}' | cut -d/ -f2)
+[ -n "$box_iface" ] && [ -n "$box_prefix" ] || fail "could not determine box interface/prefix for $address"
+late_ip="${address%.*}.250"
+[ "$late_ip" != "$address" ] && [ "$late_ip" != "$client_ip" ] || late_ip="${address%.*}.249"
+
+in_box ip addr add "${late_ip}/${box_prefix}" dev "$box_iface"
+in_box bash "$SRC/deploy/set-pg-access.sh" \
+  --ax-listen-ip "$address" --ax-client-ip "$client_ip" \
+  --tcad-listen-ip "$late_ip" --tcad-client-ip "$client_ip" >/dev/null \
+  || fail "set-pg-access.sh with secondary listen IP failed"
+if in_box test -e /etc/systemd/system/postgresql.service.d/ssc-network-wait.conf; then
+  fail "set-pg-access.sh did not remove legacy ssc-network-wait.conf drop-in"
+fi
+[ "$(in_box cat /proc/sys/net/ipv4/ip_nonlocal_bind)" = 1 ] \
+  || fail "net.ipv4.ip_nonlocal_bind is not 1"
+# Confirm typo check still rejects an unassigned IP even with ip_nonlocal_bind = 1.
+if in_box bash "$SRC/deploy/set-pg-access.sh" \
+  --ax-listen-ip 192.0.2.99 --ax-client-ip "$client_ip" >/dev/null 2>&1; then
+  fail "set-pg-access.sh accepted unassigned IP after ip_nonlocal_bind = 1"
+fi
+
+# Detach late_ip, restart PostgreSQL, and verify local socket + PostgREST work with late_ip absent.
+in_box ip addr del "${late_ip}/${box_prefix}" dev "$box_iface"
+in_box systemctl restart postgresql || fail "postgresql restart failed when secondary listen IP was absent"
+[ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'select 1')" = 1 ] \
+  || fail "local Unix socket query failed while secondary listen IP was absent"
+wait_for 30 verify
+pg_pid_nonlocal=$(in_box systemctl show -p MainPID --value postgresql)
+
+# Attach late_ip back WITHOUT restarting PostgreSQL and verify remote TLS 1.3 works on late_ip.
+in_box ip addr add "${late_ip}/${box_prefix}" dev "$box_iface"
+docker exec -e PGPASSWORD="$tcad_pw" "$CLIENT" psql -X -q -At -v ON_ERROR_STOP=1 \
+  "host=db-test.example.invalid hostaddr=$late_ip port=5432 dbname=ssc user=ssc_tcad_app sslmode=verify-full sslrootcert=/tmp/ca.crt" \
+  -c "select ssc.tcad_machines('ssc01', now(), now() + interval '1 hour')->>'result'" | grep -qx 'ok' \
+  || fail "remote TLS 1.3 to newly attached IP failed without PostgreSQL restart"
+[ "$(in_box systemctl show -p MainPID --value postgresql)" = "$pg_pid_nonlocal" ] \
+  || fail "PostgreSQL PID changed unexpectedly"
+in_box ip addr del "${late_ip}/${box_prefix}" dev "$box_iface"
 
 printf '\nok: %s\n' "$IMAGE"

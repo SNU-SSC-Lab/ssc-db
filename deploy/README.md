@@ -65,6 +65,28 @@ sudo bash /opt/ssc-db/deploy/rotate-jwt.sh add --out-key-file /root/new-jwt.b64
 sudo bash /opt/ssc-db/deploy/rotate-jwt.sh prune --keep k2
 ```
 
+## PostgreSQL TLS 1.3 원격 접근과 첫 운영진 등록
+
+기본 설치(`deploy/install.sh`)는 PostgreSQL을 로컬 유닉스 소켓으로만 열어 둔다. 사설망에서 `ax-server`(`ssc_ax_app` → `ssc_ax`)나 TCAD 에이전트(`ssc_tcad_app` → `ssc_tcad`)가 `5432`로 붙을 때만 아래 스크립트로 명시된 인터페이스와 클라이언트 `/32` IP만 연다.
+
+```bash
+# 1. TLS 인증서·개인키 배치 (0644/0640 root:postgres). PostgreSQL이 이미 ssl=on이면 재시작 없이 reload 후 지문 확인
+sudo bash /opt/ssc-db/deploy/set-certificate.sh /path/to/server.crt /path/to/server.key
+
+# 2. 역할별 hostssl /32 접근과 scram-sha-256 로그인 역할 설정 (매 실행마다 활성 호출자 플래그를 모두 전달)
+#    첫 생성이나 --rotate-*-password 시에만 --*-password-out <파일>에 0600으로 비밀번호를 기록한다.
+sudo bash /opt/ssc-db/deploy/set-pg-access.sh \
+  --ax-listen-ip <DB_AX_IP> --ax-client-ip <AX_CLIENT_IP> --ax-password-out /root/ax-app.pw \
+  --tcad-listen-ip <DB_TCAD_IP> --tcad-client-ip <TCAD_CLIENT_IP> --tcad-password-out /root/tcad-app.pw
+
+# 3. 빈 DB에서 유닉스 소켓 peer 인증으로 첫 운영진 등록·승격 (재실행 멱등, 중복 member_events 없음)
+sudo bash /opt/ssc-db/deploy/bootstrap-operator.sh U0OP01 operator@example.com "Operator" --linux-account ssc01
+```
+
+- `set-pg-access.sh`는 `conf.d/ssc-pg-access.conf` (`ssl = on`, `ssl_min_protocol_version = 'TLSv1.3'`, `password_encryption = 'scram-sha-256'`), 역할별 `/32` `hostssl`만 허용하고 나머지 TCP를 전부 `reject`하는 `pg_hba.conf`, `/etc/sysctl.d/60-ssc-db-nonlocal-bind.conf` (`net.ipv4.ip_nonlocal_bind = 1`)을 선언적으로 관리한다. 부팅 시 사설망 주소가 아직 없어도 PostgreSQL이 정상 기동하고, 주소가 붙는 순간 재시작 없이 원격 TLS 연결을 받는다.
+- 같은 플래그로 다시 실행하면 비밀번호를 바꾸지 않고 PostgreSQL도 재시작하지 않는다. 재시작·리로드·TLS 1.3 핸드셰이크에 실패하면 이전 설정으로 자동 되돌린다.
+- `ssc_ax_app`과 `ssc_tcad_app`은 각각 `ssc_ax`와 `ssc_tcad`의 `LOGIN INHERIT` 멤버이며 직접 표·함수 권한을 가지지 않는다. `deploy/backup_lib.py`의 권한 불변식과 `tests/test_contract.py`가 이를 유지한다.
+
 ## 백업과 복구 대조
 
 `ssc-db-backup.timer` (`Persistent=true`)가 매일 03:00 KST(+ 최대 10분 무작위 지연)에 `ssc-db-backup.service` (`TimeoutStartSec=10min`)를 실행한다. 서비스는 `postgres` 사용자로 `deploy/backup.sh`를 돌려 `pg_export_snapshot()`과 `pg_dump --format=custom --lock-wait-timeout=10s --snapshot=...`으로 한 시점의 `.dump`, 표별 행 수·migration·`DEPLOYED_COMMIT` 목록(`.counts`), 체크섬(`.sha256`)을 숨겨진 스테이징 디렉터리에 기록한다. 이어서 `deploy/restore-check.sh`가 `flock`으로 직렬화한 임시 DB에 복구해 행 수·migration·스키마 권한·표 권한 0건·RLS(정책 0건)·함수 권한·`ALTER DEFAULT PRIVILEGES`를 대조한 뒤에만 `/var/backups/ssc-db/local/`로 옮긴다.
