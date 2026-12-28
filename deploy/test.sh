@@ -1517,6 +1517,7 @@ in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py
   || fail "backup_lib verify-privileges failed with ssc_ax_app/ssc_tcad_app present"
 docker exec -i "$BOX" runuser -u postgres -- "$SRC/.venv/bin/python" - <<'PY'
 import sys, psycopg
+sys.path.insert(0, "/opt/ssc-db")
 sys.path.insert(0, "/opt/ssc-db/tests")
 import test_contract
 with psycopg.connect("postgresql:///ssc?host=/run/postgresql", autocommit=True) as conn:
@@ -1539,8 +1540,9 @@ ev_after=$(in_box runuser -u postgres -- psql -X -At -d ssc \
 [ "$ev_before" = "$ev_after" ] || fail "idempotent bootstrap-operator created duplicate member_events ($ev_before -> $ev_after)"
 
 docker exec -i "$BOX" "$SRC/.venv/bin/python" - <<'PY'
-import base64, hashlib, json, re, urllib.request
+import base64, hashlib, json, re, sys, urllib.request
 from pathlib import Path
+sys.path.insert(0, "/opt/ssc-db")
 from ssc_db.rest import token
 
 jwks = json.loads(Path("/etc/ssc-db/jwt.jwks").read_text(encoding="utf-8"))
