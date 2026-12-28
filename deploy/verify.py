@@ -56,6 +56,17 @@ def checks(rest: Rest):
            rpc(rest, "web_session", token("postgres", rest.jwt_secret), unknown_session)[0], 403)
     # ssc_ax may call ax_members, so 403 here means PostgREST could not become ssc_ax at all.
     yield "PostgREST cannot act as ssc_ax", rpc(rest, "ax_members", token("ssc_ax", rest.jwt_secret), {})[0], 403
+    # ssc_tcad may call tcad_machines, so 403 here means PostgREST could not become ssc_tcad at all.
+    yield (
+        "PostgREST cannot act as ssc_tcad",
+        rpc(
+            rest,
+            "tcad_machines",
+            token("ssc_tcad", rest.jwt_secret),
+            {"p_linux_account": "ssc01", "p_from": "2026-01-01T00:00:00Z", "p_to": "2026-01-02T00:00:00Z"},
+        )[0],
+        403,
+    )
     yield "ssc_web cannot read a table", get(rest, "/members", web)[0], 403
     yield "ssc_web can ask about a session", rpc(rest, "web_session", web, unknown_session), (200, [])
 

@@ -99,8 +99,9 @@ do \$\$ begin
   if not exists (select from pg_roles where rolname = 'web_anon') then create role web_anon nologin; end if;
   if not exists (select from pg_roles where rolname = '$REST_ROLE') then create role $REST_ROLE login noinherit; end if;
 end \$\$;
--- PostgREST serves the site only. ax-server calls its functions over a PostgreSQL connection, so
--- this login gets no membership in ssc_ax. deploy/verify.py checks that it stays that way.
+-- PostgREST serves the site only. ax-server and the TCAD agent call their functions over a
+-- PostgreSQL connection, so this login gets no membership in ssc_ax or ssc_tcad.
+-- deploy/verify.py checks that it stays that way.
 grant ssc_web, web_anon to $REST_ROLE;
 SQL
 

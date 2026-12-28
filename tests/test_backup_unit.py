@@ -244,7 +244,7 @@ class MigrationCompatibilityTest(unittest.TestCase):
 class RoleValidationTest(unittest.TestCase):
     def test_valid_roles_and_memberships_pass(self):
         errors = backup_lib.validate_role_state(
-            {"ssc_web", "ssc_ax", "web_anon", "ssc_rest"},
+            {"ssc_web", "ssc_ax", "ssc_tcad", "web_anon", "ssc_rest"},
             {"ssc_web", "web_anon"},
         )
         self.assertEqual(errors, [])
@@ -254,14 +254,15 @@ class RoleValidationTest(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("deploy/install.sh", errors[0])
 
-    def test_missing_rest_membership_and_forbidden_ax_membership_rejected(self):
+    def test_missing_rest_membership_and_forbidden_memberships_rejected(self):
         errors = backup_lib.validate_role_state(
-            {"ssc_web", "ssc_ax", "web_anon", "ssc_rest"},
-            {"ssc_web", "ssc_ax"},
+            {"ssc_web", "ssc_ax", "ssc_tcad", "web_anon", "ssc_rest"},
+            {"ssc_web", "ssc_ax", "ssc_tcad"},
         )
         joined = "\n".join(errors)
         self.assertIn("web_anon", joined)
         self.assertIn("ssc_ax", joined)
+        self.assertIn("ssc_tcad", joined)
 
 
 class ExportRetentionTest(unittest.TestCase):

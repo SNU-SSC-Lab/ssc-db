@@ -47,7 +47,7 @@ export SSC_DB_TEST_URL="postgresql:///$TEST_DATABASE?host=$SOCKET"
 as_postgres env DATABASE_URL="$SSC_DB_TEST_URL" .venv/bin/python -m ssc_db.migrate >/dev/null
 as_postgres psql -X -q -v ON_ERROR_STOP=1 -d "$TEST_DATABASE" <<SQL
 create role $TEST_ROLE login noinherit;
-grant ssc_web, ssc_ax, web_anon to $TEST_ROLE;
+grant ssc_web, ssc_ax, ssc_tcad, web_anon to $TEST_ROLE;
 SQL
 
 export SSC_DB_TEST_REST="http://127.0.0.1:$PORT"

@@ -14,7 +14,7 @@ from stack import assert_test_database, stack
 MAIL = "synthetic.case@example.com"
 
 # Who may execute a function of schema ssc, by the prefix of its name.
-CALLERS = {"web_": {"ssc_web"}, "op_": {"ssc_web"}, "ax_": {"ssc_ax"}, "_": set()}
+CALLERS = {"web_": {"ssc_web"}, "op_": {"ssc_web"}, "ax_": {"ssc_ax"}, "tcad_": {"ssc_tcad"}, "_": set()}
 # Each function of schema ssc, its prefix, and every way a role other than a superuser holds it.
 # A role that can log in counts only for a direct grant: ax-server's login is a member of ssc_ax, and that is no fault.
 # Any other role counts as soon as it is a member of a grantee, because SET ROLE needs no inheritance.
@@ -58,6 +58,7 @@ class ContractTest(unittest.TestCase):
         cls.stack = stack()
         cls.ax = token("ssc_ax", cls.stack.jwt_secret)
         cls.web = token("ssc_web", cls.stack.jwt_secret)
+        cls.tcad = token("ssc_tcad", cls.stack.jwt_secret)
 
     def setUp(self):
         with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
@@ -94,14 +95,28 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(self.login(email=MAIL), (200, "ok"))
 
     def test_roles_cannot_call_each_others_functions(self):                  # 05, 06
-        status, body = rpc(self.stack, "ax_members", self.web, {})
-        self.assertEqual((status, body["code"]), (403, "42501"))
-        status, body = rpc(self.stack, "op_members", self.ax, {"p_token_hash": digest("s1")})
-        self.assertEqual((status, body["code"]), (403, "42501"))
+        window = {"p_from": "2026-01-01T00:00:00Z", "p_to": "2026-01-02T00:00:00Z"}
+        for fn, bearer, args in (
+            ("ax_members", self.web, {}),
+            ("op_members", self.ax, {"p_token_hash": digest("s1")}),
+            ("tcad_machines", self.web, {"p_linux_account": "ssc01", **window}),
+            ("tcad_machines", self.ax, {"p_linux_account": "ssc01", **window}),
+            ("ax_members", self.tcad, {}),
+            ("web_machines", self.tcad, {"p_token_hash": digest("s1"), **window}),
+            ("op_members", self.tcad, {"p_token_hash": digest("s1")}),
+        ):
+            with self.subTest(fn=fn):
+                status, body = rpc(self.stack, fn, bearer, args)
+                self.assertEqual((status, body["code"]), (403, "42501"))
 
     def test_tables_are_not_readable(self):                                  # 07
-        for table in ("members", "sessions", "member_events"):
-            for bearer in (self.web, self.ax):
+        tables = (
+            "members", "sessions", "member_events",
+            "machines", "resources", "reservations", "reservation_amounts",
+            "reservation_events", "machine_state", "machine_samples", "machine_orders",
+        )
+        for table in tables:
+            for bearer in (self.web, self.ax, self.tcad):
                 status, body = get(self.stack, f"/{table}", bearer)
                 self.assertEqual(status, 403, f"{table} answered {body}")
                 self.assertEqual(body["code"], "42501", table)
