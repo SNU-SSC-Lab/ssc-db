@@ -122,6 +122,21 @@ def p95_ms(samples: list[float]) -> float:
     return ordered[math.ceil(len(ordered) * 0.95) - 1]
 
 
+def database_log(conn: psycopg.Connection) -> str:
+    """The log of PostgreSQL, up to an error that this makes at the end. Never show it: other databases are in it."""
+    end = f"end_{uuid.uuid4().hex}"
+    with contextlib.suppress(psycopg.errors.UndefinedFunction):
+        conn.execute(f"select {end}()")
+    until = time.monotonic() + 30
+    while True:
+        (content,) = conn.execute("select pg_read_binary_file(pg_current_logfile())").fetchone()
+        log = content.decode(errors="replace")
+        if end in log:
+            return log
+        assert time.monotonic() < until, "the log does not show the last error"
+        time.sleep(0.1)
+
+
 def overlap(url: str, calls: list[tuple[str, tuple]]) -> list:
     """Run every (sql, parameters) in a transaction that stays open until all have answered. Returns their first values.
 

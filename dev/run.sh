@@ -60,7 +60,8 @@ fi
 net_created=1
 trap cleanup EXIT
 if ! pg_err=$(docker create --name "$PG" --network "$NET" -p 127.0.0.1::5432 \
-  -e POSTGRES_PASSWORD="$owner_password" -e POSTGRES_DB=ssc_test "$POSTGRES_IMAGE" 2>&1); then
+  -e POSTGRES_PASSWORD="$owner_password" -e POSTGRES_DB=ssc_test "$POSTGRES_IMAGE" \
+  -c logging_collector=on 2>&1); then # the log goes to a file, as on the DB machine, and the tests read it
   if docker container inspect "$PG" >/dev/null 2>&1; then
     echo "a container or network for prefix ${PREFIX} already exists; not touching it" >&2
     exit 3
