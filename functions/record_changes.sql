@@ -57,8 +57,30 @@ begin
   return 'withdrawn';
 end $$;
 
--- p_sha256 is a file of the record or its view. Every image with the same view goes with it, and so does what is on
--- its way to the disk. The DB machine removes what is on the disk.
+-- Keeps files away for good, with every image that has the same view and with what is on its way to the disk. The DB
+-- machine removes what is on the disk. A file that the database does not know gets a row, because only a row stops it:
+-- deploy/files.py brings such files after an older dump was restored. Returns whether one was not withdrawn before.
+create or replace function ssc._withdraw_files(p_sha256 text[])
+returns boolean
+language plpgsql volatile
+as $$
+declare v_withdrawn boolean;
+begin
+  insert into ssc.files (sha256, bytes, media_type)
+  select unnest(p_sha256), 0, 'application/octet-stream' on conflict do nothing;
+  with recursive same as (
+    select sha256, view_sha256 from ssc.files where sha256 = any(p_sha256)
+    union
+    select f.sha256, f.view_sha256
+      from same s join ssc.files f on f.sha256 = s.view_sha256 or f.view_sha256 = s.sha256
+  )
+  update ssc.files set withdrawn_at = now() where withdrawn_at is null and sha256 in (select sha256 from same);
+  v_withdrawn := found;
+  delete from ssc.file_parts p using ssc.files f where f.sha256 = p.sha256 and f.withdrawn_at is not null;
+  return v_withdrawn;
+end $$;
+
+-- p_sha256 is a file of the record or its view.
 create or replace function ssc._withdraw_file(r ssc.records, p_sha256 text)
 returns text
 language plpgsql volatile
@@ -68,18 +90,7 @@ begin
                   where a.record_id = r.id and p_sha256 in (f.sha256, f.view_sha256)) then
     return 'not_found';
   end if;
-  with recursive same as (
-    select sha256, view_sha256 from ssc.files where sha256 = p_sha256
-    union
-    select f.sha256, f.view_sha256
-      from same s join ssc.files f on f.sha256 = s.view_sha256 or f.view_sha256 = s.sha256
-  )
-  update ssc.files set withdrawn_at = now() where withdrawn_at is null and sha256 in (select sha256 from same);
-  if not found then
-    return 'already';
-  end if;
-  delete from ssc.file_parts p using ssc.files f where f.sha256 = p.sha256 and f.withdrawn_at is not null;
-  return 'withdrawn';
+  return case when ssc._withdraw_files(array[p_sha256]) then 'withdrawn' else 'already' end;
 end $$;
 
 -- Takes a file, a line, or with neither the whole record out of the copies. It never comes back.
