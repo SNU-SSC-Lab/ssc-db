@@ -1,0 +1,286 @@
+-- Reservations of the FPGA boards, by the day (SPEC-0005).
+--
+-- Every writer begins with _equipment_lock: the member first, then the boards. A reservation changes and an event is
+-- written only under the lock of its board.
+--
+-- Two functions decide what is past and what may be picked up, for the writers and for the page alike:
+-- _equipment_pickup_until and _equipment_pickup_refusal. The values of a locker leave the database only in
+-- _equipment_own.
+
+-- ---------------------------------------------------------------- the clock
+
+-- The clock of the rules, in Korea. Its day is the one of _today().
+create or replace function ssc._equipment_now()
+returns timestamp
+language sql stable
+as $$
+  select ssc._today() + (now() at time zone 'Asia/Seoul')::time
+$$;
+
+-- ---------------------------------------------------------------- the rules
+
+create or replace function ssc._equipment_holder(p_item bigint)
+returns ssc.equipment_reservations
+language sql stable
+as $$
+  select * from ssc.equipment_reservations where item_id = p_item and status = 'picked_up'
+$$;
+
+-- The last day on which a reservation can be picked up: the day after its first one, or after the board came back.
+-- While the one before has the board, it is the last day of the reservation.
+create or replace function ssc._equipment_pickup_until(r ssc.equipment_reservations)
+returns date
+language sql stable
+as $$
+  select case when (ssc._equipment_holder(r.item_id)).id is not null then r.ends_on
+              else least(r.ends_on, 1 + greatest(r.starts_on, (
+                select max(returned_at) at time zone 'Asia/Seoul' from ssc.equipment_reservations
+                 where item_id = r.item_id)::date)) end
+$$;
+
+-- Why a member who has not picked the board up cannot do it today: 'expired' | 'too_early' | 'previous_not_returned',
+-- or null.
+create or replace function ssc._equipment_pickup_refusal(r ssc.equipment_reservations)
+returns text
+language sql stable
+as $$
+  select case when r.status <> 'reserved' or ssc._equipment_pickup_until(r) < ssc._today() then 'expired'
+              when r.starts_on > ssc._today() then 'too_early'
+              when (ssc._equipment_holder(r.item_id)).id is not null then 'previous_not_returned' end
+$$;
+
+-- The reservations that take their board. One that nobody picked up in time does not, also before a writer closes it.
+create or replace function ssc._equipment_live()
+returns setof ssc.equipment_reservations
+language sql stable
+as $$
+  select * from ssc.equipment_reservations r
+   where r.status = 'picked_up' or (r.status = 'reserved' and ssc._equipment_pickup_until(r) >= ssc._today())
+$$;
+
+create or replace function ssc._equipment_is_taken(p_item bigint, p_from date, p_to date)
+returns boolean
+language sql stable
+as $$
+  select exists (select from ssc._equipment_live() where item_id = p_item and starts_on <= p_to and ends_on >= p_from)
+$$;
+
+-- Why nobody can reserve a board now, whatever the days: 'unavailable' | 'item_overdue', or null.
+create or replace function ssc._equipment_item_refusal(i ssc.equipment_items)
+returns text
+language sql stable
+as $$
+  select case when i.condition <> 'available'
+                   or exists (select from ssc.equipment_lockers where id = i.locker_id and passcode is null) then 'unavailable'
+              when (ssc._equipment_holder(i.id)).ends_on < ssc._today() then 'item_overdue' end
+$$;
+
+-- Why a member cannot reserve any board now: 'has_overdue' | 'limit_reached', or null.
+create or replace function ssc._equipment_member_refusal(p_member_id bigint)
+returns text
+language sql stable
+as $$
+  select case when bool_or(status = 'picked_up' and ends_on < ssc._today()) then 'has_overdue'
+              when count(*) > 0 then 'limit_reached' end
+    from ssc._equipment_live() where member_id = p_member_id
+$$;
+
+-- ---------------------------------------------------------------- locking, and closing what is past
+
+create or replace function ssc._equipment_log(p_event text, r ssc.equipment_reservations, p_actor_id bigint default null,
+                                              p_detail jsonb default '{}')
+returns void
+language sql volatile
+as $$
+  insert into ssc.equipment_events (event, item_id, reservation_id, member_id, actor_id, detail)
+  values (p_event, r.item_id, r.id, r.member_id, p_actor_id, p_detail)
+$$;
+
+-- Ends a reservation in one of the ways in which the board does not come back from its member.
+create or replace function ssc._equipment_close(r ssc.equipment_reservations, p_status text, p_event text,
+                                                p_actor_id bigint default null, p_detail jsonb default '{}')
+returns void
+language sql volatile
+as $$
+  update ssc.equipment_reservations set status = p_status, updated_at = now() where id = r.id;
+  select ssc._equipment_log(p_event, r, p_actor_id, p_detail)
+$$;
+
+-- Closes the reservations of these boards that were not picked up in time. Nobody missed the time of one whose board
+-- never came back, so the club cancels that one.
+create or replace function ssc._equipment_settle(p_items bigint[])
+returns void
+language plpgsql volatile
+as $$
+declare r ssc.equipment_reservations;
+begin
+  for r in select * from ssc.equipment_reservations e
+            where e.item_id = any(p_items) and e.status = 'reserved' and ssc._equipment_pickup_until(e) < ssc._today()
+            order by e.starts_on loop
+    if (ssc._equipment_holder(r.item_id)).id is null then
+      perform ssc._equipment_close(r, 'no_show', 'no_show');
+    else
+      perform ssc._equipment_close(r, 'cancelled', 'cancelled_by_club', null, '{"cause": "previous_not_returned"}');
+    end if;
+  end loop;
+end $$;
+
+-- Locks these members, then these boards and every board that the members have or wait for, in the order of their IDs.
+create or replace function ssc._equipment_lock(p_members bigint[], p_items bigint[])
+returns void
+language plpgsql volatile
+as $$
+declare v_items bigint[];
+begin
+  perform from ssc.members where id = any(p_members) order by id for update;
+  select array_agg(id) into v_items from (
+    select id from ssc.equipment_items
+     where id = any(p_items)
+        or id in (select item_id from ssc.equipment_reservations
+                   where member_id = any(p_members) and status in ('reserved', 'picked_up'))
+     order by id for update) boards;
+  perform ssc._equipment_settle(v_items);
+end $$;
+
+-- The member of a session, locked together with the board p_item. Asked again after the wait, because the member may
+-- have been deactivated meanwhile.
+create or replace function ssc._equipment_lock_me(p_token_hash bytea, p_item bigint default null)
+returns ssc.members
+language plpgsql volatile
+as $$
+declare me ssc.members := ssc._require_member(p_token_hash);
+begin
+  perform ssc._equipment_lock(array[me.id], array[p_item]);
+  return ssc._require_member(p_token_hash);
+end $$;
+
+-- ---------------------------------------------------------------- the page
+
+create or replace function ssc._equipment_own(r ssc.equipment_reservations)
+returns jsonb
+language sql stable
+as $$
+  select jsonb_build_object(
+    'id', r.id, 'item_id', r.item_id, 'starts_on', r.starts_on, 'ends_on', r.ends_on, 'status', r.status,
+    'pickup_until', case when r.status = 'reserved' then ssc._equipment_pickup_until(r) end,
+    'pickup_refusal', case when r.status = 'reserved' then ssc._equipment_pickup_refusal(r) end,
+    'locker', case when r.status = 'picked_up' or ssc._equipment_pickup_refusal(r) is null then (
+      select jsonb_build_object('location', l.location, 'passcode', l.passcode)
+        from ssc.equipment_items i join ssc.equipment_lockers l on l.id = i.locker_id where i.id = r.item_id) end)
+$$;
+
+create or replace function ssc._equipment_item_json(p_me ssc.members, i ssc.equipment_items, p_from date, p_to date)
+returns jsonb
+language sql stable
+as $$
+  select jsonb_build_object(
+    'id', i.id, 'model', i.model, 'case_label', i.case_label, 'has_cable', i.has_cable, 'condition', i.condition,
+    'refusal', ssc._equipment_item_refusal(i),
+    'note', case when p_me.role >= 'owner' then i.note end,
+    'asset_code', case when p_me.role >= 'owner' then i.asset_code end,
+    'reservations', to_jsonb(array(
+      select jsonb_build_object('starts_on', r.starts_on, 'ends_on', r.ends_on, 'mine', r.member_id = p_me.id,
+                                'id', seen.id, 'status', seen.status, 'name', seen.name)
+        from ssc._equipment_live() r
+        join ssc.members m on m.id = r.member_id
+        left join lateral (select r.id, r.status, m.display_name as name) seen
+          on r.member_id = p_me.id or p_me.role >= 'owner'
+       where r.item_id = i.id and r.starts_on <= p_to
+         and case when r.status = 'picked_up' then greatest(r.ends_on, ssc._today()) else r.ends_on end >= p_from
+       order by r.starts_on)))
+$$;
+
+-- The boards with their reservations from p_from to p_to. A board that did not come back counts as taken until today.
+create or replace function ssc.web_equipment(p_token_hash bytea, p_from date, p_to date)
+returns jsonb
+language plpgsql stable security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare me ssc.members := ssc._require_member(p_token_hash);
+begin
+  if (p_from <= p_to) is not true then
+    raise exception 'p_from must not be after p_to' using errcode = '22023';
+  end if;
+  return ssc._answer('ok', jsonb_build_object(
+    'today', ssc._today(),
+    'refusal', ssc._equipment_member_refusal(me.id),
+    'my_reservations', to_jsonb(array(
+      select ssc._equipment_own(r) from ssc._equipment_live() r where r.member_id = me.id order by r.starts_on)),
+    'items', to_jsonb(array(
+      select ssc._equipment_item_json(me, i, p_from, p_to) from ssc.equipment_items i order by i.sort_order))));
+end $$;
+
+-- ---------------------------------------------------------------- what a member does
+
+create or replace function ssc._equipment_reserve(p_actor_id bigint, p_member_id bigint, p_id uuid, p_item bigint,
+                                                  p_starts_on date, p_ends_on date, p_override_reason text)
+returns jsonb
+language plpgsql volatile
+as $$
+declare
+  i ssc.equipment_items;
+  r ssc.equipment_reservations;
+  v_refusal text;
+begin
+  select * into r from ssc.equipment_reservations where id = p_id;
+  if found then
+    return ssc._answer(case
+      when (r.member_id, r.item_id, r.starts_on, r.ends_on, r.override_reason)
+           is not distinct from (p_member_id, p_item, p_starts_on, p_ends_on, p_override_reason)
+       and r.status in ('reserved', 'picked_up') then 'unchanged' else 'id_conflict' end);
+  end if;
+  select * into i from ssc.equipment_items where id = p_item;
+  v_refusal := case
+    when i.id is null then 'not_found'
+    when (p_starts_on between ssc._today() and ssc._today() + 28
+          and p_ends_on between p_starts_on and p_starts_on + 6) is not true then 'out_of_range'
+    else coalesce(
+      nullif(ssc._equipment_member_refusal(p_member_id), case when p_override_reason is not null then 'limit_reached' end),
+      ssc._equipment_item_refusal(i),
+      case when ssc._equipment_is_taken(p_item, p_starts_on, p_ends_on) then 'overlap' end) end;
+  if v_refusal is not null then
+    return ssc._answer(v_refusal);
+  end if;
+  insert into ssc.equipment_reservations (id, item_id, member_id, starts_on, ends_on, override_reason)
+  values (p_id, p_item, p_member_id, p_starts_on, p_ends_on, p_override_reason)
+  on conflict (id) do nothing returning * into r;
+  if not found then                                      -- somebody took the ID at the same moment, for another board
+    return ssc._answer('id_conflict');
+  end if;
+  perform ssc._equipment_log('booked', r, p_actor_id);
+  return ssc._answer('booked');
+end $$;
+
+create or replace function ssc.web_equipment_reserve(p_token_hash bytea, p_id uuid, p_item bigint, p_starts_on date,
+                                                     p_ends_on date)
+returns jsonb
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare me ssc.members := ssc._equipment_lock_me(p_token_hash, p_item);
+begin
+  return ssc._equipment_reserve(me.id, me.id, p_id, p_item, p_starts_on, p_ends_on, null);
+end $$;
+
+create or replace function ssc.web_equipment_cancel(p_token_hash bytea, p_id uuid)
+returns jsonb
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare
+  me ssc.members := ssc._equipment_lock_me(p_token_hash);
+  r ssc.equipment_reservations;
+begin
+  select * into r from ssc.equipment_reservations where id = p_id and member_id = me.id;
+  if r.status = 'reserved' then
+    perform ssc._equipment_close(r, 'cancelled', 'cancelled', me.id);
+    return ssc._answer('cancelled');
+  end if;
+  return ssc._answer(case when r.id is null then 'not_found'
+                          when r.picked_up_at is not null then 'already_picked_up'
+                          else 'unchanged' end);
+end $$;
+
+-- ---------------------------------------------------------------- privileges
+
+grant execute on function ssc.web_equipment(bytea, date, date),
+                          ssc.web_equipment_reserve(bytea, uuid, bigint, date, date),
+                          ssc.web_equipment_cancel(bytea, uuid)
+   to ssc_web;
