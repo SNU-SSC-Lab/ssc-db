@@ -164,13 +164,36 @@ class ReservationContractTest(unittest.TestCase):
         })
         self.assertEqual((st, body), (200, {"result": "not_found"}))
 
-        # bad_time (end <= start, or already ended)
-        for s_dt, e_dt in ((t2, t1), (t1, t1), (now - timedelta(hours=2), now - timedelta(hours=1))):
+        # bad_time (end <= start, already ended, infinity, year >= 10000)
+        for s_dt, e_dt in (
+            (iso(t2), iso(t1)),
+            (iso(t1), iso(t1)),
+            (iso(now - timedelta(hours=2)), iso(now - timedelta(hours=1))),
+            (iso(t1), "infinity"),
+            ("-infinity", iso(t2)),
+            (iso(t1), "20000-01-01T00:00:00Z"),
+            (iso(t1), "10000-01-01T00:00:00Z"),
+        ):
             st, body = rpc(self.stack, "web_reserve", self.web, {
                 "p_token_hash": digest("m1"), "p_id": str(uuid.uuid4()), "p_machine": "pc",
-                "p_starts_at": iso(s_dt), "p_ends_at": iso(e_dt), "p_amounts": {"swb": 1},
+                "p_starts_at": s_dt, "p_ends_at": e_dt, "p_amounts": {"swb": 1},
             })
-            self.assertEqual((st, body), (200, {"result": "bad_time"}))
+            self.assertEqual((st, body), (200, {"result": "bad_time"}), (s_dt, e_dt))
+
+        # Table CHECK constraints also block infinity / year >= 10000 even on direct SQL writes,
+        # and web_machines rejects non-finite windows with bad_time.
+        self.assertEqual(rpc(self.stack, "web_machines", self.web, {
+            "p_token_hash": digest("m1"), "p_from": iso(now), "p_to": "infinity",
+        })[1], {"result": "bad_time"})
+        with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+            mid = conn.execute("select id from ssc.members where linux_account = 'ssc01'").fetchone()[0]
+            for bad_end in ("infinity", "10000-01-01T00:00:00Z"):
+                with self.assertRaises(psycopg.errors.CheckViolation):
+                    conn.execute(
+                        "insert into ssc.reservations (id, machine_id, member_id, starts_at, ends_at) "
+                        "values (%s::uuid, 'pc', %s, %s, %s::timestamptz)",
+                        (str(uuid.uuid4()), mid, now, bad_end),
+                    )
 
         # out_of_range (unknown resource, > per_reservation, 0, non-int, empty)
         for bad_amounts, want_res in (
@@ -346,10 +369,11 @@ class ReservationContractTest(unittest.TestCase):
         self.assertEqual(ext_short["resource"], "ram_gib")
         self.assertEqual(ext_short["missing"], 4)
 
-        # m2 shortening future booking before its start -> bad_time.
-        self.assertEqual(rpc(self.stack, "web_change_end", self.web, {
-            "p_token_hash": digest("m2"), "p_id": fut_id, "p_ends_at": iso(now + timedelta(hours=3)),
-        })[1], {"result": "bad_time"})
+        # m2 shortening future booking before its start, or extending to infinity / year 20000 -> bad_time.
+        for bad_end in (iso(now + timedelta(hours=3)), "infinity", "-infinity", "20000-01-01T00:00:00Z"):
+            self.assertEqual(rpc(self.stack, "web_change_end", self.web, {
+                "p_token_hash": digest("m2"), "p_id": fut_id, "p_ends_at": bad_end,
+            })[1], {"result": "bad_time"}, bad_end)
 
         # Operator closes machine: reason_required on empty reason, updated on real reason, unchanged on repeat.
         self.assertEqual(rpc(self.stack, "op_set_open", self.web, {
@@ -386,6 +410,13 @@ class ReservationContractTest(unittest.TestCase):
         self.assertEqual(rpc(self.stack, "op_set_open", self.web, {
             "p_token_hash": digest("op"), "p_machine": "pc", "p_open": True, "p_reason": None,
         })[1], {"result": "updated"})
+
+        # Lowering ONLY per_reservation while capacity still fits existing bookings -> over MUST be empty!
+        res_per_only = rpc(self.stack, "op_set_resource", self.web, {
+            "p_token_hash": digest("op"), "p_machine": "pc", "p_resource": "ram_gib",
+            "p_capacity": 36, "p_per_reservation": 12,
+        })[1]
+        self.assertEqual(res_per_only, {"result": "updated", "over": []})
 
         # Operator lowers ram_gib capacity from 36 to 24: fut_id (20) + m3_id (16) = 36 > 24 in [5h, 6h)
         # -> both appear in `over`, neither is auto-cancelled!
@@ -680,15 +711,34 @@ class ReservationContractTest(unittest.TestCase):
 
         # Boundary validation on malformed tcad_sync payloads -> 400 / 22023.
         for bad_sample in (
-            {"taken_at": iso(t_base), "cpu_percent": -1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100},
-            {"taken_at": iso(t_base), "cpu_percent": "NaN", "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100},
-            {"taken_at": iso(t_base), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100,
-             "seats": [{"resource": "swb", "linux_account": "ssc01", "since": "not-a-timestamp"}]},
-            {"taken_at": iso(t_base), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100,
+            # Negative / non-numeric metrics
+            {"taken_at": iso(t_base), "cpu_percent": -1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100, "accounts": [], "seats": []},
+            {"taken_at": iso(t_base), "cpu_percent": "NaN", "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100, "accounts": [], "seats": []},
+            # Missing required accounts / seats (only orders is optional)
+            {"taken_at": iso(now), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100, "seats": []},
+            {"taken_at": iso(now), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100, "accounts": []},
+            {"taken_at": iso(now), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100, "accounts": [], "seats": None},
+            # Future (> 5 min), infinity, and timezone-less taken_at
+            {"taken_at": iso(now + timedelta(hours=9)), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100, "accounts": [], "seats": []},
+            {"taken_at": "infinity", "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100, "accounts": [], "seats": []},
+            {"taken_at": "2026-12-28T05:20:00", "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100, "accounts": [], "seats": []},
+            # Missing / infinity / future / timezone-less seat.last_used_at or seat.since
+            {"taken_at": iso(now), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100, "accounts": [],
+             "seats": [{"resource": "swb", "linux_account": "ssc01", "since": iso(now - timedelta(hours=1))}]},
+            {"taken_at": iso(now), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100, "accounts": [],
+             "seats": [{"resource": "swb", "linux_account": "ssc01", "since": iso(now - timedelta(hours=1)), "last_used_at": "infinity"}]},
+            {"taken_at": iso(now), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100, "accounts": [],
+             "seats": [{"resource": "swb", "linux_account": "ssc01", "since": iso(now - timedelta(hours=1)), "last_used_at": "2026-12-28T05:00:00"}]},
+            {"taken_at": iso(now), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100, "accounts": [],
+             "seats": [{"resource": "swb", "linux_account": "ssc01", "since": "not-a-timestamp", "last_used_at": iso(now)}]},
+            # Invalid or missing order.state
+            {"taken_at": iso(now), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100, "accounts": [], "seats": [],
              "orders": [{"id": 1, "state": "bogus"}]},
+            {"taken_at": iso(now), "cpu_percent": 1, "ram_used_gib": 1, "ram_total_gib": 60, "disk_free_gib": 100, "accounts": [], "seats": [],
+             "orders": [{"id": 1}]},
         ):
             st, body = rpc(self.stack, "tcad_sync", self.tcad, {"p_machine": "pc", "p_sample": bad_sample})
-            self.assertEqual((st, body["code"]), (400, "22023"))
+            self.assertEqual((st, body.get("code") if isinstance(body, dict) else body), (400, "22023"), bad_sample)
 
     def test_ax_and_tcad_parity_and_events_stream(self):
         self.make_member("U0M01", "m1@example.com", "Member One", "ssc01", session_seed="m1")
@@ -1043,6 +1093,318 @@ class ReservationContractTest(unittest.TestCase):
             p95, 20.0,
             f"reserve p95={p95:.2f}ms > 20ms (median={med:.2f}ms, max={timings_ms[-1]:.2f}ms)",
         )
+
+    def test_order_state_monotonic_closes_at_immutable_and_closed_stays_closed(self):
+        """Finding 4 & 3: order state moves strictly forward, closes_at fills once, terminal orders never reopen."""
+        self.make_member("U0M01", "m1@example.com", "Member One", "ssc01", session_seed="m1")
+        now = self.db_now()
+        base_sample = {
+            "taken_at": iso(now),
+            "cpu_percent": 5.0, "ram_used_gib": 5.0, "ram_total_gib": 60, "disk_free_gib": 300,
+            "accounts": [],
+            "seats": [{
+                "resource": "swb", "linux_account": "ssc-admin",
+                "since": iso(now - timedelta(hours=5)), "last_used_at": iso(now - timedelta(hours=5)),
+            }],
+        }
+        rpc(self.stack, "tcad_sync", self.tcad, {"p_machine": "pc", "p_sample": base_sample})
+        self.assertEqual(rpc(self.stack, "web_free_seat", self.web, {
+            "p_token_hash": digest("m1"), "p_machine": "pc", "p_resource": "swb",
+        })[1], {"result": "ordered", "closes_at": None})
+
+        # Before agent warns: web_machines shows can_free=False and why='idle' with closes_at=None.
+        view = rpc(self.stack, "web_machines", self.web, {
+            "p_token_hash": digest("m1"), "p_from": iso(now), "p_to": iso(now + timedelta(hours=1)),
+        })[1]
+        seat = view["machines"][0]["state"]["seats"][0]
+        self.assertEqual((seat["can_free"], seat["why"], seat["closes_at"]), (False, "idle", None))
+
+        sync0 = rpc(self.stack, "tcad_sync", self.tcad, {"p_machine": "pc", "p_sample": base_sample})[1]
+        oid = sync0["orders"][0]["id"]
+        c1 = now + timedelta(minutes=10)
+        c2 = now + timedelta(minutes=25)
+
+        # ordered -> warned (fills closes_at=c1)
+        s_warn = rpc(self.stack, "tcad_sync", self.tcad, {
+            "p_machine": "pc",
+            "p_sample": dict(base_sample, taken_at=iso(now + timedelta(seconds=10)), orders=[
+                {"id": oid, "state": "warned", "at": iso(now + timedelta(seconds=10)), "closes_at": iso(c1)},
+            ]),
+        })[1]
+        self.assertEqual(s_warn["orders"][0]["state"], "warned")
+        self.assertEqual(parse_ts(s_warn["orders"][0]["closes_at"]), c1)
+
+        # warned -> waiting with different closes_at=c2: state advances to waiting, closes_at MUST stay c1!
+        s_wait = rpc(self.stack, "tcad_sync", self.tcad, {
+            "p_machine": "pc",
+            "p_sample": dict(base_sample, taken_at=iso(now + timedelta(seconds=20)), orders=[
+                {"id": oid, "state": "waiting", "at": iso(now + timedelta(seconds=20)), "closes_at": iso(c2)},
+            ]),
+        })[1]
+        self.assertEqual(s_wait["orders"][0]["state"], "waiting")
+        self.assertEqual(parse_ts(s_wait["orders"][0]["closes_at"]), c1)
+
+        # Replaying old warned sample must NOT move waiting back to warned or emit a new event.
+        with psycopg.connect(self.stack.owner_url) as conn:
+            ev_before = conn.execute("select count(*) from ssc.reservation_events").fetchone()[0]
+        s_back = rpc(self.stack, "tcad_sync", self.tcad, {
+            "p_machine": "pc",
+            "p_sample": dict(base_sample, taken_at=iso(now + timedelta(seconds=30)), orders=[
+                {"id": oid, "state": "warned", "at": iso(now + timedelta(seconds=10)), "closes_at": iso(c2)},
+            ]),
+        })[1]
+        self.assertEqual(s_back["orders"][0]["state"], "waiting")
+        self.assertEqual(parse_ts(s_back["orders"][0]["closes_at"]), c1)
+        with psycopg.connect(self.stack.owner_url) as conn:
+            self.assertEqual(conn.execute("select count(*) from ssc.reservation_events").fetchone()[0], ev_before)
+
+        # waiting -> closed; replaying warned afterwards must NOT reopen the closed order or emit events.
+        s_closed = rpc(self.stack, "tcad_sync", self.tcad, {
+            "p_machine": "pc",
+            "p_sample": dict(base_sample, taken_at=iso(now + timedelta(seconds=40)), orders=[
+                {"id": oid, "state": "closed", "at": iso(now + timedelta(seconds=40))},
+            ]),
+        })[1]
+        self.assertEqual(s_closed["orders"], [])
+        with psycopg.connect(self.stack.owner_url) as conn:
+            ev_closed = conn.execute("select count(*) from ssc.reservation_events").fetchone()[0]
+        s_reopen = rpc(self.stack, "tcad_sync", self.tcad, {
+            "p_machine": "pc",
+            "p_sample": dict(base_sample, taken_at=iso(now + timedelta(seconds=50)), orders=[
+                {"id": oid, "state": "warned", "at": iso(now + timedelta(seconds=50)), "closes_at": iso(c2)},
+            ]),
+        })[1]
+        self.assertEqual(s_reopen["orders"], [])
+        with psycopg.connect(self.stack.owner_url) as conn:
+            self.assertEqual(conn.execute("select count(*) from ssc.reservation_events").fetchone()[0], ev_closed)
+
+    def test_multi_seat_freeing_two_waiters_and_double_click(self):
+        """Finding 6: two waiters on full sde get distinct seats; double-click and exhausted targets return already_ordered."""
+        for i in range(1, 7):
+            self.make_member(f"U0S{i:02d}", f"s{i:02d}@example.com", f"Seat {i}", f"ssc{i:02d}", session_seed=f"s{i}")
+        now = self.db_now()
+        # ssc01 and ssc02 both hold live sde reservations; ssc03, ssc04, ssc05 occupy all 3 sde seats unreserved.
+        for acct in ("ssc01", "ssc02"):
+            self.assertEqual(rpc(self.stack, "tcad_reserve", self.tcad, {
+                "p_linux_account": acct, "p_id": str(uuid.uuid4()), "p_machine": "pc",
+                "p_starts_at": iso(now - timedelta(minutes=1)), "p_ends_at": iso(now + timedelta(hours=2)),
+                "p_amounts": {"sde": 1},
+            })[1]["result"], "booked")
+        sample = {
+            "taken_at": iso(now),
+            "cpu_percent": 10.0, "ram_used_gib": 8.0, "ram_total_gib": 60, "disk_free_gib": 300,
+            "accounts": [],
+            "seats": [
+                {"resource": "sde", "linux_account": "ssc03",
+                 "since": iso(now - timedelta(hours=5)), "last_used_at": iso(now - timedelta(hours=5))},
+                {"resource": "sde", "linux_account": "ssc04",
+                 "since": iso(now - timedelta(hours=4)), "last_used_at": iso(now - timedelta(hours=4))},
+                {"resource": "sde", "linux_account": "ssc05",
+                 "since": iso(now - timedelta(minutes=15)), "last_used_at": iso(now - timedelta(minutes=15))},
+            ],
+        }
+        rpc(self.stack, "tcad_sync", self.tcad, {"p_machine": "pc", "p_sample": sample})
+
+        # Waiter 1 (ssc01) orders -> picks oldest (ssc03). Waiter 1 double-clicks -> already_ordered!
+        self.assertEqual(rpc(self.stack, "web_free_seat", self.web, {
+            "p_token_hash": digest("s1"), "p_machine": "pc", "p_resource": "sde",
+        })[1], {"result": "ordered", "closes_at": None})
+        self.assertEqual(rpc(self.stack, "web_free_seat", self.web, {
+            "p_token_hash": digest("s1"), "p_machine": "pc", "p_resource": "sde",
+        })[1], {"result": "already_ordered", "closes_at": None})
+
+        # web_machines for waiter 2 (ssc02) shows ssc03 with can_free=False, why='my_time', and ssc04/ssc05 can_free=True.
+        v2 = rpc(self.stack, "web_machines", self.web, {
+            "p_token_hash": digest("s2"), "p_from": iso(now), "p_to": iso(now + timedelta(hours=1)),
+        })[1]
+        seats = v2["machines"][0]["state"]["seats"]
+        self.assertEqual((seats[0]["can_free"], seats[0]["why"]), (False, "my_time"))
+        self.assertTrue(seats[1]["can_free"])
+
+        # Waiter 2 (ssc02) orders -> skips already-ordered ssc03 and picks ssc04!
+        self.assertEqual(rpc(self.stack, "web_free_seat", self.web, {
+            "p_token_hash": digest("s2"), "p_machine": "pc", "p_resource": "sde",
+        })[1], {"result": "ordered", "closes_at": None})
+        sync_two = rpc(self.stack, "tcad_sync", self.tcad, {"p_machine": "pc", "p_sample": sample})[1]
+        self.assertEqual([o["linux_account"] for o in sync_two["orders"]], ["ssc03", "ssc04"])
+
+        # Waiter 3 (ssc06, no reservation): ssc03 and ssc04 are already ordered and ssc05 is only idle 15m ->
+        # no eligible target remains, but open orders exist on sde -> already_ordered!
+        self.assertEqual(rpc(self.stack, "web_free_seat", self.web, {
+            "p_token_hash": digest("s6"), "p_machine": "pc", "p_resource": "sde",
+        })[1], {"result": "already_ordered", "closes_at": None})
+
+    def test_idle_3h_and_sync_24h_exact_boundaries(self):
+        """Finding 3: exact 3-hour idle threshold and exact 24-hour tcad_sync reservation window."""
+        self.make_member("U0B01", "b1@example.com", "Bound One", "ssc01", session_seed="b1")
+        now = self.db_now()
+        # 2h59m idle -> not_allowed & can_free=False.
+        s_under = {
+            "taken_at": iso(now),
+            "cpu_percent": 1.0, "ram_used_gib": 2.0, "ram_total_gib": 60, "disk_free_gib": 300,
+            "accounts": [],
+            "seats": [{
+                "resource": "swb", "linux_account": "ssc-admin",
+                "since": iso(now - timedelta(hours=4)),
+                "last_used_at": iso(now - timedelta(hours=2, minutes=59)),
+            }],
+        }
+        rpc(self.stack, "tcad_sync", self.tcad, {"p_machine": "pc", "p_sample": s_under})
+        v_under = rpc(self.stack, "web_machines", self.web, {
+            "p_token_hash": digest("b1"), "p_from": iso(now), "p_to": iso(now + timedelta(hours=1)),
+        })[1]
+        self.assertEqual(v_under["machines"][0]["state"]["seats"][0]["can_free"], False)
+        self.assertEqual(rpc(self.stack, "web_free_seat", self.web, {
+            "p_token_hash": digest("b1"), "p_machine": "pc", "p_resource": "swb",
+        })[1], {"result": "not_allowed"})
+
+        # 3h01m idle -> ordered & can_free=True.
+        s_over = dict(s_under, taken_at=iso(now + timedelta(seconds=10)), seats=[{
+            "resource": "swb", "linux_account": "ssc-admin",
+            "since": iso(now - timedelta(hours=4)),
+            "last_used_at": iso(now - timedelta(hours=3, minutes=1)),
+        }])
+        rpc(self.stack, "tcad_sync", self.tcad, {"p_machine": "pc", "p_sample": s_over})
+        v_over = rpc(self.stack, "web_machines", self.web, {
+            "p_token_hash": digest("b1"), "p_from": iso(now), "p_to": iso(now + timedelta(hours=1)),
+        })[1]
+        self.assertEqual(v_over["machines"][0]["state"]["seats"][0]["can_free"], True)
+        self.assertEqual(rpc(self.stack, "web_free_seat", self.web, {
+            "p_token_hash": digest("b1"), "p_machine": "pc", "p_resource": "swb",
+        })[1]["result"], "ordered")
+
+        # 24-hour tcad_sync window: 23h50m ahead IS included, 24h10m ahead is NOT included.
+        inside_id = str(uuid.uuid4())
+        outside_id = str(uuid.uuid4())
+        self.assertEqual(rpc(self.stack, "ax_reserve", self.ax, {
+            "p_linux_account": "ssc01", "p_id": inside_id, "p_machine": "pc",
+            "p_starts_at": iso(now + timedelta(hours=23, minutes=50)),
+            "p_ends_at": iso(now + timedelta(hours=25)),
+            "p_amounts": {"ram_gib": 8},
+        })[1]["result"], "booked")
+        self.assertEqual(rpc(self.stack, "ax_reserve", self.ax, {
+            "p_linux_account": "ssc01", "p_id": outside_id, "p_machine": "pc",
+            "p_starts_at": iso(now + timedelta(hours=24, minutes=10)),
+            "p_ends_at": iso(now + timedelta(hours=26)),
+            "p_amounts": {"ram_gib": 8},
+        })[1]["result"], "booked")
+        sync_win = rpc(self.stack, "tcad_sync", self.tcad, {"p_machine": "pc", "p_sample": s_over})[1]
+        returned_ids = [r["id"] for r in sync_win["reservations"]]
+        self.assertIn(inside_id, returned_ids)
+        self.assertNotIn(outside_id, returned_ids)
+
+    def test_concurrent_web_change_end_and_lock_removal_control(self):
+        """Finding 3: 6 concurrent extensions on capacity-3 sde allow strictly 3; removing FOR UPDATE overbooks."""
+        n_threads = 6
+        seeds = [f"ext-{i:02d}" for i in range(1, n_threads + 1)]
+        for i, seed in enumerate(seeds, 1):
+            self.make_member(f"U0E{i:02d}", f"e{i:02d}@example.com", f"Ext {i}", f"ssc{i:02d}", session_seed=seed)
+        now = self.db_now()
+
+        for round_idx in range(5):
+            with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+                conn.execute("truncate ssc.reservations restart identity cascade")
+            base = now + timedelta(days=3 + round_idx)
+            rids: list[tuple[bytes, str]] = []
+            with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+                for i, seed in enumerate(seeds):
+                    rid = str(uuid.uuid4())
+                    tok = hashlib.sha256(seed.encode()).digest()
+                    # Staggered 10-min non-overlapping slots -> all 6 book cleanly.
+                    res = conn.execute(
+                        "select ssc.web_reserve(%s, %s::uuid, 'pc', %s, %s, '{\"sde\": 1}'::jsonb)",
+                        (tok, rid, base + timedelta(minutes=10 * i), base + timedelta(minutes=10 * i + 10)),
+                    ).fetchone()[0]
+                    self.assertEqual(res["result"], "booked")
+                    rids.append((tok, rid))
+
+            target_end = base + timedelta(hours=3)
+            barrier = threading.Barrier(n_threads)
+            results: list[str] = []
+            errors: list[Exception] = []
+            lock = threading.Lock()
+
+            def worker(tok_bytes: bytes, rid_str: str):
+                try:
+                    with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+                        barrier.wait(timeout=10)
+                        res = conn.execute(
+                            "select ssc.web_change_end(%s, %s::uuid, %s)",
+                            (tok_bytes, rid_str, target_end),
+                        ).fetchone()[0]["result"]
+                        with lock:
+                            results.append(res)
+                except Exception as exc:
+                    with lock:
+                        errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=pair) for pair in rids]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+            self.assertEqual(errors, [], f"round {round_idx}: {errors}")
+            self.assertEqual(results.count("changed"), 3, f"round {round_idx}: {results}")
+            self.assertEqual(results.count("short"), 3, f"round {round_idx}: {results}")
+
+        # Control test in scratch DB: removing FOR UPDATE on ssc.machines inside web_change_end allows > 3 extensions.
+        scratch_url = scratch_database(self.stack)
+        from ssc_db.migrate import migrate
+        migrate(scratch_url, log=lambda _line: None)
+        with psycopg.connect(scratch_url, autocommit=True) as conn:
+            for i, seed in enumerate(seeds, 1):
+                mid = conn.execute(
+                    "insert into ssc.members (slack_user_id, email, display_name, linux_account, updated_by) "
+                    "values (%s, %s, %s, %s, 'test') returning id",
+                    (f"U0X{i:02d}", f"x{i:02d}@example.com", f"X {i}", f"ssc{i:02d}"),
+                ).fetchone()[0]
+                conn.execute(
+                    "insert into ssc.sessions (token_hash, member_id, expires_at) "
+                    "values (%s, %s, now() + interval '7 days')",
+                    (hashlib.sha256(seed.encode()).digest(), mid),
+                )
+            src = conn.execute("select pg_get_functiondef('ssc.web_change_end'::regproc)").fetchone()[0]
+            self.assertIn("from ssc.machines where id = v_machine_id for update", src)
+            unlocked = src.replace("from ssc.machines where id = v_machine_id for update",
+                                   "from ssc.machines where id = v_machine_id", 1)
+            conn.execute(unlocked)
+
+        max_changed = 0
+        for round_idx in range(5):
+            base = now + timedelta(days=20 + round_idx)
+            rids = []
+            with psycopg.connect(scratch_url, autocommit=True) as conn:
+                conn.execute("truncate ssc.reservations restart identity cascade")
+                for i, seed in enumerate(seeds):
+                    rid = str(uuid.uuid4())
+                    tok = hashlib.sha256(seed.encode()).digest()
+                    conn.execute(
+                        "select ssc.web_reserve(%s, %s::uuid, 'pc', %s, %s, '{\"sde\": 1}'::jsonb)",
+                        (tok, rid, base + timedelta(minutes=10 * i), base + timedelta(minutes=10 * i + 10)),
+                    )
+                    rids.append((tok, rid))
+            target_end = base + timedelta(hours=3)
+            barrier = threading.Barrier(n_threads)
+            results = []
+            lock = threading.Lock()
+
+            def unlocked_worker(tok_bytes: bytes, rid_str: str):
+                with psycopg.connect(scratch_url, autocommit=True) as conn:
+                    barrier.wait(timeout=10)
+                    res = conn.execute(
+                        "select ssc.web_change_end(%s, %s::uuid, %s)",
+                        (tok_bytes, rid_str, target_end),
+                    ).fetchone()[0]["result"]
+                    with lock:
+                        results.append(res)
+
+            threads = [threading.Thread(target=unlocked_worker, args=pair) for pair in rids]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+            max_changed = max(max_changed, results.count("changed"))
+        self.assertGreater(max_changed, 3, "expected >3 concurrent extensions when web_change_end machine lock is removed")
 
     def test_backup_privilege_check_passes_on_0002_only_database(self):
         """backup_lib._check_privileges passes on a 0002-only DB even when cluster role ssc_tcad exists."""

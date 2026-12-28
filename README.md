@@ -7,7 +7,7 @@ SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 네 �
 - `tests/`: 계약을 지키는 테스트
 - `deploy/`: DB 기계에 설치하는 스크립트
 
-결정의 배경은 [ADR-0001](ADR/0001-sql-functions-are-the-contract.md), 수락 기준은 [SPEC-0001](SPEC/0001-club-record-db.md)에 있다.
+결정의 배경은 [ADR-0001](ADR/0001-sql-functions-are-the-contract.md), 수락 기준은 [SPEC-0001](SPEC/0001-club-record-db.md)과 [SPEC-0002](SPEC/0002-machine-reservations.md)에 있다.
 
 ## 계약
 
@@ -15,11 +15,12 @@ SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 네 �
 
 | 부르는 쪽 | 역할 | 부를 수 있는 함수 |
 | --- | --- | --- |
-| 사이트 | `ssc_web` | `web_login`, `web_session`, `web_logout`, `op_members`, `op_update_member` |
-| ax-server | `ssc_ax` | `ax_register_member`, `ax_set_active`, `ax_members` |
+| 사이트 | `ssc_web` | `web_login`, `web_session`, `web_logout`, `web_machines`, `web_reserve`, `web_change_end`, `web_cancel`, `web_free_seat`, `op_members`, `op_update_member`, `op_cancel`, `op_set_open`, `op_set_resource` |
+| ax-server | `ssc_ax` | `ax_register_member`, `ax_set_active`, `ax_members`, `ax_machines`, `ax_reserve`, `ax_cancel`, `ax_my_reservations`, `ax_reservation_events` |
+| TCAD 에이전트 | `ssc_tcad` | `tcad_machines`, `tcad_reserve`, `tcad_cancel`, `tcad_free_seat`, `tcad_sync` |
 | migration 실행기 | 소유자 | 전부 |
 
-- `ssc_web`과 `ssc_ax`는 로그인할 수 없는 역할이다. 로그인 역할과 비밀번호는 Git 밖에서 만든다.
+- `ssc_web`, `ssc_ax`, `ssc_tcad`는 로그인할 수 없는 역할이다. 로그인 역할과 비밀번호는 Git 밖에서 만든다.
 - 운영자 권한은 `members.role = 'operator'`다. `op_*` 함수가 세션에서 확인한다.
 - 캠퍼스 안의 서비스는 PostgreSQL 프로토콜로, 사이트는 PostgREST가 내보내는 HTTP로 같은 함수를 부른다.
 

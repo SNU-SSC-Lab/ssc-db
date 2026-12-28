@@ -46,8 +46,8 @@ create table if not exists ssc.reservations (
   id         uuid primary key,
   machine_id text not null references ssc.machines (id),
   member_id  bigint not null references ssc.members (id),
-  starts_at  timestamptz not null,
-  ends_at    timestamptz not null check (ends_at > starts_at),
+  starts_at  timestamptz not null check (isfinite(starts_at) and starts_at < '10000-01-01T00:00:00Z'::timestamptz),
+  ends_at    timestamptz not null check (isfinite(ends_at) and ends_at < '10000-01-01T00:00:00Z'::timestamptz and ends_at > starts_at),
   state      text not null default 'booked' check (state in ('booked', 'cancelled')),
   reason     text,
   created_at timestamptz not null default now(),
@@ -88,7 +88,7 @@ create table if not exists ssc.reservation_events (
 -- Latest usage snapshot per machine (overwritten on each sync with taken_at >= sampled_at).
 create table if not exists ssc.machine_state (
   machine_id    text primary key references ssc.machines (id) on delete cascade,
-  sampled_at    timestamptz not null,
+  sampled_at    timestamptz not null check (isfinite(sampled_at) and sampled_at < '10000-01-01T00:00:00Z'::timestamptz),
   cpu_percent   numeric not null check (cpu_percent >= 0),
   ram_used_gib  numeric not null check (ram_used_gib >= 0),
   ram_total_gib numeric not null check (ram_total_gib >= 0),
@@ -102,7 +102,7 @@ create table if not exists ssc.machine_state (
 create table if not exists ssc.machine_samples (
   id            bigint generated always as identity primary key,
   machine_id    text not null references ssc.machines (id) on delete cascade,
-  sampled_at    timestamptz not null,
+  sampled_at    timestamptz not null check (isfinite(sampled_at) and sampled_at < '10000-01-01T00:00:00Z'::timestamptz),
   cpu_percent   numeric not null check (cpu_percent >= 0),
   ram_used_gib  numeric not null check (ram_used_gib >= 0),
   ram_total_gib numeric not null check (ram_total_gib >= 0),
@@ -128,7 +128,7 @@ create table if not exists ssc.machine_orders (
   ordered_at    timestamptz not null default now(),
   state         text not null default 'ordered'
                   check (state in ('ordered', 'warned', 'waiting', 'closed', 'withdrawn', 'gone')),
-  closes_at     timestamptz,
+  closes_at     timestamptz check (closes_at is null or (isfinite(closes_at) and closes_at < '10000-01-01T00:00:00Z'::timestamptz)),
   updated_at    timestamptz not null default now(),
   foreign key (machine_id, resource) references ssc.resources (machine_id, name)
 );
@@ -197,6 +197,38 @@ as $$
      and m.active
 $$;
 
+-- Parse a JSON timestamp string strictly: finite, explicit timezone offset or Z, year <= 9999,
+-- and (unless p_allow_future is true) no more than 5 minutes ahead of p_now.
+create or replace function ssc._parse_sample_ts(
+  p_text         text,
+  p_now          timestamptz,
+  p_allow_future boolean default false
+)
+returns timestamptz
+language plpgsql immutable security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare
+  v_trimmed text := btrim(coalesce(p_text, ''));
+  v_ts timestamptz;
+begin
+  if v_trimmed = '' or v_trimmed !~* '(Z|UTC|GMT|[+-][0-9]{2}(:?[0-9]{2})?)$' then
+    raise exception 'timestamp requires explicit timezone' using errcode = '22023';
+  end if;
+  begin
+    v_ts := v_trimmed::timestamptz;
+  exception when others then
+    raise exception 'invalid timestamp' using errcode = '22023';
+  end;
+  if not isfinite(v_ts) or v_ts < '1970-01-01T00:00:00Z'::timestamptz
+     or v_ts >= '10000-01-01T00:00:00Z'::timestamptz then
+    raise exception 'timestamp out of allowed finite range' using errcode = '22023';
+  end if;
+  if not p_allow_future and v_ts > p_now + interval '5 minutes' then
+    raise exception 'timestamp more than 5 minutes in the future' using errcode = '22023';
+  end if;
+  return v_ts;
+end $$;
+
 -- Earliest moment in [p_start, p_end) where adding p_want exceeds capacity for any wanted resource.
 -- Uses an O(N log N) sweep line grouping simultaneous starts and ends before the running sum.
 create or replace function ssc._shortage(
@@ -218,26 +250,20 @@ as $$
     select w.name, p_start as t, 0 as delta
       from want w
     union all
-    select a.resource as name, greatest(r.starts_at, p_start) as t, a.amount as delta
+    select a.resource as name, ev.t, ev.delta
       from ssc.reservations r
       join ssc.reservation_amounts a on a.reservation_id = r.id
       join want w on w.name = a.resource
+     cross join lateral (
+       values (greatest(r.starts_at, p_start), a.amount),
+              (r.ends_at, -a.amount)
+     ) as ev(t, delta)
      where r.machine_id = p_machine
        and r.state = 'booked'
        and r.starts_at < p_end
        and r.ends_at > p_start
        and r.id is distinct from p_skip
-    union all
-    select a.resource as name, r.ends_at as t, -a.amount as delta
-      from ssc.reservations r
-      join ssc.reservation_amounts a on a.reservation_id = r.id
-      join want w on w.name = a.resource
-     where r.machine_id = p_machine
-       and r.state = 'booked'
-       and r.starts_at < p_end
-       and r.ends_at > p_start
-       and r.ends_at < p_end
-       and r.id is distinct from p_skip
+       and ev.t < p_end
   ),
   net_events as (
     select name, t, sum(delta) as net_delta
@@ -295,7 +321,11 @@ declare
   v_waiting int;
   v_machines jsonb;
 begin
-  if p_from is null or p_to is null or p_to <= p_from then
+  if p_from is null or p_to is null
+     or not isfinite(p_from) or not isfinite(p_to)
+     or p_from >= '10000-01-01T00:00:00Z'::timestamptz
+     or p_to >= '10000-01-01T00:00:00Z'::timestamptz
+     or p_to <= p_from then
     return jsonb_build_object('result', 'bad_time');
   end if;
 
@@ -410,11 +440,12 @@ begin
                 end,
                 'idle_minutes', ev.idle_minutes,
                 'can_free', (
-                  ev.open_order_closes_at is null
+                  ev.open_order_id is null
                   and ev.base_eligible
                   and ((ev.me_reserved and not ev.holder_reserved) or ev.is_idle)
                 ),
                 'why', case
+                  when ms.sampled_at < v_now - interval '5 minutes' then null
                   when ev.open_order_id is not null then ev.open_order_why
                   when ev.base_eligible and ev.me_reserved and not ev.holder_reserved then 'my_time'
                   when ev.base_eligible and ev.is_idle then 'idle'
@@ -539,7 +570,12 @@ begin
     return jsonb_build_object('result', 'closed', 'reason', v_machine.closed_reason);
   end if;
 
-  if p_starts_at is null or p_ends_at is null or p_ends_at <= p_starts_at or p_ends_at <= v_now then
+  if p_starts_at is null or p_ends_at is null
+     or not isfinite(p_starts_at) or not isfinite(p_ends_at)
+     or p_starts_at >= '10000-01-01T00:00:00Z'::timestamptz
+     or p_ends_at >= '10000-01-01T00:00:00Z'::timestamptz
+     or p_ends_at <= p_starts_at
+     or p_ends_at <= v_now then
     return jsonb_build_object('result', 'bad_time');
   end if;
   v_start := greatest(p_starts_at, v_now);
@@ -701,6 +737,19 @@ begin
     return jsonb_build_object('result', 'free');
   end if;
 
+  -- If this caller already has an open order on this resource, do not kick a second seat.
+  select * into v_order
+    from ssc.machine_orders o
+   where o.machine_id = p_machine
+     and o.resource = p_resource
+     and o.ordered_by = p_me.id
+     and o.state in ('ordered', 'warned', 'waiting')
+   order by o.ordered_at asc, o.id asc
+   limit 1;
+  if v_order.id is not null then
+    return jsonb_build_object('result', 'already_ordered', 'closes_at', v_order.closes_at);
+  end if;
+
   select coalesce(sum(a.amount), 0)::int
     into v_me_reserved_amt
     from ssc.reservations r
@@ -720,8 +769,8 @@ begin
 
   v_me_reserved := (v_me_reserved_amt > v_me_held);
 
-  -- Priority 1 (my_time): caller holds a live reservation for this resource; pick the oldest unused
-  -- seat held by another account that does NOT hold a live reservation for this resource.
+  -- Priority 1 (my_time): caller holds a live reservation exceeding their held seats; pick the
+  -- oldest unused seat held by another unreserved account that has no open order yet.
   if v_me_reserved then
     select s->>'linux_account'
       into v_target
@@ -729,6 +778,14 @@ begin
       left join ssc.members hm on hm.linux_account = (s->>'linux_account')
      where s->>'resource' = p_resource
        and (s->>'linux_account') <> p_me.linux_account
+       and not exists (
+         select 1
+           from ssc.machine_orders o
+          where o.machine_id = p_machine
+            and o.resource = p_resource
+            and o.linux_account = (s->>'linux_account')
+            and o.state in ('ordered', 'warned', 'waiting')
+       )
        and not (hm.id is not null and exists (
          select 1
            from ssc.reservations r
@@ -748,13 +805,21 @@ begin
     end if;
   end if;
 
-  -- Priority 2 (idle): pick the oldest unused seat held by another account idle for >= 3 hours.
+  -- Priority 2 (idle): pick the oldest unused seat held by another account idle >= 3h with no open order.
   if v_target is null then
     select s->>'linux_account'
       into v_target
       from jsonb_array_elements(v_ms.seats) s
      where s->>'resource' = p_resource
        and (s->>'linux_account') <> p_me.linux_account
+       and not exists (
+         select 1
+           from ssc.machine_orders o
+          where o.machine_id = p_machine
+            and o.resource = p_resource
+            and o.linux_account = (s->>'linux_account')
+            and o.state in ('ordered', 'warned', 'waiting')
+       )
        and v_now - coalesce((s->>'last_used_at')::timestamptz, (s->>'since')::timestamptz) >= interval '3 hours'
      order by coalesce((s->>'last_used_at')::timestamptz, (s->>'since')::timestamptz) asc,
               (s->>'linux_account') asc
@@ -765,19 +830,17 @@ begin
   end if;
 
   if v_target is null then
+    select * into v_order
+      from ssc.machine_orders o
+     where o.machine_id = p_machine
+       and o.resource = p_resource
+       and o.state in ('ordered', 'warned', 'waiting')
+     order by o.ordered_at asc, o.id asc
+     limit 1;
+    if v_order.id is not null then
+      return jsonb_build_object('result', 'already_ordered', 'closes_at', v_order.closes_at);
+    end if;
     return jsonb_build_object('result', 'not_allowed');
-  end if;
-
-  select * into v_order
-    from ssc.machine_orders o
-   where o.machine_id = p_machine
-     and o.resource = p_resource
-     and o.linux_account = v_target
-     and o.state in ('ordered', 'warned', 'waiting')
-   limit 1;
-
-  if v_order.id is not null then
-    return jsonb_build_object('result', 'already_ordered', 'closes_at', v_order.closes_at);
   end if;
 
   insert into ssc.machine_orders (machine_id, resource, linux_account, why, ordered_by, ordered_at, state, updated_at)
@@ -866,7 +929,9 @@ begin
   if r.state = 'cancelled' or r.ends_at <= v_now then
     return jsonb_build_object('result', 'finished');
   end if;
-  if p_ends_at is null then
+  if p_ends_at is null
+     or not isfinite(p_ends_at)
+     or p_ends_at >= '10000-01-01T00:00:00Z'::timestamptz then
     return jsonb_build_object('result', 'bad_time');
   end if;
 
@@ -1128,11 +1193,10 @@ begin
     select l.id, m.display_name as name, l.starts_at, l.ends_at
       from live l
       join ssc.members m on m.id = l.member_id
-     where l.amount > p_per_reservation
-        or exists (
-          select 1 from over_spans s
-           where l.eff_start < s.next_t and l.ends_at > s.t
-        )
+     where exists (
+       select 1 from over_spans s
+        where l.eff_start < s.next_t and l.ends_at > s.t
+     )
   )
   select coalesce(
     jsonb_agg(
@@ -1367,12 +1431,14 @@ declare
   v_ord_state text;
   v_ord_closes_at timestamptz;
   v_existing ssc.machine_orders;
+  v_cur_rank int;
+  v_new_rank int;
   v_next_closes_at timestamptz;
   v_holder_member_id bigint;
   v_reservations jsonb;
   v_open_orders jsonb;
 begin
-  if p_sample is null or jsonb_typeof(p_sample) <> 'object' then
+  if p_sample is null or jsonb_typeof(p_sample) is distinct from 'object' then
     raise exception 'p_sample must be a JSON object' using errcode = '22023';
   end if;
 
@@ -1381,62 +1447,60 @@ begin
     return jsonb_build_object('result', 'not_found');
   end if;
 
+  if jsonb_typeof(p_sample->'taken_at') is distinct from 'string' then
+    raise exception 'taken_at must be a JSON timestamp string' using errcode = '22023';
+  end if;
+  v_taken_at := ssc._parse_sample_ts(p_sample->>'taken_at', v_now, false);
+
+  if jsonb_typeof(p_sample->'cpu_percent') is distinct from 'number'
+     or jsonb_typeof(p_sample->'ram_used_gib') is distinct from 'number'
+     or jsonb_typeof(p_sample->'ram_total_gib') is distinct from 'number'
+     or jsonb_typeof(p_sample->'disk_free_gib') is distinct from 'number' then
+    raise exception 'metric fields in p_sample must be JSON numbers' using errcode = '22023';
+  end if;
+
   begin
-    v_taken_at := (p_sample->>'taken_at')::timestamptz;
     v_cpu := (p_sample->>'cpu_percent')::numeric;
     v_ram_used := (p_sample->>'ram_used_gib')::numeric;
     v_ram_total := (p_sample->>'ram_total_gib')::numeric;
     v_disk_free := (p_sample->>'disk_free_gib')::numeric;
   exception when others then
-    raise exception 'invalid numeric or timestamp field in p_sample' using errcode = '22023';
+    raise exception 'invalid numeric metric in p_sample' using errcode = '22023';
   end;
 
-  if v_taken_at is null or v_cpu is null or v_ram_used is null or v_ram_total is null or v_disk_free is null
+  if v_cpu is null or v_ram_used is null or v_ram_total is null or v_disk_free is null
      or v_cpu < 0 or v_ram_used < 0 or v_ram_total < 0 or v_disk_free < 0 then
     raise exception 'missing or negative metric in p_sample' using errcode = '22023';
   end if;
 
-  v_accounts := case
-    when p_sample->'accounts' is null or p_sample->'accounts' = 'null'::jsonb then '[]'::jsonb
-    else p_sample->'accounts'
-  end;
-  v_seats := case
-    when p_sample->'seats' is null or p_sample->'seats' = 'null'::jsonb then '[]'::jsonb
-    else p_sample->'seats'
-  end;
+  -- accounts and seats are required arrays; only orders may be omitted or null.
+  if jsonb_typeof(p_sample->'accounts') is distinct from 'array' then
+    raise exception 'accounts array is required in p_sample' using errcode = '22023';
+  end if;
+  if jsonb_typeof(p_sample->'seats') is distinct from 'array' then
+    raise exception 'seats array is required in p_sample' using errcode = '22023';
+  end if;
+  v_accounts := p_sample->'accounts';
+  v_seats := p_sample->'seats';
   v_orders := case
     when p_sample->'orders' is null or p_sample->'orders' = 'null'::jsonb then '[]'::jsonb
     else p_sample->'orders'
   end;
-  if jsonb_typeof(p_sample->'cpu_percent') <> 'number'
-     or jsonb_typeof(p_sample->'ram_used_gib') <> 'number'
-     or jsonb_typeof(p_sample->'ram_total_gib') <> 'number'
-     or jsonb_typeof(p_sample->'disk_free_gib') <> 'number' then
-    raise exception 'metric fields in p_sample must be JSON numbers' using errcode = '22023';
-  end if;
-  if jsonb_typeof(v_accounts) <> 'array'
-     or jsonb_typeof(v_seats) <> 'array'
-     or jsonb_typeof(v_orders) <> 'array' then
-    raise exception 'accounts, seats, and orders must be JSON arrays' using errcode = '22023';
+  if jsonb_typeof(v_orders) is distinct from 'array' then
+    raise exception 'orders must be a JSON array' using errcode = '22023';
   end if;
 
-  -- Validate seat objects at the boundary so later reads cannot fail on malformed timestamps.
+  -- Validate seat objects strictly at the boundary (since and last_used_at are both required, finite, TZ-aware).
   for v_seat in select value from jsonb_array_elements(v_seats) loop
-    if jsonb_typeof(v_seat) <> 'object'
+    if jsonb_typeof(v_seat) is distinct from 'object'
        or nullif(btrim(coalesce(v_seat->>'resource', '')), '') is null
-       or nullif(btrim(coalesce(v_seat->>'linux_account', '')), '') is null then
-      raise exception 'each seat requires resource and linux_account' using errcode = '22023';
+       or nullif(btrim(coalesce(v_seat->>'linux_account', '')), '') is null
+       or jsonb_typeof(v_seat->'since') is distinct from 'string'
+       or jsonb_typeof(v_seat->'last_used_at') is distinct from 'string' then
+      raise exception 'each seat requires resource, linux_account, since, and last_used_at' using errcode = '22023';
     end if;
-    begin
-      if (v_seat->>'since')::timestamptz is null then
-        raise exception 'seat.since is required' using errcode = '22023';
-      end if;
-      if v_seat ? 'last_used_at' and v_seat->>'last_used_at' is not null then
-        perform (v_seat->>'last_used_at')::timestamptz;
-      end if;
-    exception when others then
-      raise exception 'invalid timestamp in seat entry' using errcode = '22023';
-    end;
+    perform ssc._parse_sample_ts(v_seat->>'since', v_now, false);
+    perform ssc._parse_sample_ts(v_seat->>'last_used_at', v_now, false);
   end loop;
 
   -- Overwrite latest state only if this sample is at least as new as the stored sample.
@@ -1484,25 +1548,37 @@ begin
       limit 500
    );
 
-  -- Apply agent order status updates (`withdrawn` is accepted only when order.why = 'idle').
+  -- Apply agent order updates monotonically (ordered < warned < waiting < terminal);
+  -- withdrawn is accepted only when order.why = 'idle', and closes_at is filled only when null.
   for v_ord in select value from jsonb_array_elements(v_orders) loop
-    if jsonb_typeof(v_ord) <> 'object' then
-      raise exception 'each order update must be a JSON object' using errcode = '22023';
+    if jsonb_typeof(v_ord) is distinct from 'object' or jsonb_typeof(v_ord->'state') is distinct from 'string' then
+      raise exception 'each order update must be a JSON object with string state' using errcode = '22023';
     end if;
     begin
       v_ord_id := (v_ord->>'id')::bigint;
       v_ord_state := v_ord->>'state';
-      v_ord_closes_at := case
-        when v_ord ? 'closes_at' and v_ord->>'closes_at' is not null
-        then (v_ord->>'closes_at')::timestamptz
-        else null
-      end;
     exception when others then
-      raise exception 'invalid order update field' using errcode = '22023';
+      raise exception 'invalid order id or state' using errcode = '22023';
     end;
 
     if v_ord_id is null or v_ord_state not in ('warned', 'waiting', 'closed', 'withdrawn', 'gone') then
       raise exception 'invalid order id or state' using errcode = '22023';
+    end if;
+
+    if v_ord ? 'at' and v_ord->'at' <> 'null'::jsonb then
+      if jsonb_typeof(v_ord->'at') is distinct from 'string' then
+        raise exception 'order.at must be a timestamp string' using errcode = '22023';
+      end if;
+      perform ssc._parse_sample_ts(v_ord->>'at', v_now, false);
+    end if;
+
+    if v_ord ? 'closes_at' and v_ord->'closes_at' <> 'null'::jsonb then
+      if jsonb_typeof(v_ord->'closes_at') is distinct from 'string' then
+        raise exception 'order.closes_at must be a timestamp string' using errcode = '22023';
+      end if;
+      v_ord_closes_at := ssc._parse_sample_ts(v_ord->>'closes_at', v_now, true);
+    else
+      v_ord_closes_at := null;
     end if;
 
     select * into v_existing
@@ -1512,14 +1588,25 @@ begin
     if v_existing.id is null then
       continue;
     end if;
-    if v_existing.state in ('closed', 'withdrawn', 'gone') then
+    v_cur_rank := case v_existing.state
+      when 'ordered' then 1
+      when 'warned'  then 2
+      when 'waiting' then 3
+      else 4
+    end;
+    v_new_rank := case v_ord_state
+      when 'warned'  then 2
+      when 'waiting' then 3
+      else 4
+    end;
+    if v_cur_rank >= 4 or v_new_rank < v_cur_rank then
       continue;
     end if;
     if v_ord_state = 'withdrawn' and v_existing.why <> 'idle' then
       continue;
     end if;
 
-    v_next_closes_at := coalesce(v_ord_closes_at, v_existing.closes_at);
+    v_next_closes_at := coalesce(v_existing.closes_at, v_ord_closes_at);
     if v_existing.state is distinct from v_ord_state
        or v_existing.closes_at is distinct from v_next_closes_at then
       update ssc.machine_orders
