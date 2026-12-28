@@ -56,12 +56,13 @@ verify() { in_box "$SRC/.venv/bin/python" "$SRC/deploy/verify.py"; }
 # writes, and the list of applied migrations.
 fingerprint() {
   in_box bash -c "
-    systemctl show -p ActiveEnterTimestampMonotonic postgresql ssc-postgrest nginx ssc-db-backup.timer
+    systemctl show -p ActiveEnterTimestampMonotonic postgresql ssc-postgrest nginx ssc-db-backup.timer dnf-automatic.timer
     sha256sum /etc/ssc-db/postgrest.env /etc/ssc-db/jwt.jwks /etc/ssc-db/nginx-site-key.map \
       /etc/systemd/system/ssc-postgrest.service \
       /etc/nginx/nginx.conf /etc/nginx/conf.d/ssc-db.conf \
       /etc/systemd/system/ssc-db-backup.service /etc/systemd/system/ssc-db-backup.timer \
       /etc/ssh/sshd_config.d/50-ssc-backup.conf \
+      /etc/dnf/automatic.conf \
       /usr/local/bin/postgrest /usr/local/bin/uv
     stat -c '%a %U:%G' /var/backups/ssc-db /var/backups/ssc-db/local /var/backups/ssc-db/export
     runuser -u postgres -- psql -X -At -d ssc -c 'select * from ssc.schema_migrations order by 1'
@@ -112,6 +113,18 @@ step "all services and the backup timer run now and are enabled for the next boo
 [ "$(in_box systemctl is-enabled postgresql ssc-postgrest nginx ssc-db-backup.timer | tr '\n' ' ')" = "enabled enabled enabled enabled " ] || fail "a service or timer is not enabled"
 verify_out=$(in_box systemd-analyze verify /etc/systemd/system/ssc-db-backup.service /etc/systemd/system/ssc-db-backup.timer 2>&1) || fail "systemd-analyze verify failed: $verify_out"
 [ -z "$verify_out" ] || fail "systemd-analyze verify warned: $verify_out"
+
+step "security updates install themselves, and nothing reboots the machine"
+# The program itself reads the settings, so a name that it does not know or a bad value shows here.
+updates=$(in_box /usr/libexec/platform-python -c '
+import dnf.automatic.main as automatic
+commands = automatic.AutomaticConfig("/etc/dnf/automatic.conf").commands
+print(commands.upgrade_type, commands.download_updates, commands.apply_updates, commands.reboot)')
+[ "$updates" = "security True True never" ] || fail "dnf-automatic uses the settings: $updates"
+[ "$(in_box systemctl is-enabled dnf-automatic.timer) $(in_box systemctl is-active dnf-automatic.timer)" = "enabled active" ] || fail "dnf-automatic.timer is off"
+in_box systemctl disable -q --now dnf-automatic.timer
+! verify >/dev/null || fail "verify.py passed although dnf-automatic.timer is off"
+in_box systemctl enable -q --now dnf-automatic.timer
 
 step "the database is UTF8 although this image sets no locale"
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'show server_encoding')" = UTF8 ] || fail "the database is not UTF8"

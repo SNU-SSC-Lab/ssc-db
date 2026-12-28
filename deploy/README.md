@@ -42,6 +42,7 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 | JWT 대칭 JWKS | `/etc/ssc-db/jwt.jwks` (`0640 root:ssc_rest`), `/etc/ssc-db/postgrest.env` (`0600 root:root`, `PGRST_JWT_SECRET=@/etc/ssc-db/jwt.jwks`). 기존 평문 비밀키가 있으면 `k1`으로 무손실 변환한다. `deploy/rotate-jwt.sh`로 `SIGUSR2` 무중단 교체한다 |
 | `nginx` 리버스 프록시 | `/etc/nginx/nginx.conf`(기본 80번 포트 블록 없음, `worker_processes 2`), `/etc/nginx/conf.d/ssc-db.conf`(`127.0.0.1:8080`). `ssc_db/contract.py`에 있는 `ssc_web`의 함수만 허용(`POST` 전용), `limit_req` 앞의 `X-SSC-Site-Key` 선검사(`/etc/ssc-db/nginx-site-key.map` `0640 root:nginx`), `Bearer` 형식 검사, 16 KiB 상한, RPC·`/healthz` 분리 `limit_req`, 비밀 미기록 접근 로그 |
 | uv | `/usr/local/bin/uv`. 가상환경 `.venv`는 체크아웃 안에 생긴다 |
+| 자동 보안 업데이트 | `/etc/dnf/automatic.conf`와 `dnf-automatic.timer`. 매일 아침 6시와 7시 사이에 보안 업데이트를 넣는다. PostgreSQL도 포함한다. 기계를 재부팅하지는 않는다 |
 | 로컬 백업 | `/var/backups/ssc-db/local` (`0700 postgres:postgres`). 매일 03:00 KST(`ssc-db-backup.timer`)에 덤프·행 수·권한 복구 대조 후 최근 14개 유지 |
 | 암호화 반출 | `/var/backups/ssc-db/export` (`2750 postgres:ssc-backup` setgid, 파일 `0640`). `/etc/ssc-db/backup-recipient.crt`가 있으면 인증 암호문(`.dump.cms`)과 `.sha256`을 14개 유지 |
 | 반출 전용 계정 | 시스템 사용자 `ssc-backup` (`/sbin/nologin`)과 `/etc/ssh/sshd_config.d/50-ssc-backup.conf` (`ChrootDirectory /var/backups/ssc-db`, `ForceCommand internal-sftp -R`, 공개키 `/etc/ssh/authorized_keys/ssc-backup`) |

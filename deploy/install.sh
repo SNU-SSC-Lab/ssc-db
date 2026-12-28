@@ -68,9 +68,14 @@ fi
 [ -x "$PYTHON" ] || packages+=("$PYTHON")
 for tool in curl tar xz openssl; do command -v "$tool" >/dev/null || packages+=("$tool"); done
 command -v nginx >/dev/null || packages+=(nginx)
+[ -e /usr/bin/dnf-automatic ] || packages+=(dnf-automatic)
 [ "${#packages[@]}" -eq 0 ] || dnf -q -y install "${packages[@]}"
 installed=$(postgres --version | awk '{print $NF}')
 [ "${installed%%.*}" = "$POSTGRES_MAJOR" ] || die "PostgreSQL $installed is installed; the tests cover version $POSTGRES_MAJOR"
+
+step "security updates"
+same_content "$ROOT/deploy/dnf-automatic.conf" /etc/dnf/automatic.conf || install -m 0644 "$ROOT/deploy/dnf-automatic.conf" /etc/dnf/automatic.conf
+systemctl enable -q --now dnf-automatic.timer
 
 step "PostgreSQL cluster"
 if [ ! -s "$PGDATA/PG_VERSION" ]; then
