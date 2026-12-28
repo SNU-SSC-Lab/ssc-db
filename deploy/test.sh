@@ -750,7 +750,8 @@ leftover_stage=$(in_box runuser -u postgres -- psql -X -At -d postgres -c \
 [ -z "$leftover_stage" ] || fail "future-migration refusal left staging DB: $leftover_stage"
 
 # 5. Direct SHA-256 comparison rejects tampered dump even when original dump sits in the same folder;
-#    tampered .counts and broken privilege invariants in dump are refused before swap; flock -n rejects concurrent runs.
+#    tampered .counts, broken privilege invariants, and a function this checkout does not define are refused before
+#    swap; flock -n rejects concurrent runs.
 restore_stem=${restore_dump%.dump}
 in_box bash -c "
   set -euo pipefail
@@ -774,21 +775,21 @@ printf '%s\n' "$sha_neg_out" | grep -q 'checksum mismatch' || fail "expected che
 [ "$counts_neg_rc" -ne 0 ] || fail "restore.sh accepted tampered .counts"
 printf '%s\n' "$counts_neg_out" | grep -q 'ssc.members: expected 99, got 3' || fail "expected count mismatch: $counts_neg_out"
 
-in_box runuser -u postgres -- bash -c "
-  set -euo pipefail
-  createdb --encoding=UTF8 --locale=C.UTF-8 --template=template0 ssc_badpriv_src
-  pg_restore --exit-on-error --single-transaction --dbname=ssc_badpriv_src '$restore_dump'
-  psql -X -q -v ON_ERROR_STOP=1 -d ssc_badpriv_src -c 'grant select on ssc.members to ssc_web'
-  pg_dump --format=custom --file=/tmp/badpriv.dump ssc_badpriv_src
-  dropdb --force ssc_badpriv_src
-"
-set +e
-badpriv_out=$(in_box bash "$SRC/deploy/restore.sh" /tmp/badpriv.dump --replace 2>&1)
-badpriv_rc=$?
-set -e
-in_box rm -f /tmp/badpriv.dump
-[ "$badpriv_rc" -ne 0 ] || fail "restore.sh accepted dump with table grant violation"
-printf '%s\n' "$badpriv_out" | grep -q 'unexpected table privilege SELECT for ssc_web' || fail "missing privilege failure: $badpriv_out"
+refuse_dump_after() { # refuse_dump_after <sql run before the dump> <what restore.sh must say>
+  in_box runuser -u postgres -- bash -c "
+    set -euo pipefail
+    createdb --encoding=UTF8 --locale=C.UTF-8 --template=template0 ssc_bad_src
+    pg_restore --exit-on-error --single-transaction --dbname=ssc_bad_src '$restore_dump'
+    psql -X -q -v ON_ERROR_STOP=1 -d ssc_bad_src -c '$1'
+    pg_dump --format=custom --file=/tmp/bad.dump ssc_bad_src
+    dropdb --force ssc_bad_src
+  "
+  ! bad_out=$(in_box bash "$SRC/deploy/restore.sh" /tmp/bad.dump --replace 2>&1) || fail "restore.sh accepted a dump after: $1"
+  in_box rm -f /tmp/bad.dump
+  grep -qF "$2" <<<"$bad_out" || fail "restore.sh did not say '$2': $bad_out"
+}
+refuse_dump_after 'grant select on ssc.members to ssc_web' 'unexpected table privilege SELECT for ssc_web'
+refuse_dump_after 'create function ssc.web_newer() returns int return 1' 'no file in functions/ defines ssc.web_newer()'
 
 # Concurrent restore.sh fails immediately under flock -n (root-owned lock under /run/ssc-db).
 in_box bash -c '
@@ -900,7 +901,7 @@ verify >/dev/null || fail "verify.py failed after restore.sh --replace"
 in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "follow-up install.sh failed after restore"
 
 # Older dump (0002-only, with sibling .counts and .sha256): restore-check.sh must pass (no false exit 20
-# from missing 0003 role ssc_tcad), and restore.sh --replace must upgrade it through 0003 cleanly.
+# from missing 0003 role ssc_tcad), and restore.sh --replace must give it the new tables and functions.
 in_box runuser -u postgres -- bash -c "
   set -euo pipefail
   createdb --encoding=UTF8 --locale=C.UTF-8 --template=template0 ssc_older_0002
@@ -929,6 +930,22 @@ in_box rm -rf /tmp/older-0002
   || fail "0002 dump upgrade did not seed pc resources"
 in_box runuser -u postgres -- "$SRC/.venv/bin/python" "$SRC/deploy/backup_lib.py" verify-privileges --database ssc >/dev/null \
   || fail "upgraded 0002 dump failed privilege invariants"
+
+# The runner on that database: another run changes nothing in it, and after one changed line in functions/ only
+# that line of that function differs.
+dump_ssc() { in_box runuser -u postgres -- pg_dump --restrict-key=test ssc; }
+upgraded=$(dump_ssc)
+grep -q '^CREATE TABLE ssc.takeovers' <<<"$upgraded" || fail "0002 dump upgrade made no table takeovers"
+grep -q '^CREATE FUNCTION ssc.tcad_sync' <<<"$upgraded" || fail "0002 dump upgrade made no function tcad_sync"
+in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "install.sh failed after the 0002 dump upgrade"
+[ "$upgraded" = "$(dump_ssc)" ] || fail "another run of the migration runner changed the database"
+in_box sed -i "s/interval '90 days'/interval '91 days'/" "$SRC/functions/requests.sql"
+in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "install.sh failed after a changed function file"
+in_box sed -i "s/interval '91 days'/interval '90 days'/" "$SRC/functions/requests.sql"
+edited=$(dump_ssc)
+changed=$(diff <(echo "$upgraded") <(echo "$edited") || true)
+[ "$(grep '^>' <<<"$changed")" = ">     select id from ssc.requests where started_at < now() - interval '91 days'" ] \
+  && [ "$(grep -c '^<' <<<"$changed")" = 1 ] || fail "one changed line in functions/ changed this: $changed"
 
 # Older dump (0001-only, owned 0600 root:root in /root, no sibling .sha256/.counts): announces skipped checks and upgrades through 0003 before swap.
 in_box runuser -u postgres -- bash -c "
