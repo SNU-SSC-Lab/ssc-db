@@ -1,6 +1,6 @@
 # DB 기계에 설치하기
 
-`deploy/install.sh`는 DB 기계 한 대에 PostgreSQL 16, 강화된 PostgREST, `nginx` 리버스 프록시(`127.0.0.1:8080`)를 설치하고, 이 체크아웃의 migration을 적용한다. Rocky Linux 9와 10에서 시험한다.
+`deploy/install.sh`는 DB 기계 한 대에 PostgreSQL 16, 강화된 PostgREST, `nginx` 리버스 프록시(`127.0.0.1:8080`)를 설치하고, 이 체크아웃의 migration과 함수를 적용한다. Rocky Linux 9와 10에서 시험한다.
 
 ## 설치한다
 
@@ -15,7 +15,7 @@ bash deploy/push.sh <ssh host> <commit>   # 다른 커밋을 보낸다
 
 끝에 확인 일곱 줄(`ok` 또는 오래된 백업 시 `WARN`)이 찍히고 `installed:`로 시작하는 줄이 나온다.
 
-같은 명령을 다시 실행해도 된다. 이미 맞는 것은 건드리지 않고 서비스를 다시 시작하지 않는다. 새 migration이 있으면 적용하고, PostgREST가 스키마를 다시 읽게 한다.
+같은 명령을 다시 실행해도 된다. 이미 맞는 것은 건드리지 않고 서비스를 다시 시작하지 않는다. 새 migration이 있으면 적용한다. `functions/`의 함수는 매번 다시 넣고, PostgREST가 스키마를 다시 읽게 한다.
 
 설치가 중간에 끊겼으면 같은 명령을 다시 실행한다. PostgREST의 실행 파일, 서비스 정의, 비밀키 가운데 하나가 바뀌었는데 재시작하지 못하고 끝났다면 다음 실행이 재시작한다.
 
@@ -36,11 +36,11 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 | 무엇 | 어디에 어떻게 |
 | --- | --- |
 | PostgreSQL 16 | 배포판 패키지. 클러스터는 `/var/lib/pgsql/data`, 인코딩은 UTF8, 로케일은 `C.UTF-8` |
-| DB `ssc` | migration은 `postgres` 시스템 사용자가 Unix 소켓으로 적용한다 |
+| DB `ssc` | migration과 함수는 `postgres` 시스템 사용자가 Unix 소켓으로 적용한다 |
 | PostgREST | `/usr/local/bin/postgrest`, 서비스 `ssc-postgrest`, `127.0.0.1:3000` (`PGRST_OPENAPI_MODE=disabled`, 관리 포트 `127.0.0.1:3001/ready`, `MAX_ROWS=500`) |
 | 로그인 역할 `ssc_rest` | 같은 이름의 시스템 사용자가 Unix 소켓으로 접속한다. `ssc_web`과 `web_anon`만 될 수 있다 (`ssc_ax`, `ssc_tcad` 불가) |
 | JWT 대칭 JWKS | `/etc/ssc-db/jwt.jwks` (`0640 root:ssc_rest`), `/etc/ssc-db/postgrest.env` (`0600 root:root`, `PGRST_JWT_SECRET=@/etc/ssc-db/jwt.jwks`). 기존 평문 비밀키가 있으면 `k1`으로 무손실 변환한다. `deploy/rotate-jwt.sh`로 `SIGUSR2` 무중단 교체한다 |
-| `nginx` 리버스 프록시 | `/etc/nginx/nginx.conf`(기본 80번 포트 블록 없음, `worker_processes 2`), `/etc/nginx/conf.d/ssc-db.conf`(`127.0.0.1:8080`). 허용된 `web_*`·`op_*` 13개 RPC(`POST` 전용), `limit_req` 앞의 `X-SSC-Site-Key` 선검사(`/etc/ssc-db/nginx-site-key.map` `0640 root:nginx`), `Bearer` 형식 검사, 16 KiB 상한, RPC·`/healthz` 분리 `limit_req`, 비밀 미기록 접근 로그 |
+| `nginx` 리버스 프록시 | `/etc/nginx/nginx.conf`(기본 80번 포트 블록 없음, `worker_processes 2`), `/etc/nginx/conf.d/ssc-db.conf`(`127.0.0.1:8080`). `ssc_db/contract.py`에 있는 `ssc_web`의 함수만 허용(`POST` 전용), `limit_req` 앞의 `X-SSC-Site-Key` 선검사(`/etc/ssc-db/nginx-site-key.map` `0640 root:nginx`), `Bearer` 형식 검사, 16 KiB 상한, RPC·`/healthz` 분리 `limit_req`, 비밀 미기록 접근 로그 |
 | uv | `/usr/local/bin/uv`. 가상환경 `.venv`는 체크아웃 안에 생긴다 |
 | 로컬 백업 | `/var/backups/ssc-db/local` (`0700 postgres:postgres`). 매일 03:00 KST(`ssc-db-backup.timer`)에 덤프·행 수·권한 복구 대조 후 최근 14개 유지 |
 | 암호화 반출 | `/var/backups/ssc-db/export` (`2750 postgres:ssc-backup` setgid, 파일 `0640`). `/etc/ssc-db/backup-recipient.crt`가 있으면 인증 암호문(`.dump.cms`)과 `.sha256`을 14개 유지 |
@@ -89,10 +89,10 @@ sudo bash /opt/ssc-db/deploy/members.sh set U0MEM01 --account ssc02 --role membe
 ```
 
 - `members.sh import`는 단일 트랜잭션으로 동작하며 한 줄이라도 틀리면 아무것도 바꾸지 않고 줄 번호와 이유만 출력한다(줄 내용·이메일·이름 미출력). 같은 파일을 두 번 넣으면 두 번째는 모두 `unchanged`이고, 파일에 없는 부원은 건드리지 않으며, 이미 비활성인 기존 부원 줄에는 `(inactive)`를 함께 표시한다(자동으로 재활성화하지 않음). 운영자가 0명인 DB에는 운영자가 없는 명단을 넣을 수 없다.
-- `members.sh set`은 `op_update_member`와 같은 규칙을 따른다(마지막 활성 운영자 보호, 서버 계정 중복 거절, 비활성화 시 `ssc.sessions` 삭제, `member_events`에 `cli:<실행한 Linux 계정>` 기록).
+- `members.sh set`은 `op_update_member`와 같은 규칙을 따른다(마지막 활성 운영자 보호, 서버 계정 중복 거절, 비활성화 시 `ssc.sessions` 삭제, `member_events`에 `cli:<실행한 Linux 계정>` 기록). 아직 다른 것이 하나 있다. 비활성으로 바꾼 부원의 예약을 끝내지 않는다([SPEC-0002](../SPEC/0002-machine-reservations.md)의 알려진 빈틈).
 - `set-pg-access.sh`는 `conf.d/ssc-pg-access.conf` (`ssl = on`, `ssl_min_protocol_version = 'TLSv1.3'`, `password_encryption = 'scram-sha-256'`), 역할별 `/32` `hostssl`만 허용하고 나머지 TCP를 전부 `reject`하는 `pg_hba.conf`, `/etc/sysctl.d/60-ssc-db-nonlocal-bind.conf` (`net.ipv4.ip_nonlocal_bind = 1`)을 선언적으로 관리한다. 부팅 시 사설망 주소가 아직 없어도 PostgreSQL이 정상 기동하고, 주소가 붙는 순간 재시작 없이 원격 TLS 연결을 받는다.
 - 같은 플래그로 다시 실행하면 비밀번호를 바꾸지 않고 PostgreSQL도 재시작하지 않는다. 재시작·리로드·TLS 1.3 핸드셰이크에 실패하면 이전 설정으로 자동 되돌린다.
-- `ssc_ax_app`과 `ssc_tcad_app`은 각각 `ssc_ax`와 `ssc_tcad`의 `LOGIN INHERIT` 멤버이며 직접 표·함수 권한을 가지지 않는다. `deploy/backup_lib.py`의 권한 불변식과 `tests/test_contract.py`가 이를 유지한다.
+- `ssc_ax_app`과 `ssc_tcad_app`은 각각 `ssc_ax`와 `ssc_tcad`의 `LOGIN INHERIT` 멤버이며 직접 표·함수 권한을 가지지 않는다. `deploy/backup_lib.py`의 권한 불변식과 `tests/test_contract.py`가 `ssc_db/contract.py`로 이를 유지한다.
 
 ## 백업과 복구 대조
 
@@ -126,7 +126,7 @@ sudo -u postgres bash /opt/ssc-db/deploy/restore-check.sh /var/backups/ssc-db/lo
 새 기계에서는 먼저 `deploy/install.sh`로 PostgreSQL, PostgREST, 역할(`ssc_web`, `ssc_ax`, `ssc_tcad`, `web_anon`, `ssc_rest`)을 세운 뒤 `deploy/restore.sh`를 실행한다(`restore.sh`는 역할을 새로 정의하지 않고 없으면 `install.sh`를 먼저 실행하라고 알린 뒤 멈춘다).
 
 1. 운영 DB `ssc`를 먼저 지우지 않는다. 새 스테이징 DB `ssc_restore_<시각>_<pid>` (`UTF8`, `C.UTF-8`, `template0`)에 `pg_restore --exit-on-error --single-transaction`으로 복구한다. 덤프 손상이나 오류 시 운영 `ssc`와 `ssc-postgrest`는 그대로 남고 임시 스테이징 DB만 삭제된다.
-2. 스테이징 DB에서 체크아웃의 `migrations/`와 스키마 버전을 대조한다. 체크아웃에 없는 **더 새 migration**이 든 덤프는 교체 전에 거절한다. 형제 `.sha256`과 `.counts`가 있으면 덤프 파일의 해시·행 수·migration·`DEPLOYED_COMMIT`을 확인한다(체크아웃과 `DEPLOYED_COMMIT`이 다르더라도 migration이 호환되면 안내만 출력하고 진행한다. 형제 파일이 없으면 생략 사실을 출력한다). 더 오래된 덤프면 스테이징 DB에 밀린 migration을 먼저 적용하고 전체 권한 불변식을 검사한 뒤 **교체 전에 스테이징 DB에서 `TRUNCATE TABLE ssc.sessions`**로 과거 세션을 비운다.
+2. 스테이징 DB에서 체크아웃의 `migrations/`와 스키마 버전을 대조한다. 체크아웃에 없는 **더 새 migration**이 든 덤프는 교체 전에 거절한다. 형제 `.sha256`과 `.counts`가 있으면 덤프 파일의 해시·행 수·migration·`DEPLOYED_COMMIT`을 확인한다(체크아웃과 `DEPLOYED_COMMIT`이 다르더라도 migration이 호환되면 안내만 출력하고 진행한다. 형제 파일이 없으면 생략 사실을 출력한다). 더 오래된 덤프면 스테이징 DB에 밀린 migration을 먼저 적용한다. 함수는 덤프의 것을 쓰지 않고 체크아웃의 `functions/`를 언제나 다시 넣는다. 체크아웃에 없는 함수가 덤프에 있으면 교체 전에 멈춘다. 그다음 전체 권한 불변식을 검사한 뒤 **교체 전에 스테이징 DB에서 `TRUNCATE TABLE ssc.sessions`**로 과거 세션을 비운다.
 3. 검증을 통과한 뒤에만 `ssc-postgrest`를 멈추고 단일 트랜잭션으로 기존 `ssc`를 `ssc_old_<시각>`으로 보존하면서 스테이징 DB를 `ssc`로 교체한다(`--replace` 없이 기존 `ssc`가 있으면 거절, 동시 실행은 `flock -n`으로 즉시 거절). 교체 직후 옛 DB 이름과 끝날 때 남아 있는 모든 `ssc_old_*` 목록을 출력하고 `deploy/install.sh`로 PostgREST 재시작과 `deploy/verify.py`를 마무리한다.
 4. 덤프에는 `/etc/ssc-db/postgrest.env`의 JWT 비밀키가 들어 있지 않으므로 새 기계에서 `install.sh`가 새로 만든 비밀키를 시크릿 저장소와 사이트에 맞춘다. 덤프 시점 이후의 부원 비활성화·역할 변경은 운영진이 다시 적용하고, 확인이 끝나면 보존된 `ssc_old_<시각>`을 수동으로 `DROP DATABASE`한다.
 

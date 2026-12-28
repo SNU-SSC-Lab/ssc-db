@@ -1,103 +1,181 @@
-# SPEC-0002 · 기계 예약·상태·자리 비우기
+# SPEC-0002 · 기계 예약·상태·이어받기
 
 - Status: Draft
 - Related RFC / ADR: [ADR-0001](../ADR/0001-sql-functions-are-the-contract.md), [SPEC-0001](./0001-club-record-db.md)
 - Owner: 저장소 책임자
 
+예약 규칙의 원본은 TCAD 모듈의 README다. 이 문서는 규칙을 옮겨 적지 않는다. DB가 그 규칙을 어떤 표와 함수로 지키는지만 적는다.
+
 ## 사용자 시나리오·범위·제외 범위
 
-- 부원은 웹 사이트, AX 서버(부원의 AI 세션), 또는 PC 터미널의 TCAD 에이전트를 통해 TCAD PC 현황을 보고 라이선스 자리와 메모리를 예약·연장·조기 종료·취소한다.
-- 자리가 모두 찼을 때 내 예약 시간이거나 쥔 사람이 3시간 넘게 쓰지 않았으면 창 자리에 대해 "자리 비우기"를 요청할 수 있다.
-- PC의 TCAD 에이전트는 30초마다 측정값과 자리 상태를 올리고 진행 중·24시간 이내 예약과 끝나지 않은 자리 비우기 명령을 받아간다.
-- 운영자는 예약 받기를 멈추거나 다시 열고, 자원 용량과 예약 한 건의 최대를 바꾸고, 이유를 적어 예약을 취소한다.
-- 범위: migration `0003_machine_reservations.sql`, 새 역할 `ssc_tcad`, 표 여덟 개, 함수 열여덟 개(`web_*` 5, `op_*` 3, `ax_*` 5, `tcad_*` 5).
-- 제외: TCAD 에이전트 구현, 웹 사이트 화면, Slack 알림 발송, 대기열, GPU·과열 대응.
+- 부원은 사이트, 자기 AI 세션(ax-server), PC의 터미널에서 TCAD PC의 현황을 본다. 묶음 하나를 예약하고, 끝 시각을 바꾸고, 취소한다. 쓰지 않는 예약을 이어받는다.
+- PC의 프로그램(TCAD 에이전트)은 측정값을 올리고, 예약과 할 일을 받아 간다. 예약을 이어받을 수 있는지는 DB가 판단한다.
+- 운영자는 예약 받기를 멈추거나 다시 열고, 자원의 한도를 바꾼다. 이유를 적고 예약을 끝내거나, 예약 시간을 넘긴 계산을 끊어 달라고 PC에 요청한다.
+- 범위: 역할 `ssc_tcad`와 표 여덟 개(`migrations/0003_machine_reservations.sql`), 함수(`functions/`의 `reservations.sql`, `takeovers.sql`, `machines.sql`, `machine_sync.sql`).
+- 제외: PC의 프로그램, 사이트의 화면, 알림 발송.
 
-## 규칙
+## 규칙을 지키려고 DB가 정한 것
 
-1. 모든 순간에, 모든 자원에서, 겹치는 예약의 합은 용량(`capacity`)을 넘지 못한다. CPU는 예약하지 않는다.
-2. 예약 길이와 미래 날짜 제한은 없다. **아직 시작하지 않은 예약(`starts_at > now()`)은 한 사람이 2건까지**다. 진행 중인 예약은 세지 않는다.
-3. 저장하는 예약 상태는 `booked`와 `cancelled`뿐이다. 진행 중(`starts_at <= now() < ends_at`)과 끝남(`ends_at <= now()`)은 시각으로 계산한다.
-4. 자리가 비어 있으면 예약 없이 써도 된다.
-5. 창인 자원(`is_window = true`: `swb`, `svisual`, `sde`)에 대해 다음 두 경우에만 다른 사람의 자리를 비울 수 있다. **자리가 모두 찼을 때(`사용 중인 자리 >= capacity`)에만** 가능하며, 빈 자리가 있으면 `free`를 돌려주고 `can_free`는 `false`다.
-   - `my_time`: 내 예약 시간인데 내가 아직 예약한 수만큼의 자리를 쥐고 있지 않고, 지금 그 자원의 예약이 없는 사람이 자리를 쥐고 있다.
-   - `idle`: 쥔 사람이 3시간 이상 쓰지 않았다(예약이 있어도 같다).
-   - 둘 다 맞으면 `my_time`이 우선한다. 이미 열린 지시가 있는 자리는 `can_free = false`이고 새 대상에서 뺀다. 고르는 순서는 열린 지시가 없는 `my_time` 대상 가운데 가장 오래 쓰지 않은 창, 없으면 열린 지시가 없는 `idle` 대상 가운데 가장 오래 쓰지 않은 창이다. 본인의 창은 대상이 아니다.
-   - 같은 부원이 그 자원에 낸 지시가 아직 열려 있으면 `already_ordered`를 돌려준다(중복 클릭으로 두 번째 자리를 비우지 않는다). 남은 대상이 없고 열린 지시가 있으면 `already_ordered`를 돌려준다.
-   - 명령의 `why`는 비우기를 누른 순간의 값으로 저장하고 바꾸지 않는다. 상태는 `ordered` < `warned` < `waiting` < 끝난 상태(`closed`, `withdrawn`, `gone`) 순서로 앞으로만 가고, `closes_at`은 비어 있을 때만 채운다. `withdrawn`(10분 안에 다시 쓰기 시작함)은 `why = 'idle'`일 때만 받는다.
-   - 자리를 비워도 그 사람의 예약은 줄이거나 취소하지 않는다.
-6. 다른 부원에게는 시간과 자원만 보인다. 이름(`name`, `holder_name`)은 본인과 운영자만 본다(쥔 사람이 부원 명단에 없으면 운영자에게 계정 이름이 온다).
-7. 서버 계정(`linux_account`)이 없거나 비활성인 부원은 예약·자리 비우기를 할 수 없다(`no_account`).
+1. **상태는 시각으로 계산한다.** 저장하는 예약의 상태는 `booked`와 `cancelled` 둘이다. 진행 중은 `starts_at <= now() < ends_at`이고 끝남은 `ends_at <= now()`다. 지난 시각부터 예약하면 지금부터로 저장한다.
+2. **묶음은 표의 한 줄이다.** 예약의 자리는 `bundles`의 한 줄과 똑같아야 한다. 메모리는 1 이상, `resources.per_reservation` 이하의 정수다. 아니면 `out_of_range`다.
+3. **겹침은 기계마다 본다.** 한 부원의 예약은 같은 기계에서 겹칠 수 없다. 자기가 연 이어받기도 요청한 때부터 예약으로 센다.
+4. **열린 이어받기는 시간을 잡아 둔다.** 앞 예약과 새 예약 가운데 하나만 돌게 된다. 그래서 둘이 겹치는 동안은 자원마다 큰 쪽을 세고, 앞 예약이 끝난 뒤는 새 예약의 양을 센다. 앞 예약을 늘릴 때는 이 몫을 세지 않는다.
+5. **쓴 기록은 늦게 와도 센다.** 쓰지 않은 시간은 예약의 시작과 `last_used_at` 가운데 늦은 쪽부터 센다. 요청한 뒤에 쓴 기록이 오면 이어받기는 `withdrawn`이 된다. 요청할 때 이미 `in_use`였어야 하는 기록이 뒤늦게 와도 같다.
+6. **PC가 말하기 전에는 예약을 빼앗지 않는다.** 앞 예약은 `closes_at`이거나 그 뒤에 잰 표본이 와야 끝난다. 앞 예약이 먼저 끝나거나 취소되면 새 예약을 바로 넣는다. 끝 시각이 되어 저절로 끝났으면 다음 `tcad_sync`가 넣는다.
+7. **새 예약을 넣지 못하면 앞 예약이 이어진다.** 그사이 운영자가 한도를 낮췄거나, 새 예약의 끝이 이미 지났을 때다. 이어받기는 `done`이 되고 이유는 `takeover_refused` 기록에 남는다.
+8. **부원이 비활성이 되면** 진행 중인 예약은 지금 끝나고, 앞으로의 예약은 취소되고, 그 부원이 연 이어받기는 `withdrawn`이 된다. `op_update_member`와 `ax_set_active`가 한다.
+9. **이름은 본인과 운영자에게만 보인다.** 자리를 쥔 사람의 이름도 같다. 부원 명단에 없는 계정은 운영자에게 계정 이름으로 보인다.
+
+규칙의 숫자는 한 곳에만 있다.
+
+| 숫자 | 있는 곳 |
+| --- | --- |
+| 자원의 용량과 예약 한 건의 최대 | 표 `resources`. 운영자가 `op_set_resource`로 바꾼다 |
+| 묶음과 기본 메모리 | 표 `bundles`. 바꾸는 함수는 없다. 새 migration으로 바꾼다 |
+| 시작 전 예약의 수 | 함수 `_waiting` |
+| 이어받기까지의 시간 | 함수 `_in_use` |
+| 앞사람이 돌아올 시간 | 함수 `_take_over` |
+| 표본이 끊겼다고 보는 시간(5분) | 함수 `_no_news` |
+| 기다린다고 알리기까지의 시간 | 함수 `_note_waiting` |
 
 ## 데이터·권한 계약
 
-- 새 표 여덟 개(`machines`, `resources`, `reservations`, `reservation_amounts`, `reservation_events`, `machine_state`, `machine_samples`, `machine_orders`)는 모두 스키마 `ssc`에 두고 RLS를 켠다(정책 0개). 어떤 역할에도 표 권한을 주지 않는다.
-- 새 비로그인 역할 `ssc_tcad`는 스키마 `ssc`의 `USAGE`와 `tcad_` 접두사 함수의 `EXECUTE`만 갖는다.
-- PostgREST 로그인 역할(`ssc_rest`)은 `ssc_tcad`와 `ssc_ax`의 멤버가 아니다. `deploy/verify.py`가 `ssc_tcad` JWT로 `403`이 오는지 확인한다.
-- 함수 이름 접두사 계약: `web_`·`op_`는 `ssc_web`, `ax_`는 `ssc_ax`, `tcad_`는 `ssc_tcad`, `_`는 실행자 0명.
-- 초기 행은 `0003`에 한 번만 넣는다: 기계 `pc`(`TCAD PC`), 자원 `swb`(1/1/창), `sdevice`(1/1), `sprocess`(1/1), `svisual`(1/1/창), `sparallel`(1/1), `sde`(3/1/창), `ram_gib`(36/36). 이후 용량 변경은 `op_set_resource`로만 한다.
-- `machine_orders.linux_account`와 `machine_state.seats`는 `ssc.members`에 없는 계정(관리자 계정 등)도 받아들여 저장한다.
+표의 권한, RLS, 함수 이름의 접두사는 [SPEC-0001](./0001-club-record-db.md)의 계약을 따른다. 역할마다 부를 수 있는 함수의 목록은 `ssc_db/contract.py`에 있다.
+
+| 표 | 담는 것 |
+| --- | --- |
+| `machines` | 기계의 이름, 예약을 받는지, 받지 않는 이유 |
+| `resources` | 기계의 자원마다 용량과 예약 한 건의 최대 |
+| `bundles` | 예약할 수 있는 묶음과 그 자원의 양 |
+| `reservations` | 예약. `last_used_at`은 한 번도 쓰지 않았으면 비어 있다 |
+| `takeovers` | 이어받기. 상태는 `open`, `done`, `withdrawn`이고 예약 하나에 열린 것은 하나다 |
+| `stop_requests` | 계산을 끊어 달라는 운영자의 요청. 계정 하나에 끝나지 않은 것은 하나다 |
+| `reservation_events` | 누가 무엇을 왜 바꿨는지. 넣기만 한다 |
+| `machine_samples` | PC의 측정값. 1분에 한 줄, 30일 동안 둔다. 가장 새 줄이 지금 상태다 |
+
+- `ssc_tcad`는 로그인할 수 없는 역할이다. PostgREST의 로그인 역할(`ssc_rest`)은 `ssc_tcad`와 `ssc_ax`의 멤버가 아니다.
+- `0003`은 기계 `pc`와 그 자원, 묶음을 한 번 넣는다.
+- 표본의 자리와 `stop_requests`에는 부원 명단에 없는 계정도 올 수 있다. 관리자 계정이 그렇다.
 
 ## 함수 계약
 
-시각은 UTC(`2026-12-28T05:20:00.123456+00:00` 형식)로 주고받으며 유한한 9999년 이하 값만 받는다(`infinity`, 10000년 이상은 `bad_time` 또는 표 제약으로 거절). `web_*`와 `op_*`는 첫 인자로 세션 토큰 SHA-256(`p_token_hash bytea`)을 받으며 세션이 없거나 만료·비활성이면 오류 코드 `42501`로 실패한다. 운영자가 아닌 세션이 `op_*`를 불러도 `42501`이다. 모든 함수는 `jsonb`를 돌려주며 최상위에 `"result"`가 있다.
+- 시각은 UTC로 주고받고 9999년까지만 받는다. 그 밖의 값은 `bad_time`이다.
+- 답은 모두 `jsonb` 하나이고 `result`가 들어 있다.
+- `web_*`와 `op_*`의 첫 인자는 세션 토큰의 해시(`p_token_hash bytea`)다. 세션이 없거나 만료됐거나 부원이 비활성이면 오류 코드 `42501`이다. 운영자가 아닌 세션이 `op_*`를 불러도 같다.
+- `ax_*`와 `tcad_*`의 첫 인자는 서버 계정(`p_linux_account text`)이다. 활성 부원의 계정이 아니면 `no_account`다. 서버 계정이 없는 부원은 사이트에서 예약하거나 이어받을 때 같은 답을 받는다.
 
-### 웹 사이트 (`ssc_web`)
+### 세 곳이 함께 쓰는 함수
 
-| 함수 | 인자 | `result`와 부가 필드 |
+`web_`, `ax_`, `tcad_`가 같은 내부 함수를 부르고 같은 답을 받는다. 인자는 첫 인자를 뺀 나머지다.
+
+| 함수 | 인자 | `result` |
 | --- | --- | --- |
-| `web_machines` | `(p_token_hash bytea, p_from timestamptz, p_to timestamptz)` | `ok`(`now`, `my_waiting`, `my_waiting_max`, `my_reservations`, `machines`), `bad_time`. `my_reservations`는 기간과 무관한 본인의 끝나지 않은 예약 전부(`id`, `machine`, `starts_at`, `ends_at`, `amounts`). `machines[].state`는 측정값이 없으면 `null`, `sampled_at`이 5분보다 오래되면 모든 자리의 `can_free=false`, `why=null`. 자리에 열린 지시가 있으면 `can_free=false`이고 `why`에 그 지시의 이유가 온다(`closes_at`은 에이전트가 경고하기 전에는 `null`, 화면에는 "비우는 중" 표시). |
-| `web_reserve` | `(p_token_hash bytea, p_id uuid, p_machine text, p_starts_at timestamptz, p_ends_at timestamptz, p_amounts jsonb)` | `booked`, `unchanged`, `short`(`resource`, `at`, `missing`), `too_many`, `out_of_range`(`resource`), `bad_time`, `closed`(`reason`), `no_account`, `not_found`, `id_taken`. `p_starts_at < now()`이면 `now()`로 맞춰 저장하며, 같은 `p_id`와 같은 내용 재전송은 `unchanged`를 돌려준다(`booked`/`unchanged` 뒤 다음 신청에는 새 `p_id` 생성). |
-| `web_change_end` | `(p_token_hash bytea, p_id uuid, p_ends_at timestamptz)` | `changed`, `unchanged`, `short`(`resource`, `at`, `missing`), `bad_time`, `finished`, `closed`(`reason`), `not_found`. 진행 중 예약에 지금이나 이전 시각을 보내면 지금 끝낸다. 연장할 때만 `open`과 `short`를 검사한다. 남의 예약은 `not_found`. |
-| `web_cancel` | `(p_token_hash bytea, p_id uuid)` | `cancelled`, `unchanged`, `started`, `finished`, `not_found`. 남의 예약은 `not_found`. |
-| `web_free_seat` | `(p_token_hash bytea, p_machine text, p_resource text)` | `ordered`(`closes_at`), `already_ordered`(`closes_at`), `free`, `not_allowed`, `not_a_window`, `no_news`, `no_account`, `not_found`. |
-| `op_cancel` | `(p_token_hash bytea, p_id uuid, p_reason text)` | `cancelled`, `unchanged`, `finished`, `reason_required`, `not_found`. 진행 중인 예약도 취소할 수 있다. |
-| `op_set_open` | `(p_token_hash bytea, p_machine text, p_open boolean, p_reason text)` | `updated`, `unchanged`, `reason_required`, `not_found`. |
-| `op_set_resource` | `(p_token_hash bytea, p_machine text, p_resource text, p_capacity int, p_per_reservation int)` | `updated`(`over`: 용량을 넘친 예약 목록 `[{id, name, starts_at, ends_at, resource}]`; `per_reservation` 초과는 포함하지 않음), `unchanged`, `out_of_range`, `not_found`. 기존 예약은 자동으로 취소하지 않는다. |
+| `*_machines` | `p_from`, `p_to` | `ok`(`now`, `my_waiting`, `my_waiting_max`, `my_reservations`, `machines`), `bad_time`, `no_account` |
+| `*_reserve` | `p_id uuid`, `p_machine`, `p_starts_at`, `p_ends_at`, `p_amounts jsonb` | `booked`, `unchanged`, `id_taken`, `not_found`, `no_account`, `closed`(`reason`), `bad_time`, `out_of_range`(`resource`), `too_many`, `overlaps`(`id`), `short`(`resource`, `at`, `missing`) |
+| `*_change_end` | `p_id`, `p_ends_at` | `changed`, `unchanged`, `not_found`, `no_account`, `finished`, `bad_time`, `closed`(`reason`), `overlaps`(`id`), `short`(`resource`, `at`, `missing`) |
+| `*_cancel` | `p_id` | `cancelled`, `unchanged`, `not_found`, `no_account`, `started`, `finished` |
+| `*_take_over` | `p_target uuid`, `p_id uuid`, `p_ends_at`, `p_amounts jsonb` | `asked`(`closes_at`), `already_asked`(`closes_at`), `booked`, `in_use`(`last_used_at`), `mine`, `not_running`, `no_news`, 그리고 `*_reserve`의 다른 결과 |
 
-### AX 서버 (`ssc_ax`)
+- 예약의 ID는 부르는 쪽이 만든다. 같은 내용을 다시 보내면 `unchanged`이고, 다른 내용이 쓴 ID면 `id_taken`이다.
+- 남의 예약은 `not_found`다. 진행 중인 예약에 지난 시각을 보내면 지금 끝난다. 예약을 받지 않는 기계에서도 줄이거나 취소할 수 있다.
+- `out_of_range`의 `resource`는 양이 틀린 자원이다. 자리가 묶음과 다르면 `null`이다.
+- `short`는 처음으로 들어가지 않는 자원, 때, 모자란 양을 준다.
+- `*_take_over`는 새 예약이 그대로 들어가면 `booked`이고 앞 예약을 건드리지 않는다. 들어가지 않을 때만 이어받기를 연다. 새 예약의 끝이 `closes_at`보다 늦지 않으면 `bad_time`이다.
+- 예약 하나는 `id`, `starts_at`, `ends_at`, `bundle`, `amounts`다. `my_reservations`에는 `machine`이 더 있다. `machines[].reservations`에는 `mine`, `name`, `can_take_over`, `takeover_closes_at`이 더 있다. `can_take_over`는 `*_take_over`가 묻는 것과 같은 함수의 답이다.
+- 기계 하나는 `id`, `name`, `open`, `closed_reason`, `resources`(`name`, `capacity`, `per_reservation`), `bundles`(`name`, `amounts`), `state`, `reservations`다.
+- `state`는 가장 새 표본이고 없으면 `null`이다. `sampled_at`, `cpu_percent`, `ram_used_gib`, `ram_total_gib`, `seats`가 있다. 자리 하나는 `resource`, `holder`(`me` 또는 `other`), `holder_name`, `linux_account`, `idle_minutes`다. `linux_account`는 운영자에게만 오고 다른 부원에게는 `null`이다.
 
-없거나 비활성인 `p_linux_account`에는 `{"result": "no_account"}`를 돌려준다.
+### 운영자의 함수
 
-| 함수 | 인자 | 하는 일 |
+| 함수 | 인자 | `result` |
 | --- | --- | --- |
-| `ax_machines` | `(p_linux_account text, p_from timestamptz, p_to timestamptz)` | `web_machines`와 같은 내부 함수·같은 응답 모양 |
-| `ax_reserve` | `(p_linux_account text, p_id uuid, p_machine text, p_starts_at timestamptz, p_ends_at timestamptz, p_amounts jsonb)` | `web_reserve`와 같은 내부 함수·같은 응답 모양 |
-| `ax_cancel` | `(p_linux_account text, p_id uuid)` | `web_cancel`과 같은 내부 함수·같은 응답 모양 |
-| `ax_my_reservations` | `(p_linux_account text)` | `ok`(`now`, `my_waiting`, `my_waiting_max`, `reservations`) |
-| `ax_reservation_events` | `(p_after bigint, p_limit int)` | `id > p_after`인 이벤트 최대 `p_limit`(1~500)건(`id`, `at`, `machine`, `reservation_id`, `slack_user_id`, `display_name`, `linux_account`, `actor`, `action`, `detail`). 이메일과 Google ID는 포함하지 않는다 |
+| `op_cancel` | `p_id`, `p_reason` | `cancelled`, `unchanged`, `finished`, `reason_required`, `not_found`. 진행 중인 예약도 끝낸다 |
+| `op_set_open` | `p_machine`, `p_open`, `p_reason` | `updated`, `unchanged`, `reason_required`, `not_found`. 이미 있는 예약은 그대로다 |
+| `op_set_resource` | `p_machine`, `p_resource`, `p_capacity`, `p_per_reservation` | `updated`(`over`), `unchanged`, `out_of_range`, `not_found`. `over`는 용량을 넘게 된 예약의 목록이다. DB가 취소하지는 않는다 |
+| `op_stop_calculation`, `tcad_stop_calculation` | `p_machine`, `p_account`, `p_reason` | `asked`, `already_asked`, `has_reservation`, `nothing_runs`, `reason_required`, `no_news`, `not_found` |
 
-### TCAD 에이전트 (`ssc_tcad`)
+`tcad_stop_calculation`은 운영자가 아니면 오류 대신 `forbidden`을 준다. PC의 프로그램은 DB의 오류를 모두 "닿지 않음"으로 읽기 때문이다.
 
-`tcad_machines`, `tcad_reserve`, `tcad_cancel`, `tcad_free_seat`는 `p_linux_account`로 활성 부원을 찾아 `web_*`와 같은 내부 함수를 부른다(없거나 비활성이면 `no_account`).
+### ax-server의 함수
 
-- `tcad_sync(p_machine text, p_sample jsonb) returns jsonb`
-  - 입력 `p_sample`: `{"taken_at", "cpu_percent", "ram_used_gib", "ram_total_gib", "disk_free_gib", "accounts": [{"linux_account", "cpu_percent", "ram_gib"}], "seats": [{"resource", "linux_account", "since", "last_used_at"}], "orders": [{"id", "state", "at", "closes_at"}]}`. `accounts`, `seats`, 자리마다의 `since`·`last_used_at`, 지시마다의 `state`는 필수이며 `orders`만 생략할 수 있다. 모든 시각은 시간대가 붙은 유한한 값이어야 하고 `closes_at` 외에는 지금보다 5분 넘게 앞설 수 없다(위반 시 `22023`).
-  - `orders[].state` 허용 값: `warned`, `waiting`, `closed`, `withdrawn`(`why = 'idle'`일 때만 반영), `gone`. 상태는 앞으로만 전이하며 `closes_at`은 비어 있을 때만 채운다.
-  - `machine_state`는 `taken_at >= sampled_at`일 때만 덮어쓴다. `machine_samples`는 약 1분 간격(±55초 이내 중복 생략)으로 넣고 호출마다 30일 넘은 행을 최대 500개씩 지운다.
-  - 응답: `{"result": "ok", "now", "reservations": [{"id", "linux_account", "starts_at", "ends_at", "amounts"}], "orders": [{"id", "resource", "linux_account", "why", "ordered_at", "state", "closes_at"}]}`. `reservations`는 진행 중이거나 24시간 이내 시작하는 `booked` 예약, `orders`는 끝나지 않은 명령(`ordered`, `warned`, `waiting`)이다. 없는 기계면 `{"result": "not_found"}`.
+| 함수 | 인자 | `result` |
+| --- | --- | --- |
+| `ax_my_reservations` | `p_linux_account` | `ok`(`now`, `my_waiting`, `my_waiting_max`, `reservations`), `no_account` |
+| `ax_reservation_events` | `p_after bigint`, `p_limit int` | `ok`(`events`). ID가 `p_after`보다 큰 것을 1건부터 500건까지 준다. 이메일과 Google ID는 없다 |
+
+기록의 `action`은 아래와 같다. `actor`는 부른 곳과 사람이다. 예를 들면 `web:7`은 사이트에서 부원 7이 한 일이고, `takeover:3`은 이어받기 3이 정해져서 DB가 한 일이다.
+
+| `action` | 언제 | 기록의 부원 |
+| --- | --- | --- |
+| `booked`, `end_changed`, `cancelled` | 예약하거나 끝 시각을 바꾸거나 취소했다 | 예약한 부원 |
+| `operator_cancelled` | 운영자가 예약을 끝냈다 | 예약한 부원 |
+| `takeover_asked` | 이어받기를 눌렀다 | 앞사람 |
+| `taken_over` | 앞 예약이 끝나고 새 예약이 시작했다 | 앞사람 |
+| `takeover_withdrawn` | 앞사람이 다시 썼거나, 누른 부원이 비활성이 됐다 | 누른 부원 |
+| `takeover_refused` | 새 예약을 넣지 못했다 | 누른 부원 |
+| `waiting_for_calculation` | 예약이 시작했는데 남의 계산을 오래 기다린다. 예약마다 한 번이다 | 기다리는 부원 |
+| `calculation_stop_asked` | 운영자가 계산을 끊어 달라고 했다 | 계정의 부원. 명단에 없으면 비어 있다 |
+| `machine_open_changed`, `resource_changed` | 운영자가 기계나 한도를 바꿨다 | 운영자 |
+
+### PC의 함수
+
+`tcad_sync(p_machine text, p_sample jsonb)`는 표본을 저장하고, 마지막으로 쓴 때를 예약에 옮기고, 열린 이어받기를 정하고, 할 일을 준다.
+
+- `p_sample`에 꼭 있어야 하는 것: `taken_at`, `cpu_percent`, `ram_used_gib`, `ram_total_gib`, `disk_free_gib`, `accounts`, `seats`. 자리 하나는 `resource`, `linux_account`, `last_used_at`이다.
+- 없어도 되는 것: `stopped`(끊기를 마친 요청의 ID)와 `waiting`(자리를 받지 못한 예약). `waiting` 하나는 `reservation_id`, 막고 있는 `linux_account`, 기다리기 시작한 때 `since`다.
+- 시각에는 시간대가 있어야 하고 지금보다 5분 넘게 앞설 수 없다. 틀린 표본은 오류 코드 `22023`이고 아무것도 저장하지 않는다.
+- 답은 `not_found`(기계가 없음)이거나 `ok`다. `ok`에는 아래가 있다.
+
+| 항목 | 내용 |
+| --- | --- |
+| `now` | DB의 시각 |
+| `reservations` | 진행 중이거나 24시간 안에 시작할 예약. `linux_account`가 더 있다 |
+| `capacity` | 자원마다의 용량 |
+| `takeovers` | 열린 이어받기. `id`, `reservation_id`, 앞사람의 `linux_account`, `requested_at`, `closes_at` |
+| `stop_requests` | 끝나지 않은 요청. `id`, `linux_account`, `reason`, `requested_at` |
 
 ## 정상 흐름·장애·충돌·복구
 
-- 모든 예약 쓰기·변경·취소·자리 비우기는 `ssc.machines` 행을 `FOR UPDATE`로 먼저 잠가 동시 초과 예약을 막고 잠금 순서를 하나로 유지한다.
-- 호출자가 `p_id`를 생성하므로 네트워크 재시도나 중복 클릭 시 두 번째 호출은 `unchanged`로 끝나고 예약은 하나만 생긴다.
-- 같은 `tcad_sync` 표본을 두 번 보내도 중복 표본과 중복 이벤트가 생기지 않고 같은 응답을 돌려준다.
-- `deploy/backup_lib.py`는 `0003`이 적용된 DB에서는 `ssc_tcad` 권한을 검사하고, `0002`까지만 적용된 이전 덤프의 복구 대조에서는 `ssc_tcad` 스키마 권한 부재로 실패하지 않는다.
+- 예약을 바꾸는 함수는 모두 `machines`의 행을 먼저 잠그고 `members`를 나중에 잠근다. 그래서 동시에 온 요청이 같은 자리를 받지 못하고, 서로를 기다리다 멈추지 않는다.
+- 답을 받지 못한 요청은 같은 ID로 다시 보낸다. 예약은 하나만 생긴다. 같은 표본을 두 번 보내도 바뀌는 것이 없다.
+- PC가 5분 넘게 소식이 없으면 이어받기와 계산 끊기는 `no_news`다. 예약은 계속 된다. 열린 이어받기는 PC가 돌아올 때까지 기다린다.
+- `0002`까지만 적용한 때의 덤프도 복구 대조를 통과한다. 그 덤프에는 `ssc_tcad`의 권한이 없는 것이 맞다.
+
+알려진 빈틈은 하나다. `deploy/members.sh set`은 자기 `UPDATE`로 부원을 비활성으로 바꾼다. 위의 8번이 돌지 않아 그 부원의 예약이 남는다. 고치기 전에는 사이트의 운영자 화면이나 Slack의 단추로 바꾼다.
 
 ## 수락 기준
 
+증거는 `tests/`의 테스트 이름이다. 일회용 PostgreSQL 16과 PostgREST에서 돈다. 운영 DB에서 확인한 것은 아니다.
+
 | ID | Given / When | Then | 검증 증거 |
 | --- | --- | --- | --- |
-| 01 | 며칠짜리 예약을 섞은 무작위 요청 1,500건(예약·연장·취소 포함) | 느린 슬롯별 기준 구현과 1,500건 모두 일치 | `tests/test_reservations.py` (`test_random_1500_matches_slot_reference`) |
-| 02 | 24개 동시 연결이 1자리 자원(`swb`)을 5회 반복 예약 | 매 회 정확히 1건만 `booked`, 나머지 23건은 `short`. 행 잠금을 뺀 복사본에서는 초과 예약 발생 | `tests/test_reservations.py` (`test_concurrent_24_threads_book_single_seat`, `test_removing_machine_lock_allows_overbooking`) |
-| 03 | 예약 250건이 들어 있는 상태에서 `ax_reserve`(공통 `_reserve`·`_shortage` 경로) 50회 DB 실행 시간(`EXPLAIN ANALYZE`) 측정 및 지연 주입 대조군 | DB 실행 p95 <= 20 ms (25 ms 지연 복사본은 20 ms 초과 실패) | `tests/test_reservations.py` (`test_reserve_p95_under_20ms_with_250_live_reservations`) |
-| 04 | `web_*`, `op_*`, `ax_*`, `tcad_*` 정상·오류·멱등성·권한·마스킹 경로 | 명세의 모든 `result`와 `42501`·이름 마스킹이 일치 | `tests/test_reservations.py` |
-| 05 | 역할 간 교차 호출 및 11개 표 직접 조회 | 모두 `403`(`42501`), 접두사 계약 일치 | `tests/test_contract.py` |
-| 06 | PostgREST에 `ssc_tcad` JWT로 호출 | `403` | `deploy/verify.py`, `deploy/test.sh` |
-| 07 | `0002`까지만 적용된 옛 덤프에 `restore-check.sh`와 `restore.sh --replace` 실행 | `restore-check.sh` 종료 코드 0, `restore.sh --replace`는 `0003` 적용 뒤 권한 검사 통과 | `deploy/test.sh` |
+| 01 | 부원 여덟 명의 무작위 요청 1,500건. 시간이 흐르고 쓰는 사람이 바뀐다 | 모든 답이 느린 기준 구현과 같다. 요청마다 표의 행이 아래의 여섯 가지를 지킨다 | `test_1500_requests_get_the_answers_of_the_rules` |
+| 02 | 3시간 넘게 쓰지 않은 예약을 이어받는다. 한 번도 쓰지 않은 예약도 같다 | `asked`. 10분 뒤의 표본에서 앞 예약이 끝나고 새 예약이 시작한다 | `test_defect_1_an_idle_holder_kept_the_pc_for_three_weeks`, `test_defect_2_a_holder_who_never_came_could_not_be_replaced`, `test_the_one_before_is_told_and_has_ten_minutes` |
+| 03 | 그 10분 안에 앞사람이 다시 쓴다. 또는 늘리기만 한다 | 쓰면 `withdrawn`이고 앞 예약이 이어진다. 늘리기만 하면 이어받기가 그대로 간다 | `test_who_uses_tcad_again_keeps_the_reservation`, `test_extending_is_no_use` |
+| 04 | 이어받기가 열린 동안 다른 부원이 그 시간을 예약한다 | `short`. 앞 예약과 새 예약이 모두 쓰지 않는 양은 예약된다 | `test_nobody_else_gets_the_time_while_it_is_open`, `test_what_neither_of_the_two_needs_stays_free` |
+| 05 | 화면이 보여 준 예약마다 이어받기를 누른다 | `can_take_over`가 참인 것만 `asked`다 | `test_defect_4_the_page_offered_what_the_action_refused` |
+| 06 | 예약이 있는 부원이 비활성이 된다. 예약과 비활성이 같은 순간에 온다 | 남는 예약이 없다 | `test_defect_3_a_deactivated_member_kept_the_reservations`, `test_a_member_deactivated_at_the_same_moment_keeps_no_reservation` |
+| 07 | 24명이 같은 순간에 PC 전체를 예약한다. 다섯 번 되풀이한다 | 한 명만 `booked`이고 23명은 `short`다. 잠금을 뺀 복사본에서는 여럿이 `booked`다 | `test_one_of_24_who_reserve_at_once_gets_the_pc`, `test_without_the_lock_more_than_one_gets_the_pc` |
+| 08 | 묶음이 아닌 자리, 한도를 넘는 메모리, 말이 안 되는 시각, 겹치는 예약, 세 번째 시작 전 예약 | `out_of_range`, `bad_time`, `overlaps`, `too_many` | `test_only_a_bundle_can_be_reserved`, `test_times_that_make_no_sense`, `test_the_reservations_of_one_member_never_overlap`, `test_two_reservations_may_wait_and_the_running_one_does_not_count` |
+| 09 | 다른 부원과 운영자가 화면을 본다 | 이름과 계정은 본인과 운영자에게만 온다 | `test_names_are_for_the_member_and_for_operators`, `test_who_holds_a_seat_is_for_the_holder_and_for_operators` |
+| 10 | 운영자가 계산 끊기를 요청하고 PC가 답한다. 부원이 요청한다 | `asked`, 다음 `tcad_sync`에 요청이 온다. PC가 `stopped`로 답하면 사라진다. 부원은 거절된다 | `test_an_operator_asks_and_the_pc_answers`, `test_only_an_operator_may` |
+| 11 | 자리를 받지 못한 예약이 1시간을 넘긴다 | 기록 `waiting_for_calculation`이 예약마다 한 번 남는다 | `test_an_hour_of_waiting_for_a_calculation_is_told_once` |
+| 12 | 틀린 표본과 같은 표본 두 번 | `22023`이고 저장하지 않는다. 두 번째는 바꾸는 것이 없다 | `test_a_malformed_sample_is_refused`, `test_the_same_sample_twice_changes_nothing` |
+| 13 | 예약 250건이 있는 DB에서 함수를 50번씩 부른다 | DB 안의 실행 시간 p95가 `ax_reserve`와 `ax_take_over`는 20 ms 이하, `tcad_sync`는 50 ms 이하다 | `test_p95_with_250_reservations_is_under_20_ms`, `test_p95_with_250_reservations_is_under_50_ms` |
+| 14 | 역할이 자기 것이 아닌 함수를 부르거나 표를 읽는다. 설치한 PostgREST에 `ssc_tcad`의 토큰을 보낸다 | 모두 403이다 | `tests/test_contract.py`, `deploy/verify.py` |
+| 15 | `0002`까지만 적용한 DB의 덤프를 `restore.sh`로 복구한다. 이어서 실행기를 다시 돌린다 | 부원이 남고 새 표와 함수가 생긴다. 다시 돌린 뒤의 덤프는 똑같다. 함수 파일의 한 줄을 고치고 돌리면 덤프에서 그 줄만 다르다 | `deploy/test.sh` |
+
+01이 언제나 확인하는 여섯 가지.
+
+- 겹치는 예약의 합이 용량을 넘지 않는다.
+- 3시간 안에 쓴 예약은 남의 요청으로 끝나지 않는다.
+- 3시간 넘게 쓰지 않은 예약은 요청하고 10분 뒤의 `tcad_sync`에서 끝난다. 그사이에 쓰면 끝나지 않는다.
+- 이어받기가 `done`이면 요청한 부원의 예약이 시작했거나, 넣지 못한 이유가 기록에 있다.
+- 이어받기가 열린 동안 다른 부원의 예약과 연장은 잡아 둔 시간에 들어가지 못한다.
+- 한 부원의 예약은 한 번에 하나만 진행된다.
 
 ## rollout·rollback·관측
 
-- rollout: `python -m ssc_db.migrate --plan`으로 `0003_machine_reservations.sql`을 확인한 뒤 적용한다. 적용 전 수동 백업을 뜬다.
-- rollback: `0003`은 되돌리는 파일을 두지 않고, 필요 시 새 migration으로 고치거나 직전 덤프로 복구한다.
-- 관측: `ssc.schema_migrations`, `ssc.reservation_events`, `ssc.machine_state.sampled_at`.
+- rollout: [SPEC-0001](./0001-club-record-db.md)의 순서를 따른다. 적용 전에 백업을 뜬다.
+- rollback: 새 migration과 함수 파일로 고친다. 급하면 적용 전의 덤프로 복구한다.
+- 관측: `ssc.reservation_events`, `ssc.machine_samples`의 가장 새 `sampled_at`.

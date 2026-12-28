@@ -7,7 +7,7 @@
 ## 사용자 시나리오·범위·제외 범위
 
 - 부원이 Slack에서 가입하면 ax-server가 부원을 등록한다. 부원은 사이트에 Google 계정으로 로그인한다. 운영자는 사이트에서 부원의 역할과 활성 여부를 바꾼다.
-- 범위: 스키마 `ssc`, 역할 `ssc_web`과 `ssc_ax`, migration `0001_members.sql`이 만드는 함수 여덟 개.
+- 범위: 스키마 `ssc`, 역할 `ssc_web`과 `ssc_ax`, `functions/members.sql`의 함수 여덟 개.
 - 제외: 예약, 서버 측정값, 문서 사본, 파일 목록. 아래 구조 표에 자리만 있고 migration은 아직 없다. DB 서버의 설치와 백업도 이 문서의 범위가 아니다.
 
 ## 전제·미결정 사항
@@ -18,9 +18,10 @@
 
 ## API·데이터·권한 계약
 
-- 스키마는 `ssc` 하나다. 목록은 `migrations/NNNN_이름.sql` 하나다. 번호는 빈틈 없이 이어지고, 적용한 파일은 고치지 않는다.
+- 스키마는 `ssc` 하나다. 표, 역할, 처음 넣는 행은 `migrations/NNNN_이름.sql`에 있다. 번호는 빈틈 없이 이어지고, 적용한 파일은 고치지 않는다.
+- 함수와 실행 권한은 `functions/`에 있다. 실행기가 migration 뒤에 한 트랜잭션에서 매번 다시 넣는다.
 - 어떤 역할도 표 권한을 받지 않는다. 부원 자료가 든 표 세 개(`members`, `sessions`, `member_events`)에 RLS가 켜져 있고 정책은 없다. 실행기의 기록 표 `schema_migrations`에는 RLS가 없고, 권한을 주지 않는 것으로 막는다. 읽기와 쓰기는 `SECURITY DEFINER` 함수뿐이다.
-- 스키마 `ssc`의 함수는 `PUBLIC`에 실행 권한이 없다. migration을 적용하는 역할이 새로 만드는 함수도 처음에는 `PUBLIC`, `ssc_web`, `ssc_ax`가 부를 수 없다. 부를 역할에는 그 migration이 `grant execute`로 권한을 준다. 이 기본값은 그 역할이 이 DB의 어느 스키마에 만드는 함수에나 닿고, 나중에 설치하는 확장의 함수도 같다. 다른 역할이 만드는 함수에는 닿지 않는다.
+- 스키마 `ssc`의 함수는 `PUBLIC`에 실행 권한이 없다. migration을 적용하는 역할이 새로 만드는 함수도 처음에는 `PUBLIC`, `ssc_web`, `ssc_ax`가 부를 수 없다. 부를 역할에는 `functions/`의 파일이 `grant execute`로 권한을 준다. 이 기본값은 그 역할이 이 DB의 어느 스키마에 만드는 함수에나 닿고, 나중에 설치하는 확장의 함수도 같다. 다른 역할이 만드는 함수에는 닿지 않는다.
 - 함수 이름의 접두사가 부르는 쪽을 말한다: `web_`(사이트), `op_`(사이트의 운영자 화면), `ax_`(ax-server), `tcad_`(TCAD 에이전트, [SPEC-0002](0002-machine-reservations.md)).
 - 로그인 역할과 비밀번호는 Git 밖에서 만든다.
 - 세션 토큰은 DB에 SHA-256만 저장한다. 수명은 최대 30일이다.
@@ -30,13 +31,13 @@
 | 함수 | 역할 | 하는 일 |
 | --- | --- | --- |
 | `ax_register_member` | `ssc_ax` | 부원을 등록하거나 고친다. 결과는 `created`, `updated`, `unchanged` 등 |
-| `ax_set_active` | `ssc_ax` | 부원을 활성 또는 비활성으로 바꾼다 |
+| `ax_set_active` | `ssc_ax` | 부원을 활성 또는 비활성으로 바꾼다. 비활성이 되면 세션과 예약도 끝난다 |
 | `ax_members` | `ssc_ax` | 부원 목록 |
 | `web_login` | `ssc_web` | 등록된 이메일이면 세션을 만든다 |
 | `web_session` | `ssc_web` | 세션 토큰의 해시로 부원을 찾는다. 없거나 만료면 빈 결과 |
 | `web_logout` | `ssc_web` | 세션을 지운다 |
 | `op_members` | `ssc_web` | 운영자의 세션이면 부원 목록 |
-| `op_update_member` | `ssc_web` | 운영자의 세션이면 역할, 서버 계정, 활성 여부를 바꾼다 |
+| `op_update_member` | `ssc_web` | 운영자의 세션이면 역할, 서버 계정, 활성 여부를 바꾼다. 비활성이 되면 세션과 예약도 끝난다 |
 
 DB 구조. 굵은 묶음만 지금 migration이 있다.
 
@@ -57,7 +58,9 @@ DB 구조. 굵은 묶음만 지금 migration이 있다.
 - 등록과 로그인은 한 함수 호출이 한 트랜잭션이다. 같은 등록을 다시 보내면 `unchanged`가 온다.
 - 실행기 둘이 동시에 돌면 하나가 기다린다. 파일은 한 번만 적용된다.
 - migration 파일이 중간에 실패하면 그 파일의 변경과 기록이 모두 되돌아간다. 앞선 파일은 남는다.
-- migration 파일의 최상위에 `begin`, `commit`, `rollback`, `end`가 있으면 실행기는 어떤 파일도 적용하지 않고 멈춘다. 파일이 트랜잭션을 끝내면 위의 되돌리기가 깨지기 때문이다. `--plan`도 같은 오류를 낸다.
+- 함수 파일 하나가 실패하면 함수는 모두 예전 그대로 남는다.
+- `functions/`에 없는 함수가 스키마 `ssc`에 있으면 실행기가 그 이름을 말하고 멈춘다. 이때도 함수는 모두 예전 그대로다. 없앤 함수나 인자를 바꾼 함수의 옛 모양이 남았거나, 더 새 커밋의 함수라는 뜻이다. 옛 함수는 새 migration이 `drop function`으로 지운다.
+- migration이나 함수 파일의 최상위에 `begin`, `commit`, `rollback`, `end`가 있으면 실행기는 어떤 파일도 적용하지 않고 멈춘다. 파일이 트랜잭션을 끝내면 위의 되돌리기가 깨지기 때문이다. `--plan`도 같은 오류를 낸다.
 - 적용 기록에 있는 이름이 `migrations/`에 없으면 실행기가 멈춘다. 다른 목록으로 만든 DB라는 뜻이다.
 
 ## 수락 기준
@@ -90,5 +93,5 @@ DB 구조. 굵은 묶음만 지금 migration이 있다.
 ## rollout·rollback·관측
 
 - rollout: `python -m ssc_db.migrate --plan`으로 적용할 파일을 먼저 본다. 그 뒤 `--plan` 없이 적용한다.
-- rollback: 적용한 migration을 되돌리는 파일은 두지 않는다. 되돌릴 것은 다음 번호의 새 migration으로 쓴다. 적용 전에 덤프를 뜬다.
+- rollback: 적용한 migration을 되돌리는 파일은 두지 않는다. 되돌릴 것은 다음 번호의 새 migration으로 쓴다. 함수는 파일을 고쳐서 다시 적용한다. 적용 전에 덤프를 뜬다.
 - 관측: `ssc.schema_migrations`의 행이 적용된 파일과 시각이다.
