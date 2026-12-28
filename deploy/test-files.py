@@ -196,6 +196,23 @@ def check_the_addresses() -> None:                                              
     check("the file after all this", ask(good)[2], SLIDES)
 
 
+def check_a_lost_key() -> None:                                                             # 42
+    step("without a key no address opens a file")
+    key_map = verify.FILES_KEY_MAP
+    before = key_map.read_text()
+    key_map.write_text("# no key\n")
+    shell("nginx", "-s", "reload")
+    try:
+        time.sleep(1)
+        check("an address signed with nothing", status(address(SLIDES, key="")), 403)
+        check("verify.py", "has no key" in shell(sys.executable, str(DEPLOY / "verify.py"), expect=1), True)
+    finally:
+        key_map.write_text(before)
+        shell("nginx", "-s", "reload")
+        time.sleep(1)
+    check("with the key again", status(address(SLIDES)), 200)
+
+
 def signed_as_it_is(content: bytes, name: str) -> str:
     """The right signature for a name that the site forgot to encode."""
     path, expires = f"/files/{sha(content)}", int(time.time()) + 3600
@@ -391,6 +408,7 @@ def main() -> None:
         check_the_way_to_the_disk()
         check_the_timer()
         check_the_addresses()
+        check_a_lost_key()
         check_what_a_browser_does()
         check_the_limits()
         check_the_backup(key, certificate, plain)

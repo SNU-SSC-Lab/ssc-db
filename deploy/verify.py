@@ -60,7 +60,9 @@ def load_site_key() -> str:
 
 
 def load_files_key() -> str:
-    return re.search(r'^default "([0-9a-f]{64})";$', FILES_KEY_MAP.read_text(encoding="utf-8"), re.MULTILINE)[1]
+    if key := re.search(r'^default "([0-9a-f]{64})";$', FILES_KEY_MAP.read_text(encoding="utf-8"), re.MULTILINE):
+        return key[1]
+    raise SystemExit(f"{FILES_KEY_MAP} has no key; remove the file and run deploy/install.sh")
 
 
 def _raw_get(url: str, method: str = "GET") -> tuple[int, bytes]:

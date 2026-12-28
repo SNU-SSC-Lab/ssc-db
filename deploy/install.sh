@@ -264,7 +264,7 @@ install -d -m 2750 -o postgres -g nginx "$FILES"
 if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
   # Without this label nginx may not read under /srv. New files take the label of their folder.
   command -v semanage >/dev/null || dnf -q -y install policycoreutils-python-utils
-  semanage fcontext --list --locallist | grep -qF "$FILES(/.*)?" \
+  semanage fcontext --list --locallist | grep -F "$FILES(/.*)?" >/dev/null \
     || semanage fcontext --add --type httpd_sys_content_t "$FILES(/.*)?"
   restorecon -R "$FILES"
 fi

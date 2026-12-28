@@ -1,11 +1,12 @@
 # ssc-db
 
-SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 여섯 가지가 있다.
+SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 일곱 가지가 있다.
 
 - `migrations/`: PostgreSQL 스키마 `ssc`의 표, 역할, 처음 넣는 행을 만드는 SQL 파일 목록. 한 번씩만 적용한다
 - `functions/`: 함수와 실행 권한. 실행기가 돌 때마다 모두 다시 넣는다
 - `ssc_db/migrate.py`: 두 폴더를 DB에 적용하는 실행기
 - `ssc_db/contract.py`: 역할마다 부를 수 있는 함수의 목록
+- `ssc_db/file_link.py`: 활동 기록의 파일을 여는 주소에 서명하는 법. 사이트가 같은 서명을 만든다
 - `tests/`: 계약을 지키는 테스트
 - `deploy/`: DB 기계에 설치하는 스크립트
 
