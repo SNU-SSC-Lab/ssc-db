@@ -6,7 +6,9 @@
 # the same flags (keeps passwords and PostgreSQL PID unless listen/ssl changed).
 #   sudo bash /opt/ssc-db/deploy/set-pg-access.sh \
 #     --ax-listen-ip <ip> --ax-client-ip <ip> [--rotate-ax-password] [--ax-password-out <file>] \
-#     [--tcad-listen-ip <ip> --tcad-client-ip <ip> [--rotate-tcad-password] [--tcad-password-out <file>]]
+#     [--tcad-listen-ip <ip> --tcad-client-ip <ip> [--rotate-tcad-password] [--tcad-password-out <file>]] \
+#     [--control-listen-ip <ip>]... [--control-pc-ip <ip>] [--control-laptop-ip <ip>]
+# The PC reaches the internal address and the laptop the tailnet one, so --control-listen-ip repeats.
 set -euo pipefail
 umask 077
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -40,9 +42,20 @@ TCAD_LISTEN_IP=""
 TCAD_CLIENT_IP=""
 ROTATE_TCAD=0
 TCAD_PW_OUT=""
+control_listen_ips=()
+control_clients=()
+declare -A control_ips=()
+control_dir=/root/ssc-db-access
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --control-listen-ip) control_listen_ips+=("${2:?missing control listener}"); shift 2 ;;
+    --control-pc-ip|--control-laptop-ip)
+      machine=${1#--control-}; machine=${machine%-ip}
+      [[ -z ${control_ips[$machine]:-} ]] || die "duplicate control machine"
+      control_clients+=("$machine")
+      control_ips[$machine]=${2:?missing control client}
+      shift 2 ;;
     --ax-listen-ip) [ "$#" -ge 2 ] || die "missing value for $1"; AX_LISTEN_IP=$2; shift 2 ;;
     --ax-client-ip) [ "$#" -ge 2 ] || die "missing value for $1"; AX_CLIENT_IP=$2; shift 2 ;;
     --rotate-ax-password) ROTATE_AX=1; shift ;;
@@ -73,9 +86,15 @@ render_args=(
 )
 [ -z "$AX_LISTEN_IP" ] || render_args+=(--ax-listen-ip "$AX_LISTEN_IP" --ax-client-ip "$AX_CLIENT_IP")
 [ -z "$TCAD_LISTEN_IP" ] || render_args+=(--tcad-listen-ip "$TCAD_LISTEN_IP" --tcad-client-ip "$TCAD_CLIENT_IP")
+for ip in "${control_listen_ips[@]}"; do
+  render_args+=(--control-listen-ip "$ip")
+done
+for machine in "${control_clients[@]}"; do
+  render_args+=("--control-$machine-ip" "${control_ips[$machine]}")
+done
 "$PYTHON" "${render_args[@]}"
 
-unique_listen_ips=$(printf '%s\n' "$AX_LISTEN_IP" "$TCAD_LISTEN_IP" | awk 'NF && !seen[$0]++')
+unique_listen_ips=$(printf '%s\n' "$AX_LISTEN_IP" "$TCAD_LISTEN_IP" "${control_listen_ips[@]}" | awk 'NF && !seen[$0]++')
 # Catch typos up front by checking real interface addresses (works even when ip_nonlocal_bind = 1).
 # shellcheck disable=SC2086
 "$PYTHON" "$ROOT/deploy/entrance_lib.py" check-local-ips $unique_listen_ips \
@@ -94,6 +113,9 @@ preflight_login_role() { # preflight_login_role <login_role> <group_role> <rotat
 
 [ -z "$AX_LISTEN_IP" ] || preflight_login_role ssc_ax_app ssc_ax "$ROTATE_AX" "$AX_PW_OUT" --ax-password-out
 [ -z "$TCAD_LISTEN_IP" ] || preflight_login_role ssc_tcad_app ssc_tcad "$ROTATE_TCAD" "$TCAD_PW_OUT" --tcad-password-out
+for machine in "${control_clients[@]}"; do
+  preflight_login_role "ssc_control_$machine" ssc_control 0 "$control_dir/control-$machine" "--control-$machine-ip"
+done
 
 write_secret_file() { # write_secret_file <dest_path> <secret>
   local dest=$1 secret=$2 parent tmp_pw
@@ -125,6 +147,11 @@ ensure_login_role() { # ensure_login_role <login_role> <group_role> <rotate_flag
 
 [ -z "$AX_LISTEN_IP" ] || ensure_login_role ssc_ax_app ssc_ax "$ROTATE_AX" "$AX_PW_OUT"
 [ -z "$TCAD_LISTEN_IP" ] || ensure_login_role ssc_tcad_app ssc_tcad "$ROTATE_TCAD" "$TCAD_PW_OUT"
+for machine in "${control_clients[@]}"; do
+  # Without its file nobody has the password any more: a run was cut off, or somebody deleted it to get a new one.
+  rotate=0; [ -s "$control_dir/control-$machine" ] || rotate=1
+  ensure_login_role "ssc_control_$machine" ssc_control "$rotate" "$control_dir/control-$machine"
+done
 
 # Back up existing PostgreSQL and sysctl files so a failed restart/reload leaves the service healthy.
 mkdir -m 0700 "$work/prev"

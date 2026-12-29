@@ -1447,6 +1447,7 @@ fi
 # Configure role-scoped TLS 1.3 access for both ssc_ax_app and ssc_tcad_app.
 in_box bash "$SRC/deploy/set-pg-access.sh" \
   --ax-listen-ip "$address" --ax-client-ip "$client_ip" --ax-password-out /root/ax-app.pw \
+  --control-listen-ip "$address" --control-pc-ip "$client_ip" --control-laptop-ip 192.0.2.33 \
   --tcad-listen-ip "$address" --tcad-client-ip "$client_ip" --tcad-password-out /root/tcad-app.pw >/dev/null \
   || fail "set-pg-access.sh failed"
 [ "$(in_box stat -c '%a %U:%G' /root/ax-app.pw)" = "600 root:root" ] || fail "bad ax-app.pw perms"
@@ -1458,6 +1459,7 @@ tcad_pw=$(in_box cat /root/tcad-app.pw)
 pg_pid_before=$(in_box systemctl show -p MainPID --value postgresql)
 in_box bash "$SRC/deploy/set-pg-access.sh" \
   --ax-listen-ip "$address" --ax-client-ip "$client_ip" \
+  --control-listen-ip "$address" --control-pc-ip "$client_ip" --control-laptop-ip 192.0.2.33 \
   --tcad-listen-ip "$address" --tcad-client-ip "$client_ip" >/dev/null \
   || fail "idempotent second set-pg-access.sh failed"
 [ "$(in_box systemctl show -p MainPID --value postgresql)" = "$pg_pid_before" ] \
@@ -1467,6 +1469,7 @@ in_box bash "$SRC/deploy/set-pg-access.sh" \
 old_ax_pw=$ax_pw
 in_box bash "$SRC/deploy/set-pg-access.sh" \
   --ax-listen-ip "$address" --ax-client-ip "$client_ip" --rotate-ax-password --ax-password-out /root/ax-app.pw \
+  --control-listen-ip "$address" --control-pc-ip "$client_ip" --control-laptop-ip 192.0.2.33 \
   --tcad-listen-ip "$address" --tcad-client-ip "$client_ip" >/dev/null \
   || fail "set-pg-access.sh --rotate-ax-password failed"
 [ "$(in_box systemctl show -p MainPID --value postgresql)" = "$pg_pid_before" ] \
@@ -1478,6 +1481,34 @@ if docker exec -e PGPASSWORD="$old_ax_pw" "$CLIENT" psql -X -q -At -v ON_ERROR_S
   -c "select 1" >/dev/null 2>&1; then
   fail "old ssc_ax_app password still worked after --rotate-ax-password"
 fi
+
+# A lost password file gives that login a new password, and leaves the other one alone.
+lost=$(in_box sha256sum /root/ssc-db-access/control-pc) kept=$(in_box sha256sum /root/ssc-db-access/control-laptop)
+in_box rm /root/ssc-db-access/control-pc
+in_box bash "$SRC/deploy/set-pg-access.sh" \
+  --ax-listen-ip "$address" --ax-client-ip "$client_ip" \
+  --control-listen-ip "$address" --control-pc-ip "$client_ip" --control-laptop-ip 192.0.2.33 \
+  --tcad-listen-ip "$address" --tcad-client-ip "$client_ip" >/dev/null || fail "set-pg-access.sh without a control password file"
+[ "$(in_box sha256sum /root/ssc-db-access/control-pc)" != "$lost" ] || fail "the lost control password is the old one"
+[ "$(in_box sha256sum /root/ssc-db-access/control-laptop)" = "$kept" ] || fail "the other control password changed"
+
+# Read the disposable passwords over stdin. Each login can report only from its assigned host.
+for machine in pc laptop; do
+  path="/root/ssc-db-access/control-$machine"
+  [ "$(in_box stat -c '%a %U:%G' "$path")" = "600 root:root" ] || fail "control service file permissions"
+  in_box cat "$path" | docker exec -i "$CLIENT" bash -c '
+    set -euo pipefail
+    read -r PGPASSWORD
+    export PGPASSWORD
+    dsn="host=db-test.example.invalid hostaddr=$1 dbname=ssc user=ssc_control_$2 sslmode=verify-full sslrootcert=/tmp/ca.crt"
+    if [[ $2 == pc ]]; then
+      psql "$dsn" -XAtq -v ON_ERROR_STOP=1 -c "select ssc.control_sync(jsonb_build_object(\$\$programs\$\$,jsonb_build_array()))" >/dev/null
+      if psql "$dsn" -XAtq -c "select * from ssc.members" >/dev/null 2>&1; then exit 1; fi
+    else
+      if psql "$dsn" -XAtq -c "select 1" >/dev/null 2>&1; then exit 1; fi
+    fi
+  ' _ "$address" "$machine" || fail "control login isolation"
+done
 
 # Verify cross-container TLS 1.3 verify-full + hostaddr without DNS, role isolation, and negative cases.
 docker exec -i "$CLIENT" env PG_ADDR="$address" AX_PW="$ax_pw" TCAD_PW="$tcad_pw" python3 - <<'PY'
@@ -1785,8 +1816,15 @@ late_ip="${address%.*}.250"
 in_box ip addr add "${late_ip}/${box_prefix}" dev "$box_iface"
 in_box bash "$SRC/deploy/set-pg-access.sh" \
   --ax-listen-ip "$address" --ax-client-ip "$client_ip" \
+  --control-listen-ip "$address" --control-pc-ip 192.0.2.33 \
+  --control-listen-ip "$late_ip" --control-laptop-ip "$client_ip" \
   --tcad-listen-ip "$late_ip" --tcad-client-ip "$client_ip" >/dev/null \
   || fail "set-pg-access.sh with secondary listen IP failed"
+in_box cat /root/ssc-db-access/control-laptop | docker exec -i "$CLIENT" bash -c '
+  read -r PGPASSWORD; export PGPASSWORD
+  psql "host=db-test.example.invalid hostaddr=$1 dbname=ssc user=ssc_control_laptop sslmode=verify-full sslrootcert=/tmp/ca.crt" \
+    -XAtq -v ON_ERROR_STOP=1 -c "select 1"
+' _ "$late_ip" | grep -qx 1 || fail "the laptop's login failed on the second control address"
 if in_box test -e /etc/systemd/system/postgresql.service.d/ssc-network-wait.conf; then
   fail "set-pg-access.sh did not remove legacy ssc-network-wait.conf drop-in"
 fi
