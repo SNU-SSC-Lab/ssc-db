@@ -1806,8 +1806,15 @@ late_ip="${address%.*}.250"
 in_box ip addr add "${late_ip}/${box_prefix}" dev "$box_iface"
 in_box bash "$SRC/deploy/set-pg-access.sh" \
   --ax-listen-ip "$address" --ax-client-ip "$client_ip" \
+  --control-listen-ip "$address" --control-pc-ip 192.0.2.33 \
+  --control-listen-ip "$late_ip" --control-laptop-ip "$client_ip" \
   --tcad-listen-ip "$late_ip" --tcad-client-ip "$client_ip" >/dev/null \
   || fail "set-pg-access.sh with secondary listen IP failed"
+in_box cat /root/ssc-db-access/control-laptop | docker exec -i "$CLIENT" bash -c '
+  read -r PGPASSWORD; export PGPASSWORD
+  psql "host=db-test.example.invalid hostaddr=$1 dbname=ssc user=ssc_control_laptop sslmode=verify-full sslrootcert=/tmp/ca.crt" \
+    -XAtq -v ON_ERROR_STOP=1 -c "select 1"
+' _ "$late_ip" | grep -qx 1 || fail "the laptop's login failed on the second control address"
 if in_box test -e /etc/systemd/system/postgresql.service.d/ssc-network-wait.conf; then
   fail "set-pg-access.sh did not remove legacy ssc-network-wait.conf drop-in"
 fi

@@ -183,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     p_render.add_argument("--ax-client-ip", default=None)
     p_render.add_argument("--tcad-listen-ip", default=None)
     p_render.add_argument("--tcad-client-ip", default=None)
-    p_render.add_argument("--control-listen-ip")
+    p_render.add_argument("--control-listen-ip", action="append", default=[])
     p_render.add_argument("--control-pc-ip")
     p_render.add_argument("--control-laptop-ip")
     p_render.add_argument("--conf-out", required=True, type=Path)
@@ -209,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--tcad-listen-ip and --tcad-client-ip must be provided together")
             if bool(args.control_listen_ip) != bool(args.control_pc_ip or args.control_laptop_ip):
                 raise ValueError("control access requires a listener and at least one machine")
-            listen_ips = unique_listen_ips(args.ax_listen_ip, args.tcad_listen_ip, args.control_listen_ip)
+            listen_ips = unique_listen_ips(args.ax_listen_ip, args.tcad_listen_ip, *args.control_listen_ip)
             args.conf_out.write_text(render_pg_tls_conf(listen_ips=listen_ips), encoding="utf-8")
             args.hba_out.write_text(
                 render_pg_hba(ax_client_ip=args.ax_client_ip, tcad_client_ip=args.tcad_client_ip,

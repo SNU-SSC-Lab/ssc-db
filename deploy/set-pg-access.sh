@@ -6,7 +6,9 @@
 # the same flags (keeps passwords and PostgreSQL PID unless listen/ssl changed).
 #   sudo bash /opt/ssc-db/deploy/set-pg-access.sh \
 #     --ax-listen-ip <ip> --ax-client-ip <ip> [--rotate-ax-password] [--ax-password-out <file>] \
-#     [--tcad-listen-ip <ip> --tcad-client-ip <ip> [--rotate-tcad-password] [--tcad-password-out <file>]]
+#     [--tcad-listen-ip <ip> --tcad-client-ip <ip> [--rotate-tcad-password] [--tcad-password-out <file>]] \
+#     [--control-listen-ip <ip>]... [--control-pc-ip <ip>] [--control-laptop-ip <ip>]
+# The PC reaches the internal address and the laptop the tailnet one, so --control-listen-ip repeats.
 set -euo pipefail
 umask 077
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -40,14 +42,14 @@ TCAD_LISTEN_IP=""
 TCAD_CLIENT_IP=""
 ROTATE_TCAD=0
 TCAD_PW_OUT=""
-CONTROL_LISTEN_IP=""
+control_listen_ips=()
 control_clients=()
 declare -A control_ips=()
 control_dir=/root/ssc-db-access
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --control-listen-ip) CONTROL_LISTEN_IP=${2:?missing control listener}; shift 2 ;;
+    --control-listen-ip) control_listen_ips+=("${2:?missing control listener}"); shift 2 ;;
     --control-pc-ip|--control-laptop-ip)
       machine=${1#--control-}; machine=${machine%-ip}
       [[ -z ${control_ips[$machine]:-} ]] || die "duplicate control machine"
@@ -84,13 +86,15 @@ render_args=(
 )
 [ -z "$AX_LISTEN_IP" ] || render_args+=(--ax-listen-ip "$AX_LISTEN_IP" --ax-client-ip "$AX_CLIENT_IP")
 [ -z "$TCAD_LISTEN_IP" ] || render_args+=(--tcad-listen-ip "$TCAD_LISTEN_IP" --tcad-client-ip "$TCAD_CLIENT_IP")
-[ -z "$CONTROL_LISTEN_IP" ] || render_args+=(--control-listen-ip "$CONTROL_LISTEN_IP")
+for ip in "${control_listen_ips[@]}"; do
+  render_args+=(--control-listen-ip "$ip")
+done
 for machine in "${control_clients[@]}"; do
   render_args+=("--control-$machine-ip" "${control_ips[$machine]}")
 done
 "$PYTHON" "${render_args[@]}"
 
-unique_listen_ips=$(printf '%s\n' "$AX_LISTEN_IP" "$TCAD_LISTEN_IP" "$CONTROL_LISTEN_IP" | awk 'NF && !seen[$0]++')
+unique_listen_ips=$(printf '%s\n' "$AX_LISTEN_IP" "$TCAD_LISTEN_IP" "${control_listen_ips[@]}" | awk 'NF && !seen[$0]++')
 # Catch typos up front by checking real interface addresses (works even when ip_nonlocal_bind = 1).
 # shellcheck disable=SC2086
 "$PYTHON" "$ROOT/deploy/entrance_lib.py" check-local-ips $unique_listen_ips \

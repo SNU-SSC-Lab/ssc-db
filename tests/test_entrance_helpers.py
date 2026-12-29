@@ -97,6 +97,18 @@ class PgAccessRenderingTest(unittest.TestCase):
             self.assertIn("ssc_control_pc", (root / "h").read_text())
             self.assertNotIn("ssc_control_laptop", (root / "h").read_text())
 
+    def test_control_machines_can_arrive_on_two_addresses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(entrance_lib.main([
+                "render-pg-access", "--conf-out", str(root / "c"), "--hba-out", str(root / "h"),
+                "--sysctl-out", str(root / "s"),
+                "--control-listen-ip", "192.0.2.10", "--control-pc-ip", "192.0.2.11",
+                "--control-listen-ip", "198.51.100.10", "--control-laptop-ip", "198.51.100.11",
+                "--control-listen-ip", "192.0.2.10",
+            ]), 0)
+            self.assertIn("listen_addresses = '127.0.0.1,192.0.2.10,198.51.100.10'", (root / "c").read_text())
+
     def test_ax_only_hba_and_tls_conf_reject_all_other_tcp(self):
         conf = entrance_lib.render_pg_tls_conf(listen_ips=["192.0.2.10"])
         self.assertIn("listen_addresses = '127.0.0.1,192.0.2.10'", conf)

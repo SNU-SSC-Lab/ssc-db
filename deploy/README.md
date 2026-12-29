@@ -246,11 +246,10 @@ systemd가 도는 컨테이너에서 설치, 두 번째 실행, `selftest.sh`, �
 `set-pg-access.sh`를 실행할 때마다 **유지할 모든 호출자**를 함께 지정한다. 생략한 호출자의 TCP 접속 규칙은 사라진다. 기존 인자에 다음을 덧붙인다.
 
 ```sh
---control-listen-ip <DB_LISTEN_IP> \
---control-pc-ip <PC_IP> \
---control-laptop-ip <LAPTOP_IP>
+--control-listen-ip <DB_INTERNAL_IP> --control-pc-ip <PC_IP> \
+--control-listen-ip <DB_TAILNET_IP> --control-laptop-ip <LAPTOP_TAILNET_IP>
 ```
 
-PC와 노트북 중 한 곳만 연결할 때는 해당 기계만 지정한다. 두 기계의 주소는 서로 달라야 한다. 다른 호출자와 같은 수신 주소는 한 번만 등록된다. 로그인은 각각 `ssc_control_pc`와 `ssc_control_laptop`이며 지정한 단일 주소에서만 TLS로 접속할 수 있다. 최초 실행에서만 로그인별 값을 DB 기계의 `/root/ssc-db-access/control-pc`와 `/root/ssc-db-access/control-laptop`에 0600으로 기록한다. 값은 화면이나 명령줄에 출력하지 않는다. 클라이언트는 인증서 이름을 host로, 실제 주소를 hostaddr로 지정하고 verify-full을 사용한다.
+PC는 가상머신과 PC 사이의 망으로, 노트북은 tailnet으로 들어온다. 그래서 `--control-listen-ip`는 여러 번 쓸 수 있다. PC와 노트북 중 한 곳만 연결할 때는 해당 기계만 지정한다. 두 기계의 주소는 서로 달라야 한다. 다른 호출자와 같은 수신 주소는 한 번만 등록된다. 로그인은 각각 `ssc_control_pc`와 `ssc_control_laptop`이며 지정한 단일 주소에서만 TLS로 접속할 수 있다. 최초 실행에서만 로그인별 값을 DB 기계의 `/root/ssc-db-access/control-pc`와 `/root/ssc-db-access/control-laptop`에 0600으로 기록한다. 값은 화면이나 명령줄에 출력하지 않는다. 클라이언트는 인증서 이름을 host로, 실제 주소를 hostaddr로 지정하고 verify-full을 사용한다.
 
 DB 기계의 로컬 로그인 `ssc_control_db`는 TCP 허용 목록에 넣지 않는다. DB 관리자가 같은 이름의 전용 OS 계정과 LOGIN INHERIT 역할을 준비하고 `ssc_control` 멤버로 등록하면 기존 로컬 peer 규칙으로 접속한다. 각 기계에서 `session_user`와 해당 기계의 최근 보고 시각을 확인한다. 되돌릴 때는 다른 호출자의 기존 인자를 유지하고 컨트롤 인자만 뺀 뒤 다시 실행한다. 기존 로그인과 파일은 자동 삭제하지 않는다.
