@@ -265,6 +265,30 @@ class CockpitTest(unittest.TestCase):
         self.assertEqual(feed_back["incidents"][0]["id"], silent_inc["id"])
         self.assertIsNotNone(feed_back["incidents"][0]["resolved_at"])
 
+    def test_a_silence_that_nobody_saw_is_history(self):  # 04
+        def seen(machine, minutes):
+            with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+                conn.execute("update ssc.cockpit_machines set seen_at = now() - make_interval(mins => %s) where id = %s", (minutes, machine))
+
+        def faults():
+            with psycopg.connect(self.stack.owner_url) as conn:
+                return conn.execute("select machine_id, kind, resolved_at is not null,"
+                                    " round(extract(epoch from coalesce(resolved_at, now()) - opened_at) / 60)::int"
+                                    " from ssc.incidents order by id").fetchall()
+
+        for login in ("ssc_control_laptop", "ssc_control_pc"):
+            self.sync_as(login, {"programs": []})
+        # The machine comes back by itself, and nobody asked in between.
+        seen("laptop", 10)
+        self.sync_as("ssc_control_laptop", {"programs": []})
+        self.assertEqual(faults(), [("laptop", "machine_silent", True, 7)])
+        # The report of another machine is enough to write it down.
+        seen("laptop", 5)
+        self.sync_as("ssc_control_pc", {"programs": []})
+        self.assertEqual(faults()[1:], [("laptop", "machine_silent", False, 2)])
+        self.sync_as("ssc_control_pc", {"programs": []})
+        self.assertEqual(len(faults()), 2)
+
     def test_op_cockpit_allows_only_superadmin(self):  # 05
         superadmin = self.member(1, role="superadmin")
         admin = self.member(2, role="admin")
