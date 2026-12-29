@@ -46,6 +46,18 @@ as $$
   select r.status = 'reserved' and r.starts_on < ssc._today() and ssc._equipment_pickup_until(r) < ssc._today()
 $$;
 
+-- Why a member who has not picked the board up cannot do it today: 'expired' | 'too_early' | 'previous_not_returned' |
+-- 'has_overdue', or null.
+create or replace function ssc._equipment_pickup_refusal(r ssc.equipment_reservations)
+returns text
+language sql stable
+as $$
+  select case when r.status <> 'reserved' or ssc._equipment_is_missed(r) then 'expired'
+              when r.starts_on > ssc._today() then 'too_early'
+              when (ssc._equipment_holder(r.item_id)).id is not null then 'previous_not_returned'
+              when ssc._equipment_member_refusal(r.member_id) = 'has_overdue' then 'has_overdue' end
+$$;
+
 -- The reservations that take their board. One that nobody picked up in time does not, also before a writer closes it.
 create or replace function ssc._equipment_live()
 returns setof ssc.equipment_reservations
@@ -80,18 +92,6 @@ as $$
   select case when bool_or(status = 'picked_up' and ends_on < ssc._today()) then 'has_overdue'
               when count(*) > 0 then 'limit_reached' end
     from ssc._equipment_live() where member_id = p_member_id
-$$;
-
--- Why a member who has not picked the board up cannot do it today: 'expired' | 'too_early' | 'previous_not_returned' |
--- 'has_overdue', or null.
-create or replace function ssc._equipment_pickup_refusal(r ssc.equipment_reservations)
-returns text
-language sql stable
-as $$
-  select case when r.status <> 'reserved' or ssc._equipment_is_missed(r) then 'expired'
-              when r.starts_on > ssc._today() then 'too_early'
-              when (ssc._equipment_holder(r.item_id)).id is not null then 'previous_not_returned'
-              when ssc._equipment_member_refusal(r.member_id) = 'has_overdue' then 'has_overdue' end
 $$;
 
 -- ---------------------------------------------------------------- locking, and closing what is past
@@ -458,7 +458,7 @@ begin
   return ssc._answer('updated');
 end $$;
 
--- Gives a member a board beside the one of their own. Every other rule of a reservation holds.
+-- Gives a member a board beside the one of their own. Every rule of a reservation holds but the 7 days.
 create or replace function ssc.op_equipment_reserve(p_token_hash bytea, p_id uuid, p_member_id bigint, p_item bigint,
                                                     p_starts_on date, p_ends_on date, p_reason text)
 returns jsonb

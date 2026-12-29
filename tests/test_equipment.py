@@ -676,6 +676,15 @@ class NoticesTest(EquipmentTest):
         self.go_to(6, "09:00")
         self.assertEqual(self.daily(), [])
 
+    def test_a_late_member_who_waits_for_a_late_board_hears_of_it(self):                        # 25
+        second = str(uuid.uuid4())
+        self.borrow(1, "8", 0, 3)
+        self.borrow(2, "9", 0, 3)
+        self.assertEqual(self.assign(2, "8", 4, 8, reservation=second), "booked")
+        self.go_to(4)
+        self.assertEqual(self.pickup(2, second), "previous_not_returned")
+        self.assertIn(("previous_overdue", "Member 2", day(4)), self.daily())
+
     def test_a_day_that_the_control_missed_is_not_told_later(self):                             # 25
         self.borrow(1, "8", 0, 3)
         self.go_to(6, "10:00")

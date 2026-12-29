@@ -7,7 +7,7 @@
 ## 사용자 시나리오·범위·제외 범위
 
 - ax-server가 매일 밤 Notion과 고른 Slack 채널을 읽어 새것과 바뀐 것을 DB에 보낸다. 지난 대화와 문서는 admin이 한 번에 넣는다. 부원은 사이트에서 훑거나 자기 AI에게 물어 찾는다. owner 이상은 사본을 내리고, 팀의 대회가 끝난 날을 정한다.
-- 범위: 표 열 개(`migrations/0006_records.sql`)와 함수 열한 개. 읽는 함수는 `functions/records.sql`, 출처를 열고 닫는 함수는 `functions/record_sources.sql`, 기록 하나를 저장하는 함수는 `functions/record_copies.sql`, owner의 함수는 `functions/record_changes.sql`에 있다. 파일을 디스크에 놓고 지우고 암호문을 만드는 `deploy/files.py`와, 서명한 주소로 파일을 주는 nginx도 이 문서의 범위다.
+- 범위: 표 열 개(`migrations/0006_records.sql`)와 함수 열두 개. 읽는 함수는 `functions/records.sql`, 출처를 열고 닫는 함수는 `functions/record_sources.sql`, 기록 하나를 저장하는 함수는 `functions/record_copies.sql`, owner의 함수는 `functions/record_changes.sql`에 있다. 파일을 디스크에 놓고 지우고 암호문을 만드는 `deploy/files.py`와, 서명한 주소로 파일을 주는 nginx도 이 문서의 범위다.
 - 제외: 암호문을 다른 기계로 가져가는 스크립트, Notion과 Slack을 읽는 프로그램, 사이트의 화면.
 
 | 말 | 뜻 |

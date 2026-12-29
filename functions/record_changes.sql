@@ -210,11 +210,11 @@ language plpgsql stable security definer set search_path = ssc, pg_temp set Time
 as $$
 begin
   perform ssc._require_owner(ssc._session_member(p_token_hash));
-  if not exists (select from ssc.teams where name = p_team) then
-    return ssc._answer('not_found');
-  end if;
   if p_day > ssc._today() then
     return ssc._answer('in_future');
+  end if;
+  if not exists (select from ssc.teams where name = p_team) then
+    return ssc._answer('not_found');
   end if;
   return ssc._answer('ok', jsonb_build_object('days', (select count(*) from ssc._days_after(p_team, p_day))));
 end $$;
