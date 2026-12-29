@@ -159,6 +159,7 @@
 | `web_record` | `(p_token_hash bytea, p_record bigint)` | `ok`(`id`, `kind`, `title`, `happened_on`, `generation`, `division`, `fields`, `body`, `files`, `related`, `url`, `gone`, `copied_at`), `not_found` |
 | `op_withdraw` | `(p_token_hash bytea, p_record bigint, p_sha256 text, p_line text, p_reason text)` | `withdrawn`, `already`, `reason_required`, `not_found` |
 | `op_end_team` | `(p_token_hash bytea, p_team text, p_ended_on date)` | `updated`(`removed`는 지운 하루치의 수), `unchanged`, `in_future`, `not_found` |
+| `op_days_after` | `(p_token_hash bytea, p_team text, p_day date)` | `ok`(`days`), `in_future`, `not_found` |
 
 - **`ax_open_source`.** `p_source`는 `{"name", "kind", "title", "generation", "team": {"name", "ended_on"}}`이다. `kind`는 `notion`, `slack`, `import`다. `generation`과 `team`은 비어도 된다. `import`는 admin 이상의 서버 계정이 필요하다. `ended_on`은 `import`만 보낼 수 있고, 팀이 처음 생길 때만 쓰인다. `ok`의 `records`는 `source_id`, `edited_at`, `copied_at`, `complete`, `files`(`key`, `sha256`)다. `complete`가 거짓이면 아직 오지 않은 파일이나 `unreadable`인 파일이 있으므로 다시 읽는다. `withdrawn`은 내린 기록의 `source_id`이고 읽지 않아도 된다. 출처의 이름은 바꿀 수 없다. 같은 채널을 다른 이름으로 열면 한 팀의 두 번째 채널이라서 `bad_request`다.
 - **`ax_save_record`.** `p_participants`는 `{"<출처와 사람을 해시한 64자>": 번호}`다. 이미 아는 짝을 다시 보내도 된다. 번호가 이미 다른 사람의 것이거나 그 사람의 번호가 다르면 `bad_request`다. 거절된 기록과 함께 온 번호는 저장되지 않는다. `wanted`는 아직 오지 않은 파일과 줄인 사진의 해시다.
@@ -169,6 +170,7 @@
 - **`web_record`의 `files`.** `name`, `caption`, `problem`, `sha256`, `bytes`, `media_type`, `can_open`이다. 사진이면 `sha256`, `bytes`, `media_type`이 줄인 사진의 것이다. 줄인 사진이 없는 그림은 원본의 해시가 나오지만 `can_open`이 거짓이다. 내릴 때 쓰라고 준다. 한 번 그림으로 온 파일은 나중에 다른 `media_type`으로 와도 그림이다. `can_open`이 참일 때만 [주소](#서명한-주소)를 만든다. `gone`이면 원본이 없다는 뜻이고 `url`이 빈다.
 - **`op_withdraw`.** 다섯 인자를 모두 보낸다. `p_sha256`은 `web_record`가 준 해시, `p_line`은 본문의 한 줄이다. 둘 다 비우면 기록 전체를 내린다. 둘 다 있거나 `p_line`이 빈칸뿐이면 `22023`이다. 되돌리는 함수는 없다.
 - **`op_end_team`.** 날짜를 비우면 다시 닫는다. 지운 하루치 가운데 Slack이 더는 보여 주지 않는 날은 다시 복사되지 않는다.
+- **`op_days_after`.** 그 날을 마지막 날로 정하면 지워질 하루치의 수다. 사이트가 누르기 전에 보여 준다. 아무것도 바꾸지 않는다.
 
 ## 수락 기준
 
@@ -186,7 +188,7 @@
 | 08 | 같은 말이 든 기록이 13건이고 본문이 3만 자다 | 새것부터 10건, 앞뒤 300자, 본문 2만 자와 `cut`이 온다 |
 | 09 | 기록, 줄, 파일, 사진을 내리고 원본을 다시 저장한다 | 다시 나오지 않는다. 같은 파일은 다른 기록에서도 사라진다. 같은 사진은 모양이 다른 사본도 함께 사라진다. 기록을 내리면 그 파일은 다른 페이지로 와도 받지 않는다. 다른 기록이 보여 주던 것은 남는다 |
 | 10 | 이유 없이, 없는 줄과 파일을, 부원이 내린다 | `reason_required`, `not_found`, `42501`이다. 내린 것마다 누가 왜 내렸는지 남는다 |
-| 11 | 지난 날을 끝난 날로 넣는다. 끝난 팀에 출처를 묶는다 | 그 뒤의 하루치가 없어지고 저장하면 `after_end`다. 문서는 남는다 |
+| 11 | 지난 날을 끝난 날로 넣는다. 끝난 팀에 출처를 묶는다 | 그 뒤의 하루치가 없어지고 저장하면 `after_end`다. 문서는 남는다. `op_days_after`가 미리 말한 수와 같다 |
 | 12 | 앞날, 없는 팀, 같은 날로 끝낸다. 부원이 끝낸다 | `in_future`, `not_found`, `unchanged`, `42501`이다 |
 | 13 | 같은 기록을 두 번 저장한다. 한 칸씩 바꿔 저장한다 | 두 번째는 `unchanged`이고 행 수가 같다. 바꾸면 `updated`다 |
 | 14 | Notion 페이지가 다른 Notion 출처로 옮겨 간다. 묶음이 같은 ID를 보낸다 | 같은 기록의 출처만 바뀐다. 묶음은 `bad_request`다 |

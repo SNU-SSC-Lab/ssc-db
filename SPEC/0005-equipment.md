@@ -17,10 +17,10 @@
 
 1. **활성 부원이면 누구나 예약한다.** PC 계정은 필요 없다.
 2. **한 번에 7일까지, 오늘부터 28일 안에 시작한다.** 받는 날과 끝나는 날을 모두 센다. 월요일에 받으면 일요일까지다. 한 보드의 두 예약은 같은 날을 나누지 않는다.
-3. **한 사람이 한 대다.** 기다리는 예약과 가지고 있는 보드를 함께 센다. owner 이상이 이유를 적으면 한 대 넘게 배정한다. 배정에서도 7일, 28일, 겹침, 보드의 상태, 늦은 부원은 똑같이 본다.
+3. **한 사람이 한 대다.** 기다리는 예약과 가지고 있는 보드를 함께 센다. owner 이상이 이유를 적으면 한 대 넘게 배정한다. 배정은 한 번에 182일까지 할 수 있다. 28일, 겹침, 보드의 상태, 늦은 부원은 똑같이 본다.
 4. **받는 기한은 시작한 날의 다음 날까지다.** 지나면 예약이 풀리고 `no_show`가 된다. 예약의 마지막 날보다 늦어지지는 않는다.
 5. **앞사람이 늦으면 다음 사람은 기다린다.** 받는 기한은 앞사람이 돌려준 날의 다음 날까지로 늘어난다. 예약의 마지막 날까지 돌아오지 않으면 `cancelled`가 되고 이유가 남는다. 이때는 `no_show`가 아니다.
-6. **늦은 부원은 새로 예약하거나 늘릴 수 없다.** 그 보드도 돌아올 때까지 아무도 새로 예약할 수 없다.
+6. **늦은 부원은 새로 예약하거나, 늘리거나, 다른 보드를 받을 수 없다.** 받는 기한은 그동안에도 지나간다. 그 보드도 돌아올 때까지 아무도 새로 예약할 수 없다.
 7. **늘리기는 끝나기 하루 전부터 끝나는 날까지, 지금의 끝에서 7일까지다.** 그 사이에 다른 예약이 있으면 안 된다. 횟수는 세지 않는다.
 8. **보드가 고장, 분실, 회수가 되면 기다리는 예약이 모두 취소된다.** 부원이 쓸 수 없다고 돌려주면 보드가 `broken`이 되고, 부원이 적은 글이 보드의 메모가 된다. 누가 가지고 있는 보드의 상태는 바꾸지 않는다.
 9. **부원이 비활성이 되면 기다리는 예약이 취소된다.** 가지고 있는 보드의 예약은 남고 `inactive_holder`가 남는다. PC 계정만 잃으면 아무것도 바뀌지 않는다.
@@ -31,7 +31,7 @@
 
 | 숫자 | 있는 곳 |
 | --- | --- |
-| 28일 안에 시작, 한 번에 7일 | 함수 `_equipment_reserve` |
+| 28일 안에 시작, 한 번에 7일, 배정은 182일 | 함수 `_equipment_reserve` |
 | 늘리는 7일, 끝나기 하루 전 | 함수 `web_equipment_extend` |
 | 받는 기한 | 함수 `_equipment_pickup_until` |
 | 하루 알림을 만드는 09:00 | 함수 `ax_equipment_events` |
@@ -59,7 +59,7 @@
 | `web_equipment` | 부원 | `p_from date`, `p_to date` | `ok`(`today`, `refusal`, `my_reservations`, `items`) |
 | `web_equipment_reserve` | 부원 | `p_id uuid`, `p_item`, `p_starts_on date`, `p_ends_on date` | `booked`, `unchanged`, `id_conflict`, `not_found`, `out_of_range`, `has_overdue`, `limit_reached`, `unavailable`, `item_overdue`, `overlap` |
 | `web_equipment_cancel` | 본인 | `p_id` | `cancelled`, `unchanged`, `already_picked_up`, `not_found` |
-| `web_equipment_pickup` | 본인 | `p_id` | `picked_up`, `unchanged`, `too_early`, `expired`, `previous_not_returned`, `not_found` |
+| `web_equipment_pickup` | 본인 | `p_id` | `picked_up`, `unchanged`, `too_early`, `expired`, `previous_not_returned`, `has_overdue`, `not_found` |
 | `web_equipment_return` | 본인 | `p_id`, `p_has_cable boolean`, `p_usable boolean`, `p_note` | `returned`, `unchanged`, `not_picked_up`, `note_required`, `not_found` |
 | `web_equipment_extend` | 본인 | `p_id`, `p_ends_on date` | `extended`, `unchanged`, `not_picked_up`, `too_early`, `has_overdue`, `overlap`, `out_of_range`, `not_found` |
 | `op_equipment_update_item` | owner 이상 | `p_item`, `p_condition`, `p_has_cable`, `p_note`, `p_asset_code`, `p_updated_at` | `updated`, `unchanged`, `changed`, `has_active_loan`, `not_found` |
@@ -70,7 +70,7 @@
 
 - **`web_equipment`.** 보드 하나는 `id`, `model`, `case_label`, `has_cable`, `condition`, `refusal`, `note`, `asset_code`, `updated_at`, `reservations`다. `note`, `asset_code`, `updated_at`은 owner 이상에게만 온다. `reservations`는 기간 안에서 보드를 쓰는 예약이다. 돌려주지 않은 보드의 예약은 오늘까지 쓰는 것으로 본다. 예약 하나는 `starts_on`, `ends_on`, `mine`, `id`, `status`, `name`이다. 남의 예약이면 뒤의 셋이 `null`이고, owner 이상에게는 모두 온다. 기간이 비었거나 거꾸로면 `22023`이다.
 - **`refusal`.** 두 곳에 있다. 답의 맨 위에 있는 것은 이 부원이 지금 어느 보드도 예약할 수 없는 이유다(`has_overdue`, `limit_reached`). 보드 안에 있는 것은 그 보드를 지금 아무도 예약할 수 없는 이유다(`unavailable`, `item_overdue`). 예약할 때와 같은 함수의 답이고, 막는 것이 없으면 `null`이다.
-- **`my_reservations`.** 끝나지 않은 내 예약이다. `id`, `item_id`, `starts_on`, `ends_on`, `status`, `pickup_until`, `pickup_refusal`, `locker`다. `pickup_until`은 받는 기한이다. `pickup_refusal`은 지금 받을 수 없는 이유이고 `too_early`나 `previous_not_returned`다. `locker`는 `location`과 `passcode`이거나 `null`이다.
+- **`my_reservations`.** 끝나지 않은 내 예약이다. `id`, `item_id`, `starts_on`, `ends_on`, `status`, `pickup_until`, `pickup_refusal`, `locker`다. `pickup_until`은 받는 기한이다. `pickup_refusal`은 지금 받을 수 없는 이유이고 `too_early`, `previous_not_returned`, `has_overdue` 가운데 하나다. `locker`는 `location`과 `passcode`이거나 `null`이다.
 - **`web_equipment_reserve`.** ID는 브라우저가 만든다. 비면 `22023`이다. 같은 내용을 다시 보내면 `unchanged`다. 다른 내용이거나 이미 끝난 예약의 ID면 `id_conflict`다.
 - **`web_equipment_cancel`, `web_equipment_pickup`.** 이미 취소되거나 풀린 예약은 앞의 것이 `unchanged`, 뒤의 것이 `expired`다. 돌려준 뒤에 온 "받았음"은 `unchanged`다.
 - **`web_equipment_return`.** 두 물음의 답이 비면 `22023`이다. 쓸 수 없는데 글이 비면 `note_required`다.
@@ -123,14 +123,14 @@
 | 10 | 받지 않은 예약의 기한이 지난다. ax-server는 부르지 않는다 | 다른 부원이 그 보드를 예약한다. 앞 예약은 `no_show`다 |
 | 11 | 앞사람이 늦게 돌려준다 | 다음 사람의 예약이 살아 있고 돌려준 날의 다음 날까지 받는다. 자기 예약의 마지막 날을 넘지는 않는다 |
 | 12 | 다음 사람의 마지막 날까지 돌아오지 않는다 | `cancelled`이고 `previous_not_returned`가 남는다. `no_show`는 없다 |
-| 13 | 늦은 부원이 예약하고 늘린다. 다른 부원이 늦은 보드를 예약한다 | `has_overdue`, `item_overdue`. 돌려주면 둘 다 된다 |
+| 13 | 늦은 부원이 예약하고, 늘리고, 배정받은 다른 보드를 받는다. 다른 부원이 늦은 보드를 예약한다 | `has_overdue`, `item_overdue`. 늦은 동안 사물함도 보이지 않는다. 돌려주면 모두 된다 |
 | 14 | 일찍 돌려준다. 두 번 돌려준다. 받지 않은 것을 돌려준다. 물음에 답하지 않는다 | 그날부터 비고, `unchanged`, `not_picked_up`, `22023`이다 |
 | 15 | 케이블 없이 돌려준다. 그 보드를 다시 케이블 없이 돌려준다 | `cable_missing`은 처음 한 번이다 |
 | 16 | 쓸 수 없다고 돌려준다 | 글이 없으면 `note_required`. 있으면 보드가 `broken`이 되고 기다리던 예약이 모두 취소된다 |
 | 17 | 끝나기 이틀 전, 하루 전, 끝나는 날에 늘린다. 하루에 두 번 늘린다 | `too_early` 뒤로는 된다. 7일은 되고 8일은 `out_of_range`다. 같은 줄이 이어진다 |
 | 18 | 다음 예약이 있는 날로, 받지 않은 채, 늦은 뒤에 늘린다 | `overlap`, `not_picked_up`, `has_overdue` |
 | 19 | 여섯 부원이 열흘 동안 날마다 화면을 본다. 그사이에 받고, 늘리고, 돌려주고, 취소한다 | 사물함의 값은 본인이 받을 수 있는 날부터 돌려줄 때까지만 온다. 앞사람이 가지고 있으면 오지 않는다 |
-| 20 | owner가 이유를 적어 두 번째, 세 번째 보드를 배정한다 | `booked`. 이유가 없으면 `reason_required`다. 겹침, 상태, 7일, 28일, 늦은 부원은 막힌다 |
+| 20 | owner가 이유를 적어 두 번째, 세 번째 보드와 182일짜리를 배정한다 | `booked`. 이유가 없으면 `reason_required`다. 겹침, 상태, 183일, 28일, 늦은 부원은 막힌다 |
 | 21 | owner가 보드를 고장, 분실, 회수로 바꾼다. 누가 가지고 있을 때도 바꾼다 | 기다리던 예약이 취소되고 이유가 남는다. 가지고 있으면 `has_active_loan`이고 다른 칸은 고칠 수 있다 |
 | 22 | owner가 취소, 대신 돌려받기, 분실을 한다. 맞지 않는 상태에도 한다 | `resolved`, 다시 하면 `unchanged`, 맞지 않으면 `not_allowed`다 |
 | 23 | admin이 사물함의 값을 바꾼다. 빈 값과 너무 긴 값도 넣는다 | 본인의 화면이 바로 바뀐다. 틀린 값은 `bad_request`이고 그대로다. 기록에 값이 없다 |

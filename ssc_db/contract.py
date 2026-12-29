@@ -12,7 +12,7 @@ CONTRACT = {
         "web_equipment", "web_equipment_reserve", "web_equipment_cancel", "web_equipment_pickup",
         "web_equipment_return", "web_equipment_extend",
         "op_members", "op_update_member", "op_cancel", "op_set_open", "op_set_resource", "op_stop_calculation",
-        "op_withdraw", "op_end_team",
+        "op_withdraw", "op_end_team", "op_days_after",
         "op_equipment_update_item", "op_equipment_reserve", "op_equipment_resolve", "op_equipment_set_locker"},
     "ssc_ax": {
         "ax_register_member", "ax_set_active", "ax_members",

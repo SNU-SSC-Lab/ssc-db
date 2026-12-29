@@ -158,14 +158,23 @@ as $$
   select p_kind = 'chat' and exists (select from ssc.teams where name = p_team and ended_on < p_date)
 $$;
 
+-- What a team wrote in its chat after a day. It leaves when that day becomes the last one.
+create or replace function ssc._days_after(p_team text, p_day date)
+returns setof bigint
+language sql stable
+as $$
+  select r.id from ssc.records r join ssc.sources s on s.name = r.source
+   where s.team = p_team and r.kind = 'chat' and r.happened_on > p_day
+$$;
+
 create or replace function ssc._forget_days_after_the_end(p_team text)
 returns int
 language plpgsql volatile
 as $$
 declare v_days int;
 begin
-  delete from ssc.records r using ssc.sources s
-   where s.name = r.source and s.team = p_team and ssc._is_after_the_end(p_team, r.kind, r.happened_on);
+  delete from ssc.records where id in (
+    select ssc._days_after(p_team, (select ended_on from ssc.teams where name = p_team)));
   get diagnostics v_days = row_count;
   return v_days;
 end $$;
@@ -194,5 +203,21 @@ begin
   return ssc._answer('updated', v_detail);
 end $$;
 
-grant execute on function ssc.op_withdraw(bytea, bigint, text, text, text), ssc.op_end_team(bytea, text, date)
-   to ssc_web;
+-- How many days op_end_team would remove with this day. Result: 'ok' | 'in_future' | 'not_found'.
+create or replace function ssc.op_days_after(p_token_hash bytea, p_team text, p_day date)
+returns jsonb
+language plpgsql stable security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+begin
+  perform ssc._require_owner(ssc._session_member(p_token_hash));
+  if not exists (select from ssc.teams where name = p_team) then
+    return ssc._answer('not_found');
+  end if;
+  if p_day > ssc._today() then
+    return ssc._answer('in_future');
+  end if;
+  return ssc._answer('ok', jsonb_build_object('days', (select count(*) from ssc._days_after(p_team, p_day))));
+end $$;
+
+grant execute on function ssc.op_withdraw(bytea, bigint, text, text, text), ssc.op_end_team(bytea, text, date),
+                          ssc.op_days_after(bytea, text, date) to ssc_web;
