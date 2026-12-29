@@ -315,6 +315,16 @@ class LateTest(EquipmentTest):
         self.go_to(0)
         return self.borrow(1, "8", 0, 3), self.reserve(2, "8", 4, 8)
 
+    def test_a_late_member_picks_up_no_other_board(self):                                       # 13
+        late, second = self.borrow(1, "8", 0, 1), str(uuid.uuid4())
+        self.assertEqual(self.assign(1, "9", 2, 5, reservation=second), "booked")
+        self.go_to(2)
+        self.assertEqual(self.pickup(1, second), "has_overdue")
+        own = self.mine(1)[1]
+        self.assertEqual((own["id"], own["pickup_refusal"], own["locker"]), (second, "has_overdue", None))
+        self.assertEqual(self.give_back(1, late), "returned")
+        self.assertEqual(self.pickup(1, second), "picked_up")
+
     def test_the_next_one_waits_and_has_until_the_day_after_the_return(self):                   # 11
         for back, last in ((4, 5), (6, 7), (7, 8), (8, 8)):
             with self.subTest(back=back):
@@ -512,7 +522,7 @@ class OwnerTest(EquipmentTest):
         self.borrow(1, "8", 0, 1)
         self.update_board("9", "broken")
         for changed, result in (((2, "8", 1, 3), "overlap"), ((2, "9", 0, 1), "unavailable"),
-                                ((2, "10", 0, 7), "out_of_range"), ((2, "10", 29, 29), "out_of_range"),
+                                ((2, "10", 0, 182), "out_of_range"), ((2, "10", 29, 29), "out_of_range"),
                                 ((77, "10", 0, 1), "not_found"),
                                 ((2, "no such board", 0, 1), "not_found")):
             with self.subTest(changed=changed):
@@ -521,6 +531,13 @@ class OwnerTest(EquipmentTest):
         self.assertEqual((self.assign(2, "8", 5, 6), self.assign(1, "10", 5, 6)), ("item_overdue", "has_overdue"))
         self.owner.execute("update ssc.members set active = false where id = 3")
         self.assertEqual(self.assign(3, "10", 5, 6), "not_found")
+
+    def test_an_owner_lends_a_board_for_longer(self):                                           # 20
+        self.assertEqual(self.assign(1, "8", 0, 181), "booked")
+        self.assertEqual(self.try_to_reserve(2, "9", 0, 7), "out_of_range")
+        self.pickup(1, self.mine(1)[0]["id"])
+        self.go_to(100)
+        self.assertEqual((self.try_to_reserve(2, "8", 100, 101), self.mine(1)[0]["ends_on"]), ("overlap", day(181)))
 
     def test_a_condition_that_changes_cancels_what_is_reserved(self):                           # 21
         for condition in ("broken", "lost", "retired"):

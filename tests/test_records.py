@@ -250,6 +250,9 @@ class EndingTest(RecordsTest):
         self.assertEqual(self.open("batch", "import", team={"name": "A"})["result"], "ok")
         before, after = self.assert_saved("chat", day("2026-11-20")), self.assert_saved("chat", day("2026-11-21"))
         paper = self.assert_saved("batch", record("doc", kind="document", happened_on="2026-11-25"))
+        for last, days in (("2026-11-21", 0), ("2026-11-20", 1), ("2026-11-19", 2), (None, 0)):
+            self.assertEqual(self.days_after(last), {"result": "ok", "days": days})
+        self.assertTrue(self.sees(OWNER, after))
         self.assertEqual(self.end_team("2026-11-20"), {"result": "updated", "removed": 1})
         self.assertEqual(self.look(OWNER, after), {"result": "not_found"})
         self.assertEqual((self.sees(MEMBER, before), self.sees(MEMBER, paper)), (True, True))
@@ -270,9 +273,11 @@ class EndingTest(RecordsTest):
         tomorrow = self.one("select ssc._today()") + timedelta(days=1)
         self.assertEqual(self.end_team(tomorrow), {"result": "in_future"})
         self.assertEqual(self.end_team("2026-11-20", "B"), {"result": "not_found"})
+        self.assertEqual((self.days_after(tomorrow), self.days_after("2026-11-20", "B")), ({"result": "in_future"}, {"result": "not_found"}))
         self.assertEqual(self.end_team(None), {"result": "unchanged"})
         for member in (MEMBER, TEAMMATE):
             self.assertEqual(self.end_team("2026-11-20", member=member, expect=403)["code"], "42501")
+            self.assertEqual(self.days_after("2026-11-20", member=member, expect=403)["code"], "42501")
         self.assertEqual(self.events(), [])
 
     def events(self) -> list[dict]:
