@@ -148,7 +148,9 @@ ensure_login_role() { # ensure_login_role <login_role> <group_role> <rotate_flag
 [ -z "$AX_LISTEN_IP" ] || ensure_login_role ssc_ax_app ssc_ax "$ROTATE_AX" "$AX_PW_OUT"
 [ -z "$TCAD_LISTEN_IP" ] || ensure_login_role ssc_tcad_app ssc_tcad "$ROTATE_TCAD" "$TCAD_PW_OUT"
 for machine in "${control_clients[@]}"; do
-  ensure_login_role "ssc_control_$machine" ssc_control 0 "$control_dir/control-$machine"
+  # Without its file nobody has the password any more: a run was cut off, or somebody deleted it to get a new one.
+  rotate=0; [ -s "$control_dir/control-$machine" ] || rotate=1
+  ensure_login_role "ssc_control_$machine" ssc_control "$rotate" "$control_dir/control-$machine"
 done
 
 # Back up existing PostgreSQL and sysctl files so a failed restart/reload leaves the service healthy.

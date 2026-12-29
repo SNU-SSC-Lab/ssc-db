@@ -1482,6 +1482,16 @@ if docker exec -e PGPASSWORD="$old_ax_pw" "$CLIENT" psql -X -q -At -v ON_ERROR_S
   fail "old ssc_ax_app password still worked after --rotate-ax-password"
 fi
 
+# A lost password file gives that login a new password, and leaves the other one alone.
+lost=$(in_box sha256sum /root/ssc-db-access/control-pc) kept=$(in_box sha256sum /root/ssc-db-access/control-laptop)
+in_box rm /root/ssc-db-access/control-pc
+in_box bash "$SRC/deploy/set-pg-access.sh" \
+  --ax-listen-ip "$address" --ax-client-ip "$client_ip" \
+  --control-listen-ip "$address" --control-pc-ip "$client_ip" --control-laptop-ip 192.0.2.33 \
+  --tcad-listen-ip "$address" --tcad-client-ip "$client_ip" >/dev/null || fail "set-pg-access.sh without a control password file"
+[ "$(in_box sha256sum /root/ssc-db-access/control-pc)" != "$lost" ] || fail "the lost control password is the old one"
+[ "$(in_box sha256sum /root/ssc-db-access/control-laptop)" = "$kept" ] || fail "the other control password changed"
+
 # Read the disposable passwords over stdin. Each login can report only from its assigned host.
 for machine in pc laptop; do
   path="/root/ssc-db-access/control-$machine"
