@@ -3,7 +3,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
-from psycopg import conninfo
+from psycopg import conninfo, sql
 from psycopg.types.json import Jsonb
 
 from ssc_db.rest import rpc, token
@@ -51,8 +51,17 @@ class CockpitTest(unittest.TestCase):
         return seed
 
     def sync_as(self, role: str, payload: dict):
-        url = conninfo.make_conninfo(self.stack.owner_url, user=role, password="test-pw")
+        # Rocky runs as postgres over a peer-only Unix socket. SET ROLE would
+        # leave session_user unchanged. The TCP suite still uses real logins.
+        url = self.stack.owner_url
+        host = conninfo.conninfo_to_dict(url).get("host")
+        local = not host or host.startswith("/")
+        if not local:
+            url = conninfo.make_conninfo(url, user=role, password="test-pw")
         with psycopg.connect(url, autocommit=True) as conn:
+            if local:
+                conn.execute(sql.SQL("set session authorization {}").format(sql.Identifier(role)))
+            self.assertEqual(conn.execute("select session_user, current_user").fetchone(), (role, role))
             return conn.execute("select ssc.control_sync(%s)", (Jsonb(payload),)).fetchone()[0]
 
     def cockpit(self, seed: str):
@@ -112,6 +121,24 @@ class CockpitTest(unittest.TestCase):
         self.assertEqual(len(view2["recent_resolved"]), 1)
         self.assertEqual(view2["recent_resolved"][0]["subject"], "ssc-tcad-agent")
 
+    def test_unknown_preserves_an_open_fault_without_creating_or_revising_one(self):
+        top = self.member(1, role="superadmin")
+
+        def report(status):
+            self.sync_as("ssc_control_pc", {"programs": [
+                {"name": "backup", "label": "Backup", "kind": "timer", "status": status},
+            ]})
+            _, view = self.cockpit(top)
+            pc = next(m for m in view["machines"] if m["id"] == "pc")
+            self.assertEqual(pc["programs"][0]["status"], status)
+            return view["open_incidents"]
+
+        self.assertEqual(report("unknown"), [])
+        fault, = report("failed")
+        self.assertEqual(report("unknown"), [fault])
+        self.assertEqual(report("unknown"), [fault])
+        self.assertEqual(report("ok"), [])
+
     def test_invalid_payloads_raise_22023_and_store_nothing(self):
         bad_payloads = [
             {},
@@ -121,6 +148,7 @@ class CockpitTest(unittest.TestCase):
             {"programs": [{"name": "svc", "label": "x", "kind": "daemon", "status": "ok"}]},
             {"programs": [{"name": "svc", "label": "x", "kind": "service", "status": "broken"}]},
             {"programs": [{"name": "svc", "label": "x", "kind": "service", "status": "ok", "since": "2026-12-29 10:00:00"}]},
+            {"programs": [{"name": "svc", "label": "x", "kind": "service", "status": "ok", "since": "2026-12-29T10:00:00+99:99"}]},
             {"programs": [
                 {"name": "dup", "label": "A", "kind": "service", "status": "ok"},
                 {"name": "dup", "label": "B", "kind": "service", "status": "ok"},
@@ -128,6 +156,9 @@ class CockpitTest(unittest.TestCase):
             {"commits": {"db": "not-hex!"}, "programs": []},
             {"programs": [{"name": f"p{i}", "label": f"P{i}", "kind": "service", "status": "ok"} for i in range(101)]},
         ]
+        valid = {"name": "backup", "label": "Backup", "kind": "timer", "status": "ok"}
+        for missing in valid:
+            bad_payloads.append({"programs": [{k: v for k, v in valid.items() if k != missing}]})
         for bad in bad_payloads:
             with self.subTest(bad=str(bad)[:80]):
                 with self.assertRaises(psycopg.errors.InvalidParameterValue):
@@ -280,16 +311,25 @@ class CockpitTest(unittest.TestCase):
         inc = feed1["incidents"][0]
         self.assertEqual((inc["label"], inc["reason"]), ("슬랙 동기화", None))
 
-        # Check sanitization stored on first report (via new incident)
+        # Check sanitization stored on first report (via new incident) and boundary trailing-space trim
         rpc(self.stack, "ax_report_incident", self.ax,
-            {"p_subject": "notion-job", "p_label": "노션 작업", "p_reason": dirty})
+            {"p_subject": "notion-job", "p_label": ("a" * 79) + " b", "p_reason": dirty})
         _, feed2 = self.ax_incidents(inc["revision"])
+        sanitized_label = feed2["incidents"][0]["label"]
         sanitized = feed2["incidents"][0]["reason"]
+        self.assertEqual(sanitized_label, "a" * 79)
+        self.assertFalse(sanitized_label.endswith(" "))
         self.assertEqual(len(sanitized), 160)
         self.assertNotIn("\n", sanitized)
         self.assertNotIn("\r", sanitized)
         self.assertNotIn("\x1b", sanitized)
         self.assertTrue(sanitized.startswith("line1 line2 [31m"))
+
+        rpc(self.stack, "ax_report_incident", self.ax,
+            {"p_subject": "trim-job", "p_label": "트림 확인", "p_reason": ("r" * 159) + " x"})
+        _, feed_trim = self.ax_incidents(feed2["incidents"][0]["revision"])
+        self.assertEqual(feed_trim["incidents"][0]["reason"], "r" * 159)
+        self.assertFalse(feed_trim["incidents"][0]["reason"].endswith(" "))
 
         # Resolve twice -> resolved then unchanged
         status, res1 = rpc(self.stack, "ax_resolve_incident", self.ax, {"p_subject": "slack-sync"})
