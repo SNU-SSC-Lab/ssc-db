@@ -57,7 +57,7 @@
 | `control_take` | `ssc_control` | 없음 | `ok`(`request`: `{"id","program","action"}` 또는 `null`). `session_user`의 기계 요청만 오래된 순 1건 수령. 5분 지난 `pending`은 `expired`로 닫고 주지 않음 |
 | `control_finish` | `ssc_control` | `p_id bigint`, `p_ok boolean`, `p_message text` | `ok` / `not_found`. 자기 기계가 `taken`한 요청을 `done` 또는 `failed`로 닫음. 같은 답을 다시 보내면 변경 없이 `ok` |
 | `op_cockpit` | `ssc_web` | `p_token_hash bytea` | `ok`(`now`, `machines`, `open_incidents`, `recent_resolved`, `recent_requests`). **superadmin 전용**(`member`/`owner`/`admin`/만료 세션 모두 `42501`) |
-| `op_control_request` | `ssc_web` | `p_token_hash bytea`, `p_machine text`, `p_program text`, `p_action text`, `p_reason text` | `ok`(`request`) / `not_allowed` / `reason_required` / `silent`. **superadmin 전용**(`42501`) |
+| `op_control_request` | `ssc_web` | `p_token_hash bytea`, `p_machine text`, `p_program text`, `p_action text`, `p_reason text` | `ok`(`request`) / `busy`(`request`) / `not_allowed` / `reason_required` / `silent`. **superadmin 전용**(`42501`) |
 | `ax_incidents` | `ssc_ax` | `p_after bigint`, `p_limit int` | `ok`(`incidents`). `p_limit` 1~500(밖이면 `22023`). `revision > p_after`인 고장을 `revision` 순으로 반환 |
 | `ax_report_incident` | `ssc_ax` | `p_subject text`, `p_label text`, `p_reason text` | `opened` / `repeated` (`id`, `revision`, `occurrences`). `source = 'bot'` 고정 |
 | `ax_resolve_incident` | `ssc_ax` | `p_subject text` | `resolved` (`id`, `revision`) / `unchanged`. `source = 'bot'` 고정 |
@@ -83,7 +83,7 @@
 5. **보내는 쪽의 약속과 `reason`/`message` 정제**: 기계 담당은 systemd 결과 낱말(`exit-code`, `timeout`, `oom-kill`과 종료 번호)로만 까닭을 만들고 로그 원문은 보내지 않는다. DB는 방어선으로 제어 문자(`U+0000`–`U+001F`, `U+007F`–`U+009F`, `U+2028`, `U+2029`)와 줄바꿈을 공백으로 바꾸고 연속 공백을 줄여 **160자**로 자른 뒤 끝 공백을 제거한다. 비면 `null`.
 6. **끝난 고장 보관**: `resolved_at < now() - interval '1 year'`인 행을 `control_sync`와 `_cockpit_settle_silence`가 지운다(`machine_samples`의 30일 정리와 같은 방식). 제어 요청(`cockpit_requests`)은 누가 언제 왜 눌렀는지 감사 기록으로 남긴다.
 7. **제어 요청 생명주기와 중복 방지(CP-4)**:
-   - 기계가 `control_sync`로 알린 `actions` 안에 있는 동작만 허용한다. 기계가 없거나 프로그램·동작이 허용 목록에 없으면 `not_allowed`, 기계가 3분 넘게 무응답이거나 아직 보고 전이면 `silent`, `stop`에 정제된 이유가 없으면 `reason_required`.
+   - 기계가 `control_sync`로 알린 `actions` 안에 있는 동작만 허용한다. 기계가 없거나 프로그램·동작이 허용 목록에 없으면 `not_allowed`, 기계가 3분 넘게 무응답이거나 아직 보고 전이면 `silent`, `stop`에 정제된 이유가 없으면 `reason_required`. 같은 프로그램에 다른 동작의 요청이 열려 있으면 새로 만들지 않고 그 요청과 함께 `busy`.
    - 같은 `(machine_id, program)`에 끝나지 않은 요청이 있으면 새로 만들지 않고 기존 요청을 돌려준다(`cockpit_requests_open_idx` + `on conflict do nothing`).
    - `pending` 후 5분이 지나면 `expired`, `taken` 후 2분이 지나도록 `control_finish`가 없으면 읽는 쪽(`op_cockpit`, `op_control_request`)에서 `unanswered`로 표시한다. `control_take`는 5분 지난 `pending`을 `expired`로 닫고 건너뛰며, `for update skip locked`로 한 번 내준 요청은 다시 내주지 않는다. 새 요청을 넣을 때 이미 만료·무응답이 된 옛 요청은 먼저 닫아 영구 잠김을 막는다.
    - `control_finish`는 자기 기계가 `taken`한 요청만 `done`/`failed`로 닫으며, 이미 같은 상태와 문구로 닫힌 요청에 같은 답이 재전송되면 행을 바꾸지 않고 `ok`를 돌려준다.

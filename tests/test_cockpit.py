@@ -540,6 +540,42 @@ class CockpitTest(unittest.TestCase):
         with psycopg.connect(self.stack.owner_url) as conn:
             self.assertEqual(conn.execute("select count(*) from ssc.cockpit_requests").fetchone()[0], 2)
 
+    def test_op_control_request_other_action_is_busy_and_an_ended_one_makes_room(self):  # CP-4 02
+        top = self.member(1, role="superadmin")
+        self.sync_as("ssc_control_pc", {"programs": [
+            {"name": "svc", "label": "서비스", "kind": "service", "status": "ok", "actions": ["restart", "stop"]}]})
+        _, open_one = self.control_request(top, "pc", "svc", "restart")
+        _, other = self.control_request(top, "pc", "svc", "stop", "점검")
+        self.assertEqual((other["result"], other["request"]["id"], other["request"]["action"]),
+                         ("busy", open_one["request"]["id"], "restart"))
+
+        # The machine ends the open request while a new press is on its way: the press must become a new request.
+        self.assertEqual(self.take_as("ssc_control_pc")["request"]["id"], open_one["request"]["id"])
+        call = ("select ssc.op_control_request(%s::bytea, 'pc', 'svc', 'restart', null)", (digest(top),))
+
+        def press():
+            with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+                return conn.execute(*call).fetchone()[0]
+
+        with ThreadPoolExecutor(1) as pool, psycopg.connect(self.stack.owner_url, autocommit=True) as observer:
+            with psycopg.connect(self.stack.owner_url) as machine:
+                machine.execute("update ssc.cockpit_requests set state = 'done', finished_at = now() where id = %s",
+                                (open_one["request"]["id"],))
+                second = pool.submit(press)
+                wait_for_lock(observer)
+                machine.commit()
+            new = second.result(30)
+        self.assertEqual((new["result"], new["request"]["state"]), ("ok", "pending"))
+        self.assertNotEqual(new["request"]["id"], open_one["request"]["id"])
+
+        # A clock that went back must not hide the open request behind an older one.
+        with psycopg.connect(self.stack.owner_url) as conn:
+            conn.execute("update ssc.cockpit_requests set requested_at = now() + interval '1 minute' where id = %s",
+                         (open_one["request"]["id"],))
+        _, view = self.cockpit(top)
+        shown = next(m for m in view["machines"] if m["id"] == "pc")["programs"][0]["request"]
+        self.assertEqual((shown["id"], view["recent_requests"][0]["id"]), (new["request"]["id"],) * 2)
+
     def test_control_take_fifo_isolation_once_and_expiry(self):  # CP-4 03
         top = self.member(1, role="superadmin")
         self.sync_as("ssc_control_pc", {

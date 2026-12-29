@@ -387,7 +387,7 @@ begin
   select * into v_req
     from ssc.cockpit_requests
    where machine_id = m.id and state = 'pending'
-   order by requested_at, id
+   order by id
    limit 1
    for update skip locked;
   if not found then
@@ -510,29 +510,24 @@ begin
    where machine_id = p_machine and program = p_program
      and state = 'taken' and taken_at < now() - interval '2 minutes';
 
-  insert into ssc.cockpit_requests (machine_id, program, label, action, reason, requested_by)
-  values (p_machine, p_program, v_label, p_action, v_reason, v_me.id)
-  on conflict (machine_id, program) where finished_at is null do nothing
-  returning * into v_req;
-
-  if not found then
+  -- The open request that is in the way can end between the two statements. Then this one is new after all.
+  loop
+    insert into ssc.cockpit_requests (machine_id, program, label, action, reason, requested_by)
+    values (p_machine, p_program, v_label, p_action, v_reason, v_me.id)
+    on conflict (machine_id, program) where finished_at is null do nothing
+    returning * into v_req;
+    exit when found;
     select * into v_req
       from ssc.cockpit_requests
-     where machine_id = p_machine and program = p_program and finished_at is null
-     limit 1;
-    if not found then
-      select * into v_req
-        from ssc.cockpit_requests
-       where machine_id = p_machine and program = p_program
-       order by id desc
-       limit 1;
-    end if;
-  end if;
+     where machine_id = p_machine and program = p_program and finished_at is null;
+    exit when found;
+  end loop;
 
   select coalesce(nullif(btrim(display_name), ''), email) into v_requester_name
     from ssc.members where id = v_req.requested_by;
 
-  return ssc._answer('ok', jsonb_build_object(
+  -- Somebody who asks to stop must not read "ok" when a restart is on its way.
+  return ssc._answer(case when v_req.action = p_action then 'ok' else 'busy' end, jsonb_build_object(
     'request', ssc._cockpit_request_json(v_req, v_requester_name) || jsonb_build_object(
       'machine_id', v_req.machine_id,
       'machine_name', v_machine.name,
@@ -571,7 +566,7 @@ begin
                          from ssc.cockpit_requests r
                          join ssc.members u on u.id = r.requested_by
                         where r.machine_id = m.id and r.program = p ->> 'name'
-                        order by r.requested_at desc, r.id desc
+                        order by r.id desc
                         limit 1
                      )
                    )
@@ -606,7 +601,7 @@ begin
         from ssc.cockpit_requests r
         join ssc.cockpit_machines m on m.id = r.machine_id
         join ssc.members u on u.id = r.requested_by
-       order by r.requested_at desc, r.id desc
+       order by r.id desc
        limit 50))
   ));
 end $$;
