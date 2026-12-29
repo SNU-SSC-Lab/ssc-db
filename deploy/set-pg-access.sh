@@ -40,9 +40,20 @@ TCAD_LISTEN_IP=""
 TCAD_CLIENT_IP=""
 ROTATE_TCAD=0
 TCAD_PW_OUT=""
+CONTROL_LISTEN_IP=""
+control_clients=()
+declare -A control_ips=()
+control_dir=/root/ssc-db-access
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --control-listen-ip) CONTROL_LISTEN_IP=${2:?missing control listener}; shift 2 ;;
+    --control-pc-ip|--control-laptop-ip)
+      machine=${1#--control-}; machine=${machine%-ip}
+      [[ -z ${control_ips[$machine]:-} ]] || die "duplicate control machine"
+      control_clients+=("$machine")
+      control_ips[$machine]=${2:?missing control client}
+      shift 2 ;;
     --ax-listen-ip) [ "$#" -ge 2 ] || die "missing value for $1"; AX_LISTEN_IP=$2; shift 2 ;;
     --ax-client-ip) [ "$#" -ge 2 ] || die "missing value for $1"; AX_CLIENT_IP=$2; shift 2 ;;
     --rotate-ax-password) ROTATE_AX=1; shift ;;
@@ -73,9 +84,13 @@ render_args=(
 )
 [ -z "$AX_LISTEN_IP" ] || render_args+=(--ax-listen-ip "$AX_LISTEN_IP" --ax-client-ip "$AX_CLIENT_IP")
 [ -z "$TCAD_LISTEN_IP" ] || render_args+=(--tcad-listen-ip "$TCAD_LISTEN_IP" --tcad-client-ip "$TCAD_CLIENT_IP")
+[ -z "$CONTROL_LISTEN_IP" ] || render_args+=(--control-listen-ip "$CONTROL_LISTEN_IP")
+for machine in "${control_clients[@]}"; do
+  render_args+=("--control-$machine-ip" "${control_ips[$machine]}")
+done
 "$PYTHON" "${render_args[@]}"
 
-unique_listen_ips=$(printf '%s\n' "$AX_LISTEN_IP" "$TCAD_LISTEN_IP" | awk 'NF && !seen[$0]++')
+unique_listen_ips=$(printf '%s\n' "$AX_LISTEN_IP" "$TCAD_LISTEN_IP" "$CONTROL_LISTEN_IP" | awk 'NF && !seen[$0]++')
 # Catch typos up front by checking real interface addresses (works even when ip_nonlocal_bind = 1).
 # shellcheck disable=SC2086
 "$PYTHON" "$ROOT/deploy/entrance_lib.py" check-local-ips $unique_listen_ips \
@@ -94,6 +109,9 @@ preflight_login_role() { # preflight_login_role <login_role> <group_role> <rotat
 
 [ -z "$AX_LISTEN_IP" ] || preflight_login_role ssc_ax_app ssc_ax "$ROTATE_AX" "$AX_PW_OUT" --ax-password-out
 [ -z "$TCAD_LISTEN_IP" ] || preflight_login_role ssc_tcad_app ssc_tcad "$ROTATE_TCAD" "$TCAD_PW_OUT" --tcad-password-out
+for machine in "${control_clients[@]}"; do
+  preflight_login_role "ssc_control_$machine" ssc_control 0 "$control_dir/control-$machine" "--control-$machine-ip"
+done
 
 write_secret_file() { # write_secret_file <dest_path> <secret>
   local dest=$1 secret=$2 parent tmp_pw
@@ -125,6 +143,9 @@ ensure_login_role() { # ensure_login_role <login_role> <group_role> <rotate_flag
 
 [ -z "$AX_LISTEN_IP" ] || ensure_login_role ssc_ax_app ssc_ax "$ROTATE_AX" "$AX_PW_OUT"
 [ -z "$TCAD_LISTEN_IP" ] || ensure_login_role ssc_tcad_app ssc_tcad "$ROTATE_TCAD" "$TCAD_PW_OUT"
+for machine in "${control_clients[@]}"; do
+  ensure_login_role "ssc_control_$machine" ssc_control 0 "$control_dir/control-$machine"
+done
 
 # Back up existing PostgreSQL and sysctl files so a failed restart/reload leaves the service healthy.
 mkdir -m 0700 "$work/prev"
