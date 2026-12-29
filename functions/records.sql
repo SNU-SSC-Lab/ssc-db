@@ -118,8 +118,9 @@ as $$
     'records', to_jsonb(array(
       select jsonb_build_object('id', id, 'kind', kind, 'title', title, 'happened_on', happened_on,
                                 'division', division, 'files', jsonb_array_length(ssc._files_json(id)))
-        from found order by happened_on desc, id desc
-       limit 30 offset 30 * (greatest(p_page, 1)::bigint - 1))))
+        from (select * from found order by happened_on desc, id desc   -- first the page, so that nobody counts the files before it
+               limit 30 offset 30 * (greatest(p_page, 1)::bigint - 1)) shown
+       order by happened_on desc, id desc)))
 $$;
 
 -- One page of the records of a generation, the newest first. Without p_generation it is the present one.

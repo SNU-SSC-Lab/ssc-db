@@ -42,6 +42,7 @@ class RecordsPerformanceTest(RecordsTest):
             self.p95(100, "web_records(%s, p_words => %s)", lambda _: (ME, words))
             if words:
                 self.p95(200, "ax_find_records('ssc01', 'pc', %s)", lambda _: (words,))
+        self.p95(100, "web_records(%s, p_page => %s)", lambda _: (ME, 5000 // 30))   # the last full page
         self.p95(100, "web_record(%s, %s)", lambda number: (ME, number + 1))
         self.p95(200, "ax_read_record('ssc01', 'pc', %s)", lambda number: (number + 1,))
         self.p95(20, "ax_save_record('sessions', %s)", lambda number: (Jsonb(record(
