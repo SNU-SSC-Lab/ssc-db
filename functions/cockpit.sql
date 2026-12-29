@@ -130,6 +130,36 @@ begin
   return p_commits;
 end $$;
 
+create or replace function ssc._cockpit_parse_actions(p_actions jsonb)
+returns jsonb
+language plpgsql immutable
+as $$
+declare
+  item jsonb;
+  v_action text;
+  v_seen text[] := '{}';
+  v_out jsonb := '[]'::jsonb;
+begin
+  if p_actions is null or jsonb_typeof(p_actions) = 'null' then
+    return '[]'::jsonb;
+  end if;
+  if jsonb_typeof(p_actions) <> 'array' or jsonb_array_length(p_actions) > 4 then
+    raise exception 'actions must be an array of at most 4 items' using errcode = '22023';
+  end if;
+  for item in select value from jsonb_array_elements(p_actions) loop
+    if jsonb_typeof(item) <> 'string' then
+      raise exception 'action must be a string' using errcode = '22023';
+    end if;
+    v_action := item #>> '{}';
+    if v_action not in ('restart', 'start', 'stop', 'run') or v_action = any(v_seen) then
+      raise exception 'invalid or duplicate action' using errcode = '22023';
+    end if;
+    v_seen := array_append(v_seen, v_action);
+    v_out := v_out || jsonb_build_array(v_action);
+  end loop;
+  return v_out;
+end $$;
+
 create or replace function ssc._cockpit_parse_programs(p_programs jsonb)
 returns jsonb
 language plpgsql stable
@@ -144,6 +174,7 @@ declare
   v_last_ok timestamptz;
   v_next timestamptz;
   v_reason text;
+  v_actions jsonb;
   v_seen text[] := '{}';
   v_out jsonb := '[]'::jsonb;
 begin
@@ -175,6 +206,7 @@ begin
       raise exception 'reason must be a string or null' using errcode = '22023';
     end if;
     v_reason := ssc._cockpit_clean_line(item ->> 'reason', 160);
+    v_actions := ssc._cockpit_parse_actions(item -> 'actions');
     v_out := v_out || jsonb_build_array(jsonb_build_object(
       'name', v_name,
       'label', v_label,
@@ -183,11 +215,35 @@ begin
       'since', v_since,
       'last_ok_at', v_last_ok,
       'next_at', v_next,
-      'reason', v_reason
+      'reason', v_reason,
+      'actions', v_actions
     ));
   end loop;
   return v_out;
 end $$;
+
+create or replace function ssc._cockpit_request_json(
+  r ssc.cockpit_requests,
+  p_requester_name text
+)
+returns jsonb
+language sql stable
+as $$
+  select jsonb_build_object(
+    'id', r.id,
+    'action', r.action,
+    'state', case
+      when r.state = 'pending' and r.requested_at < now() - interval '5 minutes' then 'expired'
+      when r.state = 'taken' and r.taken_at < now() - interval '2 minutes' then 'unanswered'
+      else r.state
+    end,
+    'reason', r.reason,
+    'message', r.message,
+    'requested_at', r.requested_at,
+    'finished_at', r.finished_at,
+    'requested_by', p_requester_name
+  )
+$$;
 
 create or replace function ssc._incident_json(i ssc.incidents, p_machine_name text)
 returns jsonb
@@ -311,7 +367,180 @@ begin
   return ssc._answer('ok', jsonb_build_object('now', now()));
 end $$;
 
--- ---------------------------------------------------------------- cockpit view (superadmin only)
+create or replace function ssc.control_take()
+returns jsonb
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare
+  m ssc.cockpit_machines;
+  v_req ssc.cockpit_requests;
+begin
+  select * into m from ssc.cockpit_machines where login = session_user;
+  if not found then
+    raise exception 'unknown control login' using errcode = '42501';
+  end if;
+
+  update ssc.cockpit_requests
+     set state = 'expired', finished_at = requested_at + interval '5 minutes'
+   where machine_id = m.id and state = 'pending' and requested_at < now() - interval '5 minutes';
+
+  select * into v_req
+    from ssc.cockpit_requests
+   where machine_id = m.id and state = 'pending'
+   order by requested_at, id
+   limit 1
+   for update skip locked;
+  if not found then
+    return ssc._answer('ok', jsonb_build_object('request', null));
+  end if;
+
+  update ssc.cockpit_requests
+     set state = 'taken', taken_at = now()
+   where id = v_req.id
+  returning * into v_req;
+
+  return ssc._answer('ok', jsonb_build_object(
+    'request', jsonb_build_object(
+      'id', v_req.id,
+      'program', v_req.program,
+      'action', v_req.action
+    )
+  ));
+end $$;
+
+create or replace function ssc.control_finish(p_id bigint, p_ok boolean, p_message text default null)
+returns jsonb
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare
+  m ssc.cockpit_machines;
+  v_req ssc.cockpit_requests;
+  v_state text;
+  v_message text := ssc._cockpit_clean_line(p_message, 160);
+begin
+  select * into m from ssc.cockpit_machines where login = session_user;
+  if not found then
+    raise exception 'unknown control login' using errcode = '42501';
+  end if;
+  if p_id is null or p_ok is null then
+    raise exception 'p_id and p_ok are required' using errcode = '22023';
+  end if;
+
+  select * into v_req from ssc.cockpit_requests where id = p_id for update;
+  if not found or v_req.machine_id <> m.id then
+    return ssc._answer('not_found');
+  end if;
+
+  v_state := case when p_ok then 'done' else 'failed' end;
+  if v_req.state in ('done', 'failed') then
+    if v_req.state = v_state and v_req.message is not distinct from v_message then
+      return ssc._answer('ok');
+    end if;
+    return ssc._answer('not_found');
+  end if;
+  if v_req.state <> 'taken' then
+    return ssc._answer('not_found');
+  end if;
+
+  update ssc.cockpit_requests
+     set state = v_state,
+         finished_at = now(),
+         message = v_message
+   where id = v_req.id;
+
+  return ssc._answer('ok');
+end $$;
+
+-- ---------------------------------------------------------------- cockpit view and requests (superadmin only)
+
+create or replace function ssc.op_control_request(
+  p_token_hash bytea,
+  p_machine text,
+  p_program text,
+  p_action text,
+  p_reason text default null
+)
+returns jsonb
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare
+  v_me ssc.members;
+  v_machine ssc.cockpit_machines;
+  v_prog jsonb;
+  v_label text;
+  v_reason text := ssc._cockpit_clean_line(p_reason, 160);
+  v_req ssc.cockpit_requests;
+  v_requester_name text;
+begin
+  v_me := ssc._require_superadmin(ssc._session_member(p_token_hash));
+  if p_machine is null or btrim(p_machine) = ''
+     or p_program is null or p_program !~ '^[a-z0-9][a-z0-9._@-]{0,63}$'
+     or p_action is null or p_action not in ('restart', 'start', 'stop', 'run') then
+    raise exception 'invalid control request arguments' using errcode = '22023';
+  end if;
+
+  -- FOR SHARE keeps the machine snapshot stable without serializing concurrent clicks off the partial unique index.
+  select * into v_machine from ssc.cockpit_machines where id = p_machine for share;
+  if not found then
+    return ssc._answer('not_allowed');
+  end if;
+  if v_machine.seen_at is null or v_machine.seen_at < now() - interval '3 minutes' then
+    return ssc._answer('silent');
+  end if;
+
+  select elem into v_prog
+    from jsonb_array_elements(v_machine.programs) elem
+   where elem ->> 'name' = p_program
+   limit 1;
+  if v_prog is null or not (coalesce(v_prog -> 'actions', '[]'::jsonb) ? p_action) then
+    return ssc._answer('not_allowed');
+  end if;
+  if p_action = 'stop' and v_reason is null then
+    return ssc._answer('reason_required');
+  end if;
+  v_label := coalesce(ssc._cockpit_clean_line(v_prog ->> 'label', 80), p_program);
+
+  -- Close expired pending (>5m) or timed-out taken (>2m) rows so a new request is never permanently blocked.
+  update ssc.cockpit_requests
+     set state = 'expired', finished_at = requested_at + interval '5 minutes'
+   where machine_id = p_machine and program = p_program
+     and state = 'pending' and requested_at < now() - interval '5 minutes';
+  update ssc.cockpit_requests
+     set state = 'unanswered', finished_at = taken_at + interval '2 minutes'
+   where machine_id = p_machine and program = p_program
+     and state = 'taken' and taken_at < now() - interval '2 minutes';
+
+  insert into ssc.cockpit_requests (machine_id, program, label, action, reason, requested_by)
+  values (p_machine, p_program, v_label, p_action, v_reason, v_me.id)
+  on conflict (machine_id, program) where finished_at is null do nothing
+  returning * into v_req;
+
+  if not found then
+    select * into v_req
+      from ssc.cockpit_requests
+     where machine_id = p_machine and program = p_program and finished_at is null
+     limit 1;
+    if not found then
+      select * into v_req
+        from ssc.cockpit_requests
+       where machine_id = p_machine and program = p_program
+       order by id desc
+       limit 1;
+    end if;
+  end if;
+
+  select coalesce(nullif(btrim(display_name), ''), email) into v_requester_name
+    from ssc.members where id = v_req.requested_by;
+
+  return ssc._answer('ok', jsonb_build_object(
+    'request', ssc._cockpit_request_json(v_req, v_requester_name) || jsonb_build_object(
+      'machine_id', v_req.machine_id,
+      'machine_name', v_machine.name,
+      'program', v_req.program,
+      'label', v_req.label
+    )
+  ));
+end $$;
 
 create or replace function ssc.op_cockpit(p_token_hash bytea)
 returns jsonb
@@ -333,7 +562,23 @@ begin
                'silent_seconds', case when m.seen_at is not null
                                       then greatest(0, floor(extract(epoch from now() - m.seen_at))::int) end,
                'commits', m.commits,
-               'programs', m.programs
+               'programs', (
+                 select coalesce(jsonb_agg(
+                   p || jsonb_build_object(
+                     'actions', coalesce(p -> 'actions', '[]'::jsonb),
+                     'request', (
+                       select ssc._cockpit_request_json(r, coalesce(nullif(btrim(u.display_name), ''), u.email))
+                         from ssc.cockpit_requests r
+                         join ssc.members u on u.id = r.requested_by
+                        where r.machine_id = m.id and r.program = p ->> 'name'
+                        order by r.requested_at desc, r.id desc
+                        limit 1
+                     )
+                   )
+                   order by ord
+                 ), '[]'::jsonb)
+                 from jsonb_array_elements(m.programs) with ordinality as elem(p, ord)
+               )
              )
         from ssc.cockpit_machines m
        order by m.sort_order, m.id)),
@@ -349,6 +594,19 @@ begin
         left join ssc.cockpit_machines m on m.id = i.machine_id
        where i.resolved_at is not null and i.resolved_at >= now() - interval '7 days'
        order by i.resolved_at desc, i.id desc
+       limit 50)),
+    'recent_requests', to_jsonb(array(
+      select ssc._cockpit_request_json(r, coalesce(nullif(btrim(u.display_name), ''), u.email))
+             || jsonb_build_object(
+                  'machine_id', r.machine_id,
+                  'machine_name', m.name,
+                  'program', r.program,
+                  'label', r.label
+                )
+        from ssc.cockpit_requests r
+        join ssc.cockpit_machines m on m.id = r.machine_id
+        join ssc.members u on u.id = r.requested_by
+       order by r.requested_at desc, r.id desc
        limit 50))
   ));
 end $$;
@@ -430,8 +688,13 @@ end $$;
 
 -- ---------------------------------------------------------------- privileges
 
-grant execute on function ssc.control_sync(jsonb) to ssc_control;
-grant execute on function ssc.op_cockpit(bytea) to ssc_web;
+grant execute on function ssc.control_sync(jsonb),
+                          ssc.control_take(),
+                          ssc.control_finish(bigint, boolean, text)
+   to ssc_control;
+grant execute on function ssc.op_cockpit(bytea),
+                          ssc.op_control_request(bytea, text, text, text, text)
+   to ssc_web;
 grant execute on function ssc.ax_incidents(bigint, int),
                           ssc.ax_report_incident(text, text, text),
                           ssc.ax_resolve_incident(text)

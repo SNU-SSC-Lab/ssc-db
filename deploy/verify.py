@@ -138,6 +138,8 @@ def checks(rest: Rest, front: Rest, *, kid: str | None, site_key: str):
     yield "nginx hides /rpc/ax_members", rpc(front, "ax_members", web, {}, headers=site_headers)[0], 404
     yield "nginx hides /rpc/tcad_machines", rpc(front, "tcad_machines", web, {}, headers=site_headers)[0], 404
     yield "nginx hides /rpc/control_sync", rpc(front, "control_sync", web, {}, headers=site_headers)[0], 404
+    yield "nginx hides /rpc/control_take", rpc(front, "control_take", web, {}, headers=site_headers)[0], 404
+    yield "nginx hides /rpc/control_finish", rpc(front, "control_finish", web, {}, headers=site_headers)[0], 404
     yield "nginx rejects GET on RPC path", get(front, "/rpc/web_session", web, headers=site_headers)[0], 405
     yield "nginx rejects missing X-SSC-Site-Key", rpc(front, "web_session", web, unknown_session)[0], 401
     yield (

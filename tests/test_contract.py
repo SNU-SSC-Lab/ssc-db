@@ -76,9 +76,18 @@ class ContractTest(unittest.TestCase):
             ("control_sync", self.web, {"p_payload": {"programs": []}}),
             ("control_sync", self.ax, {"p_payload": {"programs": []}}),
             ("control_sync", self.tcad, {"p_payload": {"programs": []}}),
+            ("control_take", self.web, {}),
+            ("control_take", self.ax, {}),
+            ("control_take", self.tcad, {}),
+            ("control_finish", self.web, {"p_id": 1, "p_ok": True, "p_message": None}),
+            ("control_finish", self.ax, {"p_id": 1, "p_ok": True, "p_message": None}),
+            ("control_finish", self.tcad, {"p_id": 1, "p_ok": True, "p_message": None}),
             ("op_cockpit", self.ax, {"p_token_hash": digest("s1")}),
             ("op_cockpit", self.tcad, {"p_token_hash": digest("s1")}),
             ("op_cockpit", self.control, {"p_token_hash": digest("s1")}),
+            ("op_control_request", self.ax, {"p_token_hash": digest("s1"), "p_machine": "pc", "p_program": "svc", "p_action": "restart", "p_reason": None}),
+            ("op_control_request", self.tcad, {"p_token_hash": digest("s1"), "p_machine": "pc", "p_program": "svc", "p_action": "restart", "p_reason": None}),
+            ("op_control_request", self.control, {"p_token_hash": digest("s1"), "p_machine": "pc", "p_program": "svc", "p_action": "restart", "p_reason": None}),
             ("ax_incidents", self.web, {"p_after": 0, "p_limit": 10}),
             ("ax_incidents", self.control, {"p_after": 0, "p_limit": 10}),
             ("ax_report_incident", self.web, {"p_subject": "x", "p_label": "x", "p_reason": None}),
@@ -97,7 +106,7 @@ class ContractTest(unittest.TestCase):
             "generations", "teams", "team_members", "sources", "records", "files", "record_files", "file_parts",
             "withdrawals", "record_events",
             "equipment_lockers", "equipment_items", "equipment_reservations", "equipment_events",
-            "cockpit_machines", "incidents",
+            "cockpit_machines", "incidents", "cockpit_requests",
         )
         for table in tables:
             for bearer in (self.web, self.ax, self.tcad, self.control):
