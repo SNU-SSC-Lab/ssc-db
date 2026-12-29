@@ -6,6 +6,7 @@ import psycopg
 from psycopg import conninfo, sql
 from psycopg.types.json import Jsonb
 
+from ssc_db.contract import PROGRAM_STATUSES
 from ssc_db.rest import rpc, token
 from stack import assert_test_database, digest, stack, wait_for_lock
 
@@ -125,6 +126,7 @@ class CockpitTest(unittest.TestCase):
         top = self.member(1, role="superadmin")
 
         def report(status):
+            self.assertIn(status, PROGRAM_STATUSES)
             self.sync_as("ssc_control_pc", {"programs": [
                 {"name": "backup", "label": "Backup", "kind": "timer", "status": status},
             ]})

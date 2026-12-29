@@ -1,6 +1,9 @@
 """Who may call which function of schema ssc. The tests and deploy/ read it here."""
 import psycopg
 
+# Status values in control_sync and op_cockpit. Unknown preserves any open incident.
+PROGRAM_STATUSES = ("ok", "stopped", "failed", "unknown")
+
 # Who may execute a function of schema ssc, by the prefix of its name.
 CALLERS = {"web_": {"ssc_web"}, "op_": {"ssc_web"}, "ax_": {"ssc_ax"}, "tcad_": {"ssc_tcad"}, "control_": {"ssc_control"}, "_": set()}
 # What each role may call. A caller finds nothing else.

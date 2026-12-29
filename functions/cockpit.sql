@@ -20,7 +20,7 @@ create or replace function ssc._cockpit_clean_line(p_text text, p_max int)
 returns text
 language sql immutable
 as $$
-  select left(
+  select rtrim(left(
     nullif(
       btrim(
         regexp_replace(
@@ -31,7 +31,7 @@ as $$
       ''
     ),
     p_max
-  )
+  ))
 $$;
 
 create or replace function ssc._cockpit_optional_time(p_value jsonb)
@@ -54,7 +54,7 @@ begin
   end if;
   begin
     v_ts := v_text::timestamptz;
-  exception when invalid_datetime_format or datetime_field_overflow then
+  exception when invalid_datetime_format or datetime_field_overflow or sqlstate '22009' then
     raise exception 'invalid timestamp' using errcode = '22023';
   end;
   if not ssc._is_time(v_ts) then
@@ -154,8 +154,8 @@ begin
     if jsonb_typeof(item) <> 'object' then
       raise exception 'program item must be an object' using errcode = '22023';
     end if;
-    if jsonb_typeof(item -> 'name') <> 'string' or jsonb_typeof(item -> 'label') <> 'string'
-       or jsonb_typeof(item -> 'kind') <> 'string' or jsonb_typeof(item -> 'status') <> 'string' then
+    if jsonb_typeof(item -> 'name') is distinct from 'string' or jsonb_typeof(item -> 'label') is distinct from 'string'
+       or jsonb_typeof(item -> 'kind') is distinct from 'string' or jsonb_typeof(item -> 'status') is distinct from 'string' then
       raise exception 'program item lacks required string fields' using errcode = '22023';
     end if;
     v_name := item ->> 'name';
@@ -164,7 +164,7 @@ begin
     v_status := item ->> 'status';
     if v_name !~ '^[a-z0-9][a-z0-9._@-]{0,63}$' or v_name = any(v_seen)
        or v_label is null or v_kind not in ('service', 'timer')
-       or v_status not in ('ok', 'stopped', 'failed') then
+       or v_status not in ('ok', 'stopped', 'failed', 'unknown') then
       raise exception 'invalid program item' using errcode = '22023';
     end if;
     v_seen := array_append(v_seen, v_name);
@@ -261,6 +261,8 @@ begin
     v_since := (p ->> 'since')::timestamptz;
     v_reason := p ->> 'reason';
     v_names := array_append(v_names, v_name);
+    -- Keep the program in the snapshot without changing its last confirmed incident.
+    continue when v_status = 'unknown';
 
     select * into v_inc from ssc.incidents
      where source = 'machine' and machine_id = m.id and kind = 'program'

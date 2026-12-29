@@ -50,7 +50,7 @@
 
 - **`control_sync` 입력 `p_payload`**: `taken_at`은 받지 않는다(`seen_at`은 언제나 DB `now()`).
   - `commits`(선택 object): 키 `^[a-z0-9_-]{1,32}$`, 값 `^[0-9a-f]{7,40}$`.
-  - `programs`(필수 배열, 최대 100개, `name` 중복 금지): 각 원소는 `name`(`^[a-z0-9][a-z0-9._@-]{0,63}$`), `label`(정제 후 1~80자), `kind`(`'service' | 'timer'`), `status`(`'ok' | 'stopped' | 'failed'`), 선택 `since`/`last_ok_at`/`next_at`(시간대가 있는 시각 문자열, 표시용이며 판단에 쓰지 않음), 선택 `reason`(정제 후 160자 이하). 형식 오류는 `22023`이며 아무것도 저장하지 않는다.
+  - `programs`(필수 배열, 최대 100개, `name` 중복 금지): 각 원소는 `name`(`^[a-z0-9][a-z0-9._@-]{0,63}$`), `label`(정제 후 1~80자), `kind`(`'service' | 'timer'`), `status`(`'ok' | 'stopped' | 'failed' | 'unknown'`), 선택 `since`/`last_ok_at`/`next_at`(시간대가 있는 시각 문자열, 표시용이며 판단에 쓰지 않음), 선택 `reason`(정제 후 160자 이하). 형식 오류는 `22023`이며 아무것도 저장하지 않는다.
 - **`op_cockpit` 출력**:
   - `machines`: `sort_order, id` 순. 각 항목은 `id`, `name`, `seen_at`, `silent`(bool), `silent_seconds`(정수 또는 `null`), `commits`, `programs`.
   - `open_incidents`: `resolved_at is null` 전체(`opened_at desc, id desc`). 각 항목에 `machine_name` 포함.
@@ -60,6 +60,7 @@
 ## 고장·무응답·보관·정제 규칙
 
 1. **프로그램 고장 집계**: `status = 'failed'`이면 `(machine, machine_id, program, name)` 고장을 열거나 갱신한다. 이미 열린 고장에서는 `since`가 비어 있지 않고 기존 `last_event_at`과 달라졌을 때만 `occurrences + 1`과 새 `revision`을 부여한다. `since`가 없거나 같으면 1분 폴링 중복으로 보아 `last_seen_at`만 갱신한다.
+   - `unknown`은 조회할 수 없는 상태다. 기계의 최근 보고 시각과 프로그램 목록은 갱신한다. 이 프로그램의 고장을 열거나 닫지 않으며 기존 고장의 횟수, 시각, 사유와 `revision`도 유지한다.
 2. **`failed -> stopped` 처리**: 고장이던 프로그램이 `stopped`가 되면 고장을 닫는다. 운영자가 문제를 확인하고 일부러 끈 뒤에도 고장이 열려 있으면 가짜 경보가 남고, 의도치 않게 꺼진 서비스는 기계 담당이 `failed`로 올리거나 조종석의 "멈춤" 표시로 바로 드러난다. 목록에서 빠진 프로그램의 열린 고장도 닫는다.
 3. **기계 3분 무응답 판단**: 단일 내부 함수 `_cockpit_settle_silence()`가 `seen_at is not null`이고 `seen_at < now() - interval '3 minutes'`인 기계에 `machine_silent` 고장을 연다(최초 보고 전에는 열지 않음). 봇의 `ax_incidents`와 superadmin의 `op_cockpit` 시작 시 부른다. 해당 기계의 다음 `control_sync`가 들어오면 즉시 닫힌다.
 4. **잠금과 `revision` 순서**: 기계 갱신과 무응답 정산은 `cockpit_machines`를 `id` 순으로 잠근다. `incidents.revision`을 채번하는 모든 쓰기와 `ax_incidents` 읽기는 트랜잭션 권고 잠금(`pg_advisory_xact_lock`)으로 직렬화해 동시 쓰기 중 더 작은 `revision`이 빠지지 않게 한다.
@@ -70,6 +71,7 @@
 
 1. 기계 A의 로그인(`session_user`)으로 `control_sync`를 부르면 기계 A만 갱신되고, 미등록 로그인은 `42501`이다.
 2. `control_sync`는 `programs`를 통째로 교체하며, 빠진 프로그램과 그 열린 고장을 닫는다.
+   - 처음부터 `unknown`이면 고장이 없어야 한다. `failed → unknown → unknown → ok`에서는 같은 고장이 마지막 보고에서만 닫혀야 한다.
 3. 같은 고장이 반복돼도 `incidents`는 한 줄이다. `control_sync`에서는 `since`가 바뀔 때만 `occurrences`와 `revision`이 오르고 `since`가 없거나 같으면 오르지 않는다. `failed -> ok`/`stopped`로 닫힌 뒤 다시 실패하면 새 줄이 열린다.
 4. `seen_at`이 3분을 넘기면 `ax_incidents` 또는 `op_cockpit` 호출 시 `machine_silent` 고장이 한 줄 열리고, 다음 `control_sync`에서 닫힌다. 최초 보고 전(`seen_at is null`) 기계는 열리지 않는다.
 5. `op_cockpit`은 `superadmin`만 `ok`를 받고 `admin`/`owner`/`member`/만료 세션은 모두 `42501`이다.
