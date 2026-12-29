@@ -229,6 +229,9 @@ declare
   v_reason text;
   v_inc ssc.incidents;
 begin
+  -- Before this report counts: a silence that ends with it, or one of another machine, is history
+  -- also when nobody looked. It comes first, because it locks the machines in the order of their ids.
+  perform ssc._cockpit_settle_silence();
   select * into m from ssc.cockpit_machines where login = session_user for update;
   if not found then
     raise exception 'unknown control login' using errcode = '42501';
