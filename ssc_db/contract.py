@@ -3,6 +3,8 @@ import psycopg
 
 # Status values in control_sync and op_cockpit. Unknown preserves any open incident.
 PROGRAM_STATUSES = ("ok", "stopped", "failed", "unknown")
+CONTROL_ACTIONS = ("restart", "start", "stop", "run")
+CONTROL_REQUEST_STATES = ("pending", "taken", "done", "failed", "expired", "unanswered")
 
 # Who may execute a function of schema ssc, by the prefix of its name.
 CALLERS = {"web_": {"ssc_web"}, "op_": {"ssc_web"}, "ax_": {"ssc_ax"}, "tcad_": {"ssc_tcad"}, "control_": {"ssc_control"}, "_": set()}
@@ -17,7 +19,7 @@ CONTRACT = {
         "op_members", "op_update_member", "op_cancel", "op_set_open", "op_set_resource", "op_stop_calculation",
         "op_withdraw", "op_end_team", "op_days_after",
         "op_equipment_update_item", "op_equipment_reserve", "op_equipment_resolve", "op_equipment_set_locker",
-        "op_cockpit"},
+        "op_cockpit", "op_control_request"},
     "ssc_ax": {
         "ax_register_member", "ax_set_active", "ax_members",
         "ax_machines", "ax_reserve", "ax_change_end", "ax_cancel", "ax_take_over",
@@ -29,7 +31,7 @@ CONTRACT = {
         "tcad_machines", "tcad_reserve", "tcad_change_end", "tcad_cancel", "tcad_take_over",
         "tcad_stop_calculation", "tcad_sync"},
     "ssc_control": {
-        "control_sync"},
+        "control_sync", "control_take", "control_finish"},
 }
 # Each function of schema ssc, its prefix, and every way a role other than a superuser holds it.
 # A role that can log in counts only for a direct grant: ax-server's login is a member of ssc_ax, and that is no fault.

@@ -6,9 +6,9 @@ import psycopg
 from psycopg import conninfo, sql
 from psycopg.types.json import Jsonb
 
-from ssc_db.contract import PROGRAM_STATUSES
+from ssc_db.contract import CONTROL_ACTIONS, CONTROL_REQUEST_STATES, PROGRAM_STATUSES
 from ssc_db.rest import rpc, token
-from stack import assert_test_database, digest, stack, wait_for_lock
+from stack import assert_test_database, digest, race, stack, wait_for_lock
 
 
 class CockpitTest(unittest.TestCase):
@@ -33,7 +33,7 @@ class CockpitTest(unittest.TestCase):
     def setUp(self):
         with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
             assert_test_database(conn.execute("select current_database()").fetchone()[0])
-            conn.execute("truncate ssc.incidents, ssc.members restart identity cascade")
+            conn.execute("truncate ssc.cockpit_requests, ssc.incidents, ssc.members restart identity cascade")
             conn.execute("alter sequence ssc.incident_revision_seq restart with 1")
             conn.execute("update ssc.cockpit_machines set seen_at = null, commits = '{}'::jsonb, programs = '[]'::jsonb")
 
@@ -51,7 +51,7 @@ class CockpitTest(unittest.TestCase):
             )
         return seed
 
-    def sync_as(self, role: str, payload: dict):
+    def _as_control(self, role: str, statement: str, params: tuple = ()):
         # Rocky runs as postgres over a peer-only Unix socket. SET ROLE would
         # leave session_user unchanged. The TCP suite still uses real logins.
         url = self.stack.owner_url
@@ -63,10 +63,30 @@ class CockpitTest(unittest.TestCase):
             if local:
                 conn.execute(sql.SQL("set session authorization {}").format(sql.Identifier(role)))
             self.assertEqual(conn.execute("select session_user, current_user").fetchone(), (role, role))
-            return conn.execute("select ssc.control_sync(%s)", (Jsonb(payload),)).fetchone()[0]
+            return conn.execute(statement, params).fetchone()[0]
+
+    def sync_as(self, role: str, payload: dict):
+        return self._as_control(role, "select ssc.control_sync(%s)", (Jsonb(payload),))
+
+    def take_as(self, role: str):
+        return self._as_control(role, "select ssc.control_take()")
+
+    def finish_as(self, role: str, req_id, ok, message=None):
+        return self._as_control(role, "select ssc.control_finish(%s, %s, %s)", (req_id, ok, message))
 
     def cockpit(self, seed: str):
         return rpc(self.stack, "op_cockpit", self.web, {"p_token_hash": digest(seed)})
+
+    def control_request(self, seed: str, machine: str, program: str, action: str, reason=None):
+        body = {
+            "p_token_hash": digest(seed),
+            "p_machine": machine,
+            "p_program": program,
+            "p_action": action,
+        }
+        if reason is not None:
+            body["p_reason"] = reason
+        return rpc(self.stack, "op_control_request", self.web, body)
 
     def ax_incidents(self, after: int = 0, limit: int = 100):
         return rpc(self.stack, "ax_incidents", self.ax, {"p_after": after, "p_limit": limit})
@@ -393,3 +413,404 @@ class CockpitTest(unittest.TestCase):
         })
         self.assertEqual(status, 200)
         self.assertEqual([m["id"] for m in body["machines"]], ["pc"])
+
+    def test_control_sync_actions_are_optional_and_validated(self):  # CP-4 01
+        top = self.member(1, role="superadmin")
+        self.assertEqual(set(CONTROL_ACTIONS), {"restart", "start", "stop", "run"})
+        self.sync_as("ssc_control_pc", {
+            "programs": [
+                {"name": "legacy-svc", "label": "구 에이전트", "kind": "service", "status": "ok"},
+                {"name": "agent", "label": "예약 관리", "kind": "service", "status": "ok",
+                 "actions": ["restart", "stop"]},
+                {"name": "backup", "label": "백업", "kind": "timer", "status": "ok",
+                 "actions": ["run"]},
+            ],
+        })
+        _, view = self.cockpit(top)
+        pc = next(m for m in view["machines"] if m["id"] == "pc")
+        by_name = {p["name"]: p for p in pc["programs"]}
+        self.assertEqual(by_name["legacy-svc"]["actions"], [])
+        self.assertEqual(by_name["agent"]["actions"], ["restart", "stop"])
+        self.assertEqual(by_name["backup"]["actions"], ["run"])
+        self.assertIsNone(by_name["legacy-svc"]["request"])
+
+        # Pre-CP-4 JSONB rows stored without an 'actions' key still return actions: []
+        with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+            conn.execute(
+                "update ssc.cockpit_machines set programs = %s where id = 'db'",
+                (Jsonb([{"name": "postgresql", "label": "DB", "kind": "service", "status": "ok",
+                         "since": None, "last_ok_at": None, "next_at": None, "reason": None}]),),
+            )
+        _, view2 = self.cockpit(top)
+        db = next(m for m in view2["machines"] if m["id"] == "db")
+        self.assertEqual(db["programs"][0]["actions"], [])
+        self.assertIsNone(db["programs"][0]["request"])
+
+        bad_actions = [
+            "restart",
+            ["reload"],
+            ["restart", "restart"],
+            [1],
+            ["restart", "start", "stop", "run", "restart"],
+        ]
+        for bad in bad_actions:
+            with self.subTest(bad=bad):
+                with self.assertRaises(psycopg.errors.InvalidParameterValue):
+                    self.sync_as("ssc_control_laptop", {
+                        "programs": [
+                            {"name": "bot", "label": "봇", "kind": "service", "status": "ok", "actions": bad},
+                        ],
+                    })
+        with psycopg.connect(self.stack.owner_url) as conn:
+            self.assertIsNone(conn.execute("select seen_at from ssc.cockpit_machines where id = 'laptop'").fetchone()[0])
+
+    def test_op_control_request_auth_and_validation(self):  # CP-4 02
+        top = self.member(1, role="superadmin")
+        admin = self.member(2, role="admin")
+        owner = self.member(3, role="owner")
+        member = self.member(4, role="member")
+        inactive = self.member(5, role="superadmin", active=False)
+
+        self.sync_as("ssc_control_pc", {
+            "programs": [
+                {"name": "agent", "label": "TCAD 에이전트", "kind": "service", "status": "ok",
+                 "actions": ["restart", "stop"]},
+                {"name": "readonly", "label": "읽기 전용", "kind": "service", "status": "ok"},
+            ],
+        })
+
+        for seed in (admin, owner, member, inactive, "unknown-session"):
+            with self.subTest(seed=seed):
+                status, body = self.control_request(seed, "pc", "agent", "restart")
+                self.assertEqual((status, body["code"]), (403, "42501"))
+
+        for bad_args in (
+            ("pc", "agent", "reload"),
+            ("pc", "BAD NAME", "restart"),
+            ("   ", "agent", "restart"),
+        ):
+            with self.subTest(bad_args=bad_args):
+                status, body = self.control_request(top, *bad_args)
+                self.assertEqual((status, body["code"]), (400, "22023"))
+
+        # Unknown machine -> not_allowed
+        self.assertEqual(self.control_request(top, "ghost", "agent", "restart"), (200, {"result": "not_allowed"}))
+        # Never-seen machine -> silent
+        self.assertEqual(self.control_request(top, "laptop", "bot", "restart"), (200, {"result": "silent"}))
+        # Program not reported or action not in program's actions -> not_allowed
+        self.assertEqual(self.control_request(top, "pc", "missing", "restart"), (200, {"result": "not_allowed"}))
+        self.assertEqual(self.control_request(top, "pc", "readonly", "restart"), (200, {"result": "not_allowed"}))
+        self.assertEqual(self.control_request(top, "pc", "agent", "run"), (200, {"result": "not_allowed"}))
+
+        # stop without reason or with blank/control-only reason -> reason_required
+        self.assertEqual(self.control_request(top, "pc", "agent", "stop"), (200, {"result": "reason_required"}))
+        self.assertEqual(self.control_request(top, "pc", "agent", "stop", "  \n\t\x1b "),
+                         (200, {"result": "reason_required"}))
+
+        # stop with reason -> ok, reason sanitized (newline/control stripped, 160-char trim, no trailing space)
+        dirty_reason = ("x" * 159) + " tail\nignored"
+        status, body = self.control_request(top, "pc", "agent", "stop", dirty_reason)
+        self.assertEqual((status, body["result"]), (200, "ok"))
+        self.assertEqual(body["request"]["action"], "stop")
+        self.assertEqual(body["request"]["state"], "pending")
+        self.assertEqual(body["request"]["reason"], "x" * 159)
+        self.assertEqual(body["request"]["requested_by"], "Member 1")
+        self.assertEqual(body["request"]["label"], "TCAD 에이전트")
+
+        # Machine silent over 3 minutes -> silent
+        with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+            conn.execute("update ssc.cockpit_machines set seen_at = now() - interval '4 minutes' where id = 'pc'")
+        self.assertEqual(self.control_request(top, "pc", "agent", "restart"), (200, {"result": "silent"}))
+
+    def test_op_control_request_dedup_and_concurrent_race(self):  # CP-4 02 (concurrency)
+        top = self.member(1, role="superadmin")
+        self.sync_as("ssc_control_pc", {
+            "programs": [
+                {"name": "svc-a", "label": "서비스 A", "kind": "service", "status": "ok", "actions": ["restart"]},
+                {"name": "svc-b", "label": "서비스 B", "kind": "service", "status": "ok", "actions": ["restart"]},
+            ],
+        })
+
+        # Deterministic two-connection lock race against cockpit_requests_open_idx
+        call = ("select ssc.op_control_request(%s::bytea, 'pc', 'svc-a', 'restart', null)", (digest(top),))
+
+        def run_second():
+            with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+                return conn.execute(*call).fetchone()[0]
+
+        with ThreadPoolExecutor(1) as pool, psycopg.connect(self.stack.owner_url, autocommit=True) as observer:
+            with psycopg.connect(self.stack.owner_url) as first:
+                ans1 = first.execute(*call).fetchone()[0]
+                second = pool.submit(run_second)
+                wait_for_lock(observer)
+                first.commit()
+            ans2 = second.result(30)
+        self.assertEqual((ans1["result"], ans2["result"]), ("ok", "ok"))
+        self.assertEqual(ans1["request"]["id"], ans2["request"]["id"])
+
+        # Simultaneous burst race on a second program
+        burst = race(
+            self.stack.owner_url,
+            [("select ssc.op_control_request(%s::bytea, 'pc', 'svc-b', 'restart', null)", (digest(top),))] * 2,
+        )
+        self.assertEqual([r["result"] for r in burst], ["ok", "ok"])
+        self.assertEqual(burst[0]["request"]["id"], burst[1]["request"]["id"])
+        self.assertNotEqual(burst[0]["request"]["id"], ans1["request"]["id"])
+
+        # Sequential repeat click also returns the same open request
+        status, ans3 = self.control_request(top, "pc", "svc-a", "restart")
+        self.assertEqual((status, ans3["result"], ans3["request"]["id"]), (200, "ok", ans1["request"]["id"]))
+
+        with psycopg.connect(self.stack.owner_url) as conn:
+            self.assertEqual(conn.execute("select count(*) from ssc.cockpit_requests").fetchone()[0], 2)
+
+    def test_op_control_request_other_action_is_busy_and_an_ended_one_makes_room(self):  # CP-4 02
+        top = self.member(1, role="superadmin")
+        self.sync_as("ssc_control_pc", {"programs": [
+            {"name": "svc", "label": "서비스", "kind": "service", "status": "ok", "actions": ["restart", "stop"]}]})
+        _, open_one = self.control_request(top, "pc", "svc", "restart")
+        _, other = self.control_request(top, "pc", "svc", "stop", "점검")
+        self.assertEqual((other["result"], other["request"]["id"], other["request"]["action"]),
+                         ("busy", open_one["request"]["id"], "restart"))
+
+        # The machine ends the open request while a new press is on its way: the press must become a new request.
+        self.assertEqual(self.take_as("ssc_control_pc")["request"]["id"], open_one["request"]["id"])
+        call = ("select ssc.op_control_request(%s::bytea, 'pc', 'svc', 'restart', null)", (digest(top),))
+
+        def press():
+            with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+                return conn.execute(*call).fetchone()[0]
+
+        with ThreadPoolExecutor(1) as pool, psycopg.connect(self.stack.owner_url, autocommit=True) as observer:
+            with psycopg.connect(self.stack.owner_url) as machine:
+                machine.execute("update ssc.cockpit_requests set state = 'done', finished_at = now() where id = %s",
+                                (open_one["request"]["id"],))
+                second = pool.submit(press)
+                wait_for_lock(observer)
+                machine.commit()
+            new = second.result(30)
+        self.assertEqual((new["result"], new["request"]["state"]), ("ok", "pending"))
+        self.assertNotEqual(new["request"]["id"], open_one["request"]["id"])
+
+        # A clock that went back must not hide the open request behind an older one.
+        with psycopg.connect(self.stack.owner_url) as conn:
+            conn.execute("update ssc.cockpit_requests set requested_at = now() + interval '1 minute' where id = %s",
+                         (open_one["request"]["id"],))
+        _, view = self.cockpit(top)
+        shown = next(m for m in view["machines"] if m["id"] == "pc")["programs"][0]["request"]
+        self.assertEqual((shown["id"], view["recent_requests"][0]["id"]), (new["request"]["id"],) * 2)
+
+    def test_control_take_fifo_isolation_once_and_expiry(self):  # CP-4 03
+        top = self.member(1, role="superadmin")
+        self.sync_as("ssc_control_pc", {
+            "programs": [
+                {"name": "svc-1", "label": "첫째", "kind": "service", "status": "ok", "actions": ["restart"]},
+                {"name": "svc-2", "label": "둘째", "kind": "service", "status": "ok", "actions": ["start"]},
+                {"name": "svc-old", "label": "만료", "kind": "service", "status": "ok", "actions": ["restart"]},
+            ],
+        })
+        self.sync_as("ssc_control_db", {
+            "programs": [
+                {"name": "postgrest", "label": "PostgREST", "kind": "service", "status": "ok", "actions": ["restart"]},
+            ],
+        })
+
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            self.take_as("ssc_control_stranger")
+        self.assertEqual(self.take_as("ssc_control_pc"), {"result": "ok", "request": None})
+
+        _, r_old = self.control_request(top, "pc", "svc-old", "restart")
+        _, r1 = self.control_request(top, "pc", "svc-1", "restart")
+        _, r2 = self.control_request(top, "pc", "svc-2", "start")
+        _, r_db = self.control_request(top, "db", "postgrest", "restart")
+
+        # Age svc-old past 5 minutes -> op_cockpit shows expired, control_take expires & skips it
+        with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+            conn.execute(
+                "update ssc.cockpit_requests set requested_at = now() - interval '6 minutes' where id = %s",
+                (r_old["request"]["id"],),
+            )
+        _, view = self.cockpit(top)
+        pc = next(m for m in view["machines"] if m["id"] == "pc")
+        old_prog = next(p for p in pc["programs"] if p["name"] == "svc-old")
+        self.assertEqual(old_prog["request"]["state"], "expired")
+
+        # Machine isolation: db takes only postgrest, exact 3 keys, never twice
+        t_db = self.take_as("ssc_control_db")
+        self.assertEqual(t_db, {"result": "ok", "request": {
+            "id": r_db["request"]["id"], "program": "postgrest", "action": "restart",
+        }})
+        self.assertEqual(self.take_as("ssc_control_db"), {"result": "ok", "request": None})
+
+        # FIFO oldest valid first, never redelivered
+        t1 = self.take_as("ssc_control_pc")
+        self.assertEqual(t1, {"result": "ok", "request": {
+            "id": r1["request"]["id"], "program": "svc-1", "action": "restart",
+        }})
+        t2 = self.take_as("ssc_control_pc")
+        self.assertEqual(t2, {"result": "ok", "request": {
+            "id": r2["request"]["id"], "program": "svc-2", "action": "start",
+        }})
+        self.assertEqual(self.take_as("ssc_control_pc"), {"result": "ok", "request": None})
+
+        with psycopg.connect(self.stack.owner_url) as conn:
+            row = conn.execute(
+                "select state, taken_at, finished_at from ssc.cockpit_requests where id = %s",
+                (r_old["request"]["id"],),
+            ).fetchone()
+        self.assertEqual(row[0], "expired")
+        self.assertIsNone(row[1])
+        self.assertIsNotNone(row[2])
+
+        # After expiry, a new request for svc-old is allowed and gets a new id
+        status, r_new = self.control_request(top, "pc", "svc-old", "restart")
+        self.assertEqual((status, r_new["result"]), (200, "ok"))
+        self.assertNotEqual(r_new["request"]["id"], r_old["request"]["id"])
+
+    def test_control_finish_ownership_idempotency_sanitization_and_unanswered(self):  # CP-4 04
+        top = self.member(1, role="superadmin")
+        self.sync_as("ssc_control_pc", {
+            "programs": [
+                {"name": "svc-ok", "label": "성공", "kind": "service", "status": "ok", "actions": ["restart"]},
+                {"name": "svc-fail", "label": "실패", "kind": "service", "status": "ok", "actions": ["restart"]},
+                {"name": "svc-hang", "label": "무응답", "kind": "service", "status": "ok", "actions": ["restart"]},
+            ],
+        })
+
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            self.finish_as("ssc_control_stranger", 1, True, None)
+        with self.assertRaises(psycopg.errors.InvalidParameterValue):
+            self.finish_as("ssc_control_pc", None, True, None)
+        with self.assertRaises(psycopg.errors.InvalidParameterValue):
+            self.finish_as("ssc_control_pc", 1, None, None)
+
+        _, r_ok = self.control_request(top, "pc", "svc-ok", "restart")
+        req_ok = r_ok["request"]["id"]
+        # Untaken (pending) request cannot be finished
+        self.assertEqual(self.finish_as("ssc_control_pc", req_ok, True, "too early"), {"result": "not_found"})
+
+        self.assertEqual(self.take_as("ssc_control_pc")["request"]["id"], req_ok)
+        # Another machine cannot finish pc's request
+        self.assertEqual(self.finish_as("ssc_control_db", req_ok, True, "wrong host"), {"result": "not_found"})
+
+        # First finish succeeds and sanitizes message
+        dirty = "done\r\n\x1b[32m" + ("m" * 170)
+        self.assertEqual(self.finish_as("ssc_control_pc", req_ok, True, dirty), {"result": "ok"})
+        with psycopg.connect(self.stack.owner_url) as conn:
+            first_state, first_finished, first_msg = conn.execute(
+                "select state, finished_at, message from ssc.cockpit_requests where id = %s",
+                (req_ok,),
+            ).fetchone()
+        self.assertEqual(first_state, "done")
+        self.assertIsNotNone(first_finished)
+        self.assertEqual(len(first_msg), 160)
+        self.assertNotIn("\n", first_msg)
+        self.assertNotIn("\x1b", first_msg)
+
+        # Idempotent retry with same answer returns ok without changing finished_at or message
+        self.assertEqual(self.finish_as("ssc_control_pc", req_ok, True, dirty), {"result": "ok"})
+        with psycopg.connect(self.stack.owner_url) as conn:
+            again = conn.execute(
+                "select state, finished_at, message from ssc.cockpit_requests where id = %s",
+                (req_ok,),
+            ).fetchone()
+        self.assertEqual(again, (first_state, first_finished, first_msg))
+
+        # Conflicting answer after finish returns not_found and leaves row unchanged
+        self.assertEqual(self.finish_as("ssc_control_pc", req_ok, False, "changed"), {"result": "not_found"})
+        with psycopg.connect(self.stack.owner_url) as conn:
+            self.assertEqual(
+                conn.execute("select state, message from ssc.cockpit_requests where id = %s", (req_ok,)).fetchone(),
+                ("done", first_msg),
+            )
+
+        # Failure path
+        _, r_fail = self.control_request(top, "pc", "svc-fail", "restart")
+        req_fail = r_fail["request"]["id"]
+        self.assertEqual(self.take_as("ssc_control_pc")["request"]["id"], req_fail)
+        self.assertEqual(self.finish_as("ssc_control_pc", req_fail, False, "exit-code (1)"), {"result": "ok"})
+        _, view_fail = self.cockpit(top)
+        pc = next(m for m in view_fail["machines"] if m["id"] == "pc")
+        fail_prog = next(p for p in pc["programs"] if p["name"] == "svc-fail")
+        self.assertEqual((fail_prog["request"]["state"], fail_prog["request"]["message"]), ("failed", "exit-code (1)"))
+
+        # Taken for > 2 minutes without finish -> displayed as unanswered, and retry creates a new request
+        _, r_hang = self.control_request(top, "pc", "svc-hang", "restart")
+        req_hang = r_hang["request"]["id"]
+        self.assertEqual(self.take_as("ssc_control_pc")["request"]["id"], req_hang)
+        with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+            conn.execute(
+                "update ssc.cockpit_requests set taken_at = now() - interval '3 minutes' where id = %s",
+                (req_hang,),
+            )
+        _, view_hang = self.cockpit(top)
+        pc = next(m for m in view_hang["machines"] if m["id"] == "pc")
+        hang_prog = next(p for p in pc["programs"] if p["name"] == "svc-hang")
+        self.assertEqual(hang_prog["request"]["state"], "unanswered")
+        recent_hang = next(r for r in view_hang["recent_requests"] if r["id"] == req_hang)
+        self.assertEqual(recent_hang["state"], "unanswered")
+
+        status, r_retry = self.control_request(top, "pc", "svc-hang", "restart")
+        self.assertEqual((status, r_retry["result"]), (200, "ok"))
+        self.assertNotEqual(r_retry["request"]["id"], req_hang)
+        self.assertEqual(self.finish_as("ssc_control_pc", req_hang, True, "late"), {"result": "not_found"})
+
+    def test_op_cockpit_request_shapes_and_recent_requests_cap_50(self):  # CP-4 05
+        top = self.member(1, role="superadmin")
+        self.sync_as("ssc_control_pc", {
+            "programs": [
+                {"name": "agent", "label": "TCAD 예약", "kind": "service", "status": "ok", "actions": ["restart"]},
+            ],
+        })
+        _, created = self.control_request(top, "pc", "agent", "restart", "점검")
+        req_id = created["request"]["id"]
+        self.assertEqual(self.take_as("ssc_control_pc")["request"]["id"], req_id)
+        self.assertEqual(self.finish_as("ssc_control_pc", req_id, True, "ok"), {"result": "ok"})
+
+        _, view = self.cockpit(top)
+        self.assertEqual(
+            set(view.keys()),
+            {"result", "now", "machines", "open_incidents", "recent_resolved", "recent_requests"},
+        )
+        pc = next(m for m in view["machines"] if m["id"] == "pc")
+        self.assertEqual(
+            set(pc.keys()),
+            {"id", "name", "seen_at", "silent", "silent_seconds", "commits", "programs"},
+        )
+        prog = pc["programs"][0]
+        self.assertEqual(
+            set(prog.keys()),
+            {"name", "label", "kind", "status", "since", "last_ok_at", "next_at", "reason", "actions", "request"},
+        )
+        req_keys = {"id", "action", "state", "reason", "message", "requested_at", "finished_at", "requested_by"}
+        self.assertEqual(set(prog["request"].keys()), req_keys)
+        self.assertIn(prog["request"]["state"], CONTROL_REQUEST_STATES)
+        self.assertEqual(
+            set(view["recent_requests"][0].keys()),
+            req_keys | {"machine_id", "machine_name", "program", "label"},
+        )
+        self.assertEqual(view["recent_requests"][0]["label"], "TCAD 예약")
+
+        # Removing the program from snapshot still keeps its label in recent_requests
+        self.sync_as("ssc_control_pc", {"programs": []})
+        _, view_removed = self.cockpit(top)
+        self.assertEqual(view_removed["recent_requests"][0]["label"], "TCAD 예약")
+
+        # Cap at 50 newest-first
+        with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+            mid = conn.execute("select id from ssc.members limit 1").fetchone()[0]
+            for i in range(55):
+                conn.execute(
+                    "insert into ssc.cockpit_requests "
+                    "(machine_id, program, label, action, requested_by, requested_at, taken_at, finished_at, state) "
+                    "values ('pc', 'agent', 'TCAD 예약', 'restart', %s, "
+                    "now() + (%s * interval '1 second'), now() + (%s * interval '1 second'), "
+                    "now() + (%s * interval '1 second'), 'done')",
+                    (mid, i + 1, i + 1, i + 1),
+                )
+        _, view_cap = self.cockpit(top)
+        recent = view_cap["recent_requests"]
+        self.assertEqual(len(recent), 50)
+        ids = [r["id"] for r in recent]
+        self.assertEqual(ids, sorted(ids, reverse=True))
+        self.assertNotIn(req_id, ids)
