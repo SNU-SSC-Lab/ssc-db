@@ -1,0 +1,87 @@
+# SPEC-0006 · 조종석 상태와 고장 (CP-1)
+
+- Status: Draft
+- Related RFC / ADR: [ADR-0001](../ADR/0001-sql-functions-are-the-contract.md), [SPEC-0001](./0001-club-record-db.md), [SPEC-0002](./0002-machine-reservations.md)
+- Owner: 저장소 책임자
+
+## 범위와 제외 범위
+
+- 범위(CP-1): 기계별 프로그램 최신 상태, 배포 커밋, 고장 집계와 알림 피드(`migrations/0009_cockpit.sql`, `functions/cockpit.sql`). 역할 `ssc_control` 1개, 새 표 2개, 역할별 `SECURITY DEFINER` 함수 5개.
+- 기존 예약 표(`ssc.machines`)와 예약 함수는 한 줄도 바꾸지 않는다.
+- 제외: 켜고 끄기·실행·기록 요청(CP-4), 커밋 대조 화면(CP-5), 미리 보기·적용(CP-6), 사이트 오류 보고 함수(부를 곳이 생길 때 봇과 같은 모양으로 추가), 기계 담당 프로그램과 화면 구현.
+- 확장 여지: CP-4는 요청 표 하나를 더하고 `control_sync` 답에 요청 목록을 추가한다. CP-5/CP-6은 `cockpit_machines.commits`를 그대로 쓴다.
+
+## 표 (2개)
+
+두 표 모두 RLS를 켜고 정책을 두지 않으며, 어떤 역할에도 표 권한을 주지 않는다.
+
+1. **`ssc.cockpit_machines`** (기계별 최신 상태와 커밋, 이력 미저장)
+   - `id text primary key` (`^[a-z][a-z0-9_-]{0,63}$`)
+   - `name text not null` (1~200자)
+   - `login text not null unique` (`^[a-z][a-z0-9_]{0,62}$`, 기계마다 다른 PostgreSQL 로그인 역할 이름)
+   - `seen_at timestamptz` (`control_sync`가 마지막으로 성공한 DB `now()`. 최초 보고 전에는 `null`)
+   - `commits jsonb not null default '{}'` (모듈별 커밋 객체)
+   - `programs jsonb not null default '[]'` (1분마다 통째로 덮어쓰는 프로그램 목록. 빠진 프로그램은 즉시 사라짐)
+   - `sort_order int not null default 100`
+   - `0009`는 처음 세 줄(`db`, `pc`, `laptop`)을 넣는다. `seen_at`은 `null`로 시작한다.
+2. **`ssc.incidents`** (고장 하나 = 한 줄, 봇 알림 커서 겸용)
+   - `id bigint generated always as identity primary key`
+   - `revision bigint not null default nextval('ssc.incident_revision_seq')` (고장이 열리거나 횟수가 오르거나 닫힐 때마다 단조 증가)
+   - `source text not null check (source in ('machine', 'bot'))`
+   - `machine_id text references ssc.cockpit_machines(id)` (`source = 'machine'`일 때만 not null)
+   - `kind text not null check (kind in ('program', 'machine_silent', 'module_error'))` (`source = 'machine'`이면 `program`/`machine_silent`, `'bot'`이면 `module_error`)
+   - `subject text not null` (`^[a-z0-9][a-z0-9._@:/-]{0,63}$`, 프로그램 `name` · 기계 `id` · 봇 오류 키)
+   - `label text not null` (1~80자), `reason text` (160자 이하 한 줄, nullable)
+   - `opened_at`, `last_seen_at`, `last_event_at` (`timestamptz`), `occurrences int not null default 1`, `resolved_at timestamptz`
+   - 부분 고유 인덱스: `(source, coalesce(machine_id, ''), kind, subject) where resolved_at is null` — 같은 열린 고장은 절대 두 줄이 되지 않는다.
+   - 고유 인덱스 `incidents_revision_idx (revision)`, 부분 인덱스 `incidents_resolved_at_idx (resolved_at) where resolved_at is not null`.
+
+## 역할과 함수 계약 (5개)
+
+`ssc_db/contract.py`에 `"control_": {"ssc_control"}`을 더한다. `ssc_control`은 `NOLOGIN`이며 PostgREST(`ssc_rest`)는 멤버가 아니다. 기계마다 개별 `LOGIN INHERIT` 역할(Git 밖에서 생성)이 `ssc_control`에 속한다.
+
+| 함수 | 역할 | 인자 | `result` / 권한 |
+| --- | --- | --- | --- |
+| `control_sync` | `ssc_control` | `p_payload jsonb` | `ok`(`now`). `session_user`와 `cockpit_machines.login`이 일치하는 기계만 갱신. 미등록 로그인은 `42501`. 기계 ID 인자 없음 |
+| `op_cockpit` | `ssc_web` | `p_token_hash bytea` | `ok`(`now`, `machines`, `open_incidents`, `recent_resolved`). **superadmin 전용**(`member`/`owner`/`admin`/만료 세션 모두 `42501`) |
+| `ax_incidents` | `ssc_ax` | `p_after bigint`, `p_limit int` | `ok`(`incidents`). `p_limit` 1~500(밖이면 `22023`). `revision > p_after`인 고장을 `revision` 순으로 반환 |
+| `ax_report_incident` | `ssc_ax` | `p_subject text`, `p_label text`, `p_reason text` | `opened` / `repeated` (`id`, `revision`, `occurrences`). `source = 'bot'` 고정 |
+| `ax_resolve_incident` | `ssc_ax` | `p_subject text` | `resolved` (`id`, `revision`) / `unchanged`. `source = 'bot'` 고정 |
+
+- **`control_sync` 입력 `p_payload`**: `taken_at`은 받지 않는다(`seen_at`은 언제나 DB `now()`).
+  - `commits`(선택 object): 키 `^[a-z0-9_-]{1,32}$`, 값 `^[0-9a-f]{7,40}$`.
+  - `programs`(필수 배열, 최대 100개, `name` 중복 금지): 각 원소는 `name`(`^[a-z0-9][a-z0-9._@-]{0,63}$`), `label`(정제 후 1~80자), `kind`(`'service' | 'timer'`), `status`(`'ok' | 'stopped' | 'failed' | 'unknown'`), 선택 `since`/`last_ok_at`/`next_at`(시간대가 있는 시각 문자열, 표시용이며 판단에 쓰지 않음), 선택 `reason`(정제 후 160자 이하). 형식 오류는 `22023`이며 아무것도 저장하지 않는다.
+- **`op_cockpit` 출력**:
+  - `machines`: `sort_order, id` 순. 각 항목은 `id`, `name`, `seen_at`, `silent`(bool), `silent_seconds`(정수 또는 `null`), `commits`, `programs`.
+  - `open_incidents`: `resolved_at is null` 전체(`opened_at desc, id desc`). 각 항목에 `machine_name` 포함.
+  - `recent_resolved`: 최근 7일 내 끝난 고장 최대 50건(`resolved_at desc, id desc`).
+- **`ax_incidents` 출력**: 각 항목은 `id`, `revision`, `source`, `machine_id`, `machine_name`, `kind`, `subject`, `label`, `reason`, `opened_at`, `last_seen_at`, `occurrences`, `resolved_at`. 봇은 `revision`을 커서로 두고 `id`별로 Slack 글 하나를 갱신한다(`resolved_at is not null`이면 "복구").
+
+## 고장·무응답·보관·정제 규칙
+
+1. **프로그램 고장 집계**: `status = 'failed'`이면 `(machine, machine_id, program, name)` 고장을 열거나 갱신한다. 이미 열린 고장에서는 `since`가 비어 있지 않고 기존 `last_event_at`과 달라졌을 때만 `occurrences + 1`과 새 `revision`을 부여한다. `since`가 없거나 같으면 1분 폴링 중복으로 보아 `last_seen_at`만 갱신한다.
+   - `unknown`은 조회할 수 없는 상태다. 기계의 최근 보고 시각과 프로그램 목록은 갱신한다. 이 프로그램의 고장을 열거나 닫지 않으며 기존 고장의 횟수, 시각, 사유와 `revision`도 유지한다.
+2. **`failed -> stopped` 처리**: 고장이던 프로그램이 `stopped`가 되면 고장을 닫는다. 운영자가 문제를 확인하고 일부러 끈 뒤에도 고장이 열려 있으면 가짜 경보가 남고, 의도치 않게 꺼진 서비스는 기계 담당이 `failed`로 올리거나 조종석의 "멈춤" 표시로 바로 드러난다. 목록에서 빠진 프로그램의 열린 고장도 닫는다.
+3. **기계 3분 무응답 판단**: 단일 내부 함수 `_cockpit_settle_silence()`가 `seen_at is not null`이고 `seen_at < now() - interval '3 minutes'`인 기계에 `machine_silent` 고장을 연다(최초 보고 전에는 열지 않음). 봇의 `ax_incidents`와 superadmin의 `op_cockpit` 시작 시 부른다. 해당 기계의 다음 `control_sync`가 들어오면 즉시 닫힌다.
+4. **잠금과 `revision` 순서**: 기계 갱신과 무응답 정산은 `cockpit_machines`를 `id` 순으로 잠근다. `incidents.revision`을 채번하는 모든 쓰기와 `ax_incidents` 읽기는 트랜잭션 권고 잠금(`pg_advisory_xact_lock`)으로 직렬화해 동시 쓰기 중 더 작은 `revision`이 빠지지 않게 한다.
+5. **보내는 쪽의 약속과 `reason` 정제**: 기계 담당은 systemd 결과 낱말(`exit-code`, `timeout`, `oom-kill`과 종료 번호)로만 까닭을 만들고 로그 원문은 보내지 않는다. DB는 방어선으로 제어 문자(`U+0000`–`U+001F`, `U+007F`–`U+009F`, `U+2028`, `U+2029`)와 줄바꿈을 공백으로 바꾸고 연속 공백을 줄여 **160자**로 자른다. 비면 `null`.
+6. **끝난 고장 보관**: `resolved_at < now() - interval '1 year'`인 행을 `control_sync`와 `_cockpit_settle_silence`가 지운다(`machine_samples`의 30일 정리와 같은 방식).
+
+## 수락 기준 (CP-1)
+
+1. 기계 A의 로그인(`session_user`)으로 `control_sync`를 부르면 기계 A만 갱신되고, 미등록 로그인은 `42501`이다.
+2. `control_sync`는 `programs`를 통째로 교체하며, 빠진 프로그램과 그 열린 고장을 닫는다.
+   - 처음부터 `unknown`이면 고장이 없어야 한다. `failed → unknown → unknown → ok`에서는 같은 고장이 마지막 보고에서만 닫혀야 한다.
+3. 같은 고장이 반복돼도 `incidents`는 한 줄이다. `control_sync`에서는 `since`가 바뀔 때만 `occurrences`와 `revision`이 오르고 `since`가 없거나 같으면 오르지 않는다. `failed -> ok`/`stopped`로 닫힌 뒤 다시 실패하면 새 줄이 열린다.
+4. `seen_at`이 3분을 넘기면 `ax_incidents` 또는 `op_cockpit` 호출 시 `machine_silent` 고장이 한 줄 열리고, 다음 `control_sync`에서 닫힌다. 최초 보고 전(`seen_at is null`) 기계는 열리지 않는다.
+5. `op_cockpit`은 `superadmin`만 `ok`를 받고 `admin`/`owner`/`member`/만료 세션은 모두 `42501`이다.
+6. `ax_incidents`는 `revision > p_after`인 고장을 `revision` 순으로 빠짐없이 주고, 동시 쓰기 중에도 더 작은 `revision`을 놓치지 않는다.
+7. `ax_report_incident`/`ax_resolve_incident`는 `source = 'bot'` 고장을 열고 횟수를 올리고 닫으며, `control_sync`의 `reason`과 동일하게 제어 문자·줄바꿈 제거 및 160자 절단이 적용된다.
+8. 1년 넘게 끝난 고장은 정리되고, 최근 끝난 고장은 `op_cockpit`의 `recent_resolved`에 남는다.
+9. 기존 예약 표와 함수는 변하지 않으며, `ssc_control`/`ssc_web`/`ssc_ax`/`ssc_tcad`는 자기 계약 함수 외 호출·표 직접 조회 시 모두 `42501`이다(`tests/test_contract.py`, `deploy/verify.py`, `deploy/backup_lib.py`).
+
+## rollout·rollback·관측
+
+- rollout: [SPEC-0001](./0001-club-record-db.md)의 순서를 따른다. `0008`까지 적용한 DB에도 `0009`가 안전하게 올라가고, `0002` 덤프 복구 대조도 통과한다.
+- rollback: 새 migration과 함수 파일로 고친다. 급하면 적용 전 덤프로 복구한다.
+- 관측: `ssc.cockpit_machines.seen_at`, `ssc.incidents`.

@@ -158,6 +158,19 @@ class MigrateTest(unittest.TestCase):
         self.assertEqual(migrate(self.url, log=quiet), [])
         self.assertEqual(self.scalar(rows), before)
 
+    def test_a_database_of_0008_gets_the_cockpit_tables_once(self):
+        with psycopg.connect(self.url) as conn:
+            self.apply_before(conn, "0009_cockpit.sql")
+            self.assertEqual(backup_lib._check_privileges(conn), [])
+        self.assertEqual(migrate(self.url, log=quiet), ALL[ALL.index("0009_cockpit.sql"):])
+        with psycopg.connect(self.url) as conn:
+            self.assertEqual(
+                conn.execute("select id, login, seen_at from ssc.cockpit_machines order by sort_order").fetchall(),
+                [("db", "ssc_control_db", None), ("pc", "ssc_control_pc", None), ("laptop", "ssc_control_laptop", None)],
+            )
+            self.assertEqual(backup_lib._check_privileges(conn), [])
+        self.assertEqual(migrate(self.url, log=quiet), [])
+
     def test_a_second_run_changes_no_table(self):
         columns = ("select string_agg(concat_ws(' ', attrelid::regclass, attname, atttypid::regtype, attnotnull), ', ' "
                    "order by attrelid, attnum) from pg_attribute join pg_class c on c.oid = attrelid "

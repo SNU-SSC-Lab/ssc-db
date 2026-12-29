@@ -121,6 +121,12 @@ def checks(rest: Rest, front: Rest, *, kid: str | None, site_key: str):
         )[0],
         403,
     )
+    # ssc_control may call control_sync, so 403 here means PostgREST could not become ssc_control at all.
+    yield (
+        "PostgREST cannot act as ssc_control",
+        rpc(rest, "control_sync", token("ssc_control", rest.jwt_secret, kid=kid), {"p_payload": {"programs": []}})[0],
+        403,
+    )
     yield "ssc_web cannot read a table", get(rest, "/members", web)[0], 403
     yield "ssc_web can ask about a session", rpc(rest, "web_session", web, unknown_session), (200, [])
 
@@ -131,6 +137,7 @@ def checks(rest: Rest, front: Rest, *, kid: str | None, site_key: str):
     yield "nginx hides table /members", get(front, "/members", web, headers=site_headers)[0], 404
     yield "nginx hides /rpc/ax_members", rpc(front, "ax_members", web, {}, headers=site_headers)[0], 404
     yield "nginx hides /rpc/tcad_machines", rpc(front, "tcad_machines", web, {}, headers=site_headers)[0], 404
+    yield "nginx hides /rpc/control_sync", rpc(front, "control_sync", web, {}, headers=site_headers)[0], 404
     yield "nginx rejects GET on RPC path", get(front, "/rpc/web_session", web, headers=site_headers)[0], 405
     yield "nginx rejects missing X-SSC-Site-Key", rpc(front, "web_session", web, unknown_session)[0], 401
     yield (

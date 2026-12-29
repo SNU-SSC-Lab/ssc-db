@@ -1,8 +1,11 @@
 """Who may call which function of schema ssc. The tests and deploy/ read it here."""
 import psycopg
 
+# Status values in control_sync and op_cockpit. Unknown preserves any open incident.
+PROGRAM_STATUSES = ("ok", "stopped", "failed", "unknown")
+
 # Who may execute a function of schema ssc, by the prefix of its name.
-CALLERS = {"web_": {"ssc_web"}, "op_": {"ssc_web"}, "ax_": {"ssc_ax"}, "tcad_": {"ssc_tcad"}, "_": set()}
+CALLERS = {"web_": {"ssc_web"}, "op_": {"ssc_web"}, "ax_": {"ssc_ax"}, "tcad_": {"ssc_tcad"}, "control_": {"ssc_control"}, "_": set()}
 # What each role may call. A caller finds nothing else.
 CONTRACT = {
     "ssc_web": {
@@ -13,16 +16,20 @@ CONTRACT = {
         "web_equipment_return", "web_equipment_extend",
         "op_members", "op_update_member", "op_cancel", "op_set_open", "op_set_resource", "op_stop_calculation",
         "op_withdraw", "op_end_team", "op_days_after",
-        "op_equipment_update_item", "op_equipment_reserve", "op_equipment_resolve", "op_equipment_set_locker"},
+        "op_equipment_update_item", "op_equipment_reserve", "op_equipment_resolve", "op_equipment_set_locker",
+        "op_cockpit"},
     "ssc_ax": {
         "ax_register_member", "ax_set_active", "ax_members",
         "ax_machines", "ax_reserve", "ax_change_end", "ax_cancel", "ax_take_over",
         "ax_my_reservations", "ax_reservation_events", "ax_upcoming_reservations", "ax_begin_request", "ax_finish_request",
         "ax_open_source", "ax_save_record", "ax_save_file_part", "ax_close_source", "ax_drop_source",
-        "ax_find_records", "ax_read_record", "ax_equipment_events"},
+        "ax_find_records", "ax_read_record", "ax_equipment_events",
+        "ax_incidents", "ax_report_incident", "ax_resolve_incident"},
     "ssc_tcad": {
         "tcad_machines", "tcad_reserve", "tcad_change_end", "tcad_cancel", "tcad_take_over",
         "tcad_stop_calculation", "tcad_sync"},
+    "ssc_control": {
+        "control_sync"},
 }
 # Each function of schema ssc, its prefix, and every way a role other than a superuser holds it.
 # A role that can log in counts only for a direct grant: ax-server's login is a member of ssc_ax, and that is no fault.

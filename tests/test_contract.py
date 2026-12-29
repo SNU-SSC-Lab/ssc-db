@@ -24,6 +24,7 @@ class ContractTest(unittest.TestCase):
         cls.ax = token("ssc_ax", cls.stack.jwt_secret)
         cls.web = token("ssc_web", cls.stack.jwt_secret)
         cls.tcad = token("ssc_tcad", cls.stack.jwt_secret)
+        cls.control = token("ssc_control", cls.stack.jwt_secret)
 
     def setUp(self):
         with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
@@ -72,6 +73,16 @@ class ContractTest(unittest.TestCase):
             ("op_members", self.tcad, {"p_token_hash": digest("s1")}),
             ("ax_equipment_events", self.web, {"p_after": 0, "p_limit": 1}),
             ("web_equipment", self.ax, {"p_token_hash": digest("s1"), "p_from": "2026-01-01", "p_to": "2026-01-02"}),
+            ("control_sync", self.web, {"p_payload": {"programs": []}}),
+            ("control_sync", self.ax, {"p_payload": {"programs": []}}),
+            ("control_sync", self.tcad, {"p_payload": {"programs": []}}),
+            ("op_cockpit", self.ax, {"p_token_hash": digest("s1")}),
+            ("op_cockpit", self.tcad, {"p_token_hash": digest("s1")}),
+            ("op_cockpit", self.control, {"p_token_hash": digest("s1")}),
+            ("ax_incidents", self.web, {"p_after": 0, "p_limit": 10}),
+            ("ax_incidents", self.control, {"p_after": 0, "p_limit": 10}),
+            ("ax_report_incident", self.web, {"p_subject": "x", "p_label": "x", "p_reason": None}),
+            ("web_session", self.control, {"p_token_hash": digest("s1")}),
         ):
             with self.subTest(fn=fn):
                 status, body = rpc(self.stack, fn, bearer, args)
@@ -86,15 +97,16 @@ class ContractTest(unittest.TestCase):
             "generations", "teams", "team_members", "sources", "records", "files", "record_files", "file_parts",
             "withdrawals", "record_events",
             "equipment_lockers", "equipment_items", "equipment_reservations", "equipment_events",
+            "cockpit_machines", "incidents",
         )
         for table in tables:
-            for bearer in (self.web, self.ax, self.tcad):
+            for bearer in (self.web, self.ax, self.tcad, self.control):
                 status, body = get(self.stack, f"/{table}", bearer)
                 self.assertEqual(status, 403, f"{table} answered {body}")
                 self.assertEqual(body["code"], "42501", table)
 
     def test_openapi_root_is_disabled(self):
-        for bearer in (None, self.web, self.ax, self.tcad):
+        for bearer in (None, self.web, self.ax, self.tcad, self.control):
             status, _ = get(self.stack, "/", bearer)
             self.assertEqual(status, 404)
 

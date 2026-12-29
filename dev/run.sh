@@ -80,7 +80,7 @@ DATABASE_URL="$SSC_DB_TEST_URL" "$UV" run --frozen python -m ssc_db.migrate
 docker exec -i "$PG" psql -q -v ON_ERROR_STOP=1 -U postgres -d ssc_test <<SQL
 create role web_anon nologin;
 create role authenticator login noinherit password '${rest_password}';
-grant ssc_web, ssc_ax, ssc_tcad, web_anon to authenticator;
+grant ssc_web, ssc_ax, ssc_tcad, ssc_control, web_anon to authenticator;
 SQL
 
 if ! rest_err=$(docker create --name "$REST" --network "$NET" -p 127.0.0.1::3000 -p 127.0.0.1::3001 \

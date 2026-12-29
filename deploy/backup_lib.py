@@ -21,7 +21,7 @@ from ssc_db.contract import OUTSIDE, wrong_executors  # noqa: E402
 DUMP_RE = re.compile(r"^(ssc-db-(\d{8}T\d{6}Z))\.dump$")
 EXPORT_CMS_RE = re.compile(r"^(ssc-db-(\d{8}T\d{6}Z))\.dump\.cms$")
 MIGRATION_NAME_RE = re.compile(r"^\d{4}_.+\.sql$")
-REQUIRED_ROLES = ("ssc_web", "ssc_ax", "ssc_tcad", "web_anon", "ssc_rest")
+REQUIRED_ROLES = ("ssc_web", "ssc_ax", "ssc_tcad", "ssc_control", "web_anon", "ssc_rest")
 PRIVILEGE_EXIT_CODE = 20
 MAX_FUTURE_SKEW_SECONDS = 300
 # Files on their way to the disk. A dump leaves its rows out, and after a restoration those files are wanted again.
@@ -197,7 +197,7 @@ def validate_role_state(present_roles: set[str], rest_memberships: set[str]) -> 
     for member_role in ("ssc_web", "web_anon"):
         if member_role not in rest_memberships:
             errors.append(f"role ssc_rest lacks membership in {member_role}; run deploy/install.sh first")
-    for forbidden in ("ssc_ax", "ssc_tcad"):
+    for forbidden in ("ssc_ax", "ssc_tcad", "ssc_control"):
         if forbidden in rest_memberships:
             errors.append(f"role ssc_rest must not be a member of {forbidden}")
     return errors
@@ -454,6 +454,8 @@ def _check_privileges(conn) -> list[str]:
     schema_roles = ["ssc_web", "ssc_ax"]
     if "0003_machine_reservations.sql" in applied_migrations:
         schema_roles.append("ssc_tcad")
+    if "0009_cockpit.sql" in applied_migrations:
+        schema_roles.append("ssc_control")
     present_roles = {
         row[0]
         for row in conn.execute(
@@ -548,7 +550,7 @@ def check_roles(socket_dir: str, *, port: int = 5432) -> list[str]:
         }
         rest_members: set[str] = set()
         if "ssc_rest" in present:
-            for member_role in ("ssc_web", "web_anon", "ssc_ax", "ssc_tcad"):
+            for member_role in ("ssc_web", "web_anon", "ssc_ax", "ssc_tcad", "ssc_control"):
                 if member_role in present and conn.execute(
                     "select pg_has_role('ssc_rest', %s, 'member')", (member_role,)
                 ).fetchone()[0]:
