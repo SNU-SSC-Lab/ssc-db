@@ -108,5 +108,8 @@ class RecordsTest(DatabaseTest):
         return self.call("op_withdraw", p_token_hash=digest(str(member)), p_record=record_id, p_sha256=sha256,
                          p_line=line, p_reason=reason, **expected)
 
+    def days_after(self, day: str | None, team: str = "A", *, member: int = OWNER, **expected) -> dict:
+        return self.call("op_days_after", p_token_hash=digest(str(member)), p_team=team, p_day=day, **expected)
+
     def end_team(self, ended_on: str | None, team: str = "A", *, member: int = OWNER, **expected) -> dict:
         return self.call("op_end_team", p_token_hash=digest(str(member)), p_team=team, p_ended_on=ended_on, **expected)

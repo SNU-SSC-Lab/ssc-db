@@ -110,7 +110,10 @@ class RandomRecordsTest(RecordsTest):
 
     def end_one(self) -> None:
         team, ended_on = self.rng.choice(TEAMS), self.rng.choice((None, self.a_day(), self.today + timedelta(days=30)))
+        told = self.ask("op_days_after", digest(str(OWNER)), team, ended_on)
         answer = self.ask("op_end_team", digest(str(OWNER)), team, ended_on)
+        if answer["result"] == "updated":
+            self.assertEqual(told, {"result": "ok", "days": answer["removed"]})
         self.compare("end", answer, self.rules.end(team, ended_on, self.today))
 
     def a_day(self) -> date:
