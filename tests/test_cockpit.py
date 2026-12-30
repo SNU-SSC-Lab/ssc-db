@@ -1,15 +1,25 @@
 """Cockpit machine status, fault aggregation, silence detection, and notification feed (SPEC-0006)."""
+import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import psycopg
 from psycopg import conninfo, sql
 from psycopg.types.json import Jsonb
 
-from ssc_db.contract import CONTROL_ACTIONS, CONTROL_REQUEST_STATES, PROGRAM_STATUSES
+from ssc_db.contract import CONTROL_ACTIONS, CONTROL_APPLY_STATES, CONTROL_REQUEST_STATES, PROGRAM_STATUSES
 from ssc_db.rest import rpc, token
 from stack import assert_test_database, digest, race, stack, wait_for_lock
+
+# What a browser gives for a passkey. The values are made up: the database never judges them.
+ASSERTION = {"credential_id": "Y3JlZGVudGlhbA", "client_data": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0",
+             "authenticator_data": "YXV0aGVudGljYXRvcl9kYXRh", "signature": "c2lnbmF0dXJl-_"}
+
+
+def run_of(number: int, state: str, step: str = "install", message: str | None = None, minute: int = 4) -> dict:
+    """What a machine says about its apply of the plan of this number."""
+    return {"id": f"{number:032x}", "state": state, "step": step, "message": message, "at": f"2026-12-30T03:{minute:02}:00Z"}
 
 
 class CockpitTest(unittest.TestCase):
@@ -839,7 +849,7 @@ class CockpitTest(unittest.TestCase):
         pc = next(m for m in view["machines"] if m["id"] == "pc")
         self.assertEqual(
             set(pc.keys()),
-            {"id", "name", "seen_at", "silent", "silent_seconds", "commits", "config", "programs"},
+            {"id", "name", "seen_at", "silent", "silent_seconds", "commits", "config", "apply", "programs"},
         )
         prog = pc["programs"][0]
         self.assertEqual(
@@ -878,3 +888,289 @@ class CockpitTest(unittest.TestCase):
         ids = [r["id"] for r in recent]
         self.assertEqual(ids, sorted(ids, reverse=True))
         self.assertNotIn(req_id, ids)
+
+    # ---------------------------------------------------------------- CP-6: approvals to apply what is recorded
+
+    def plan(self, number: int, machine: str = "worker", **changed) -> str:
+        """A plan as a machine writes it. Its odd spaces show whether somebody wrote the JSON again on the way."""
+        return json.dumps({
+            "v": 1, "id": f"{number:032x}", "machine": machine, "made_at": "2026-12-30T03:03:00Z", "infra": "1" * 40,
+            "db": "d" * 40, "from": {"worker": "a" * 40}, "to": {"worker": "b" * 40}, **changed}, separators=(" ,  ", ":"))
+
+    def report(self, machine: str = "worker", **config):
+        """The report of a machine. The db machine has the commit that every plan of these tests needs."""
+        return self.sync_as(f"ssc_control_{machine}", {
+            "commits": {"db": "d" * 40} if machine == "db" else {}, "programs": [], "config": config})
+
+    def press(self, seed: str, plan: str, machine: str = "worker", assertion=ASSERTION):
+        return rpc(self.stack, "op_apply_request", self.web, {
+            "p_token_hash": digest(seed), "p_machine": machine, "p_plan": plan, "p_assertion": assertion})
+
+    def take_apply_as(self, role: str):
+        answer = self._as_control(role, "select ssc.control_apply_take()")
+        self.assertEqual((set(answer), answer["result"]), ({"result", "approval"}, "ok"))
+        return answer["approval"]
+
+    def applies(self, columns: str) -> list[tuple]:
+        with psycopg.connect(self.stack.owner_url) as conn:
+            return conn.execute(f"select {columns} from ssc.cockpit_applies order by id").fetchall()
+
+    def pass_minutes(self, minutes: int) -> None:
+        """now() cannot be set, so the applies move back instead."""
+        with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+            conn.execute("update ssc.cockpit_applies set requested_at = requested_at - %(span)s, "
+                         "taken_at = taken_at - %(span)s", {"span": timedelta(minutes=minutes)})
+
+    def test_a_machine_shows_its_plan_and_its_last_run(self):
+        top = self.member(1, role="superadmin")
+        plan, run = self.plan(1), run_of(1, "running", step="backup")
+        self.report(plan=plan, run={**run, "later": "a field of another version"})
+        config = self.machine(top, "worker")["config"]
+        self.assertEqual(config["plan"], plan)
+        self.assertEqual({**config["run"], "at": None}, {**run, "at": None})
+        self.assertEqual(datetime.fromisoformat(config["run"]["at"]), datetime.fromisoformat(run["at"]))
+
+        for bad in (
+            {"plan": 5}, {"plan": json.loads(plan)}, {"plan": ""}, {"plan": "not json"}, {"plan": "[]"}, {"plan": plan + "\n"},
+            {"plan": self.plan(1, note="가").replace("\\uac00", "가")}, {"plan": self.plan(1, note="x" * 2048)},
+            {"plan": self.plan(1, v=2)}, {"plan": self.plan(1, id="1")}, {"plan": self.plan(1, machine="../x")},
+            {"plan": self.plan(1, infra="main")}, {"plan": self.plan(1, db=None)}, {"plan": self.plan(1, made_at=None)},
+            {"plan": self.plan(1, made_at="2026-12-30 03:03")}, {"plan": self.plan(1, **{"from": []})},
+            {"plan": self.plan(1, to={"worker": "main"})},
+            {"run": "done"}, {"run": {**run, "id": "1"}}, {"run": {**run, "state": "waiting"}}, {"run": {**run, "step": None}},
+            {"run": {**run, "step": "<b>"}}, {"run": {**run, "message": "two words"}}, {"run": {**run, "at": None}},
+            {"run": {**run, "at": "2026-12-30 03:04"}},
+        ):
+            with self.subTest(bad=str(bad)[:90]):
+                with self.assertRaises(psycopg.errors.InvalidParameterValue):
+                    self.report(**bad)
+        self.assertEqual(self.machine(top, "worker")["config"], config)
+
+        self.report(plan=None, run=None)
+        self.assertEqual(set(self.machine(top, "worker")["config"]), {"looked_at", "recorded", "changes"})
+
+    def test_op_apply_request_auth_and_answers(self):
+        top = self.member(1, role="superadmin")
+        others = [self.member(2, role="admin"), self.member(3, role="owner"), self.member(4),
+                  self.member(5, role="superadmin", active=False), "unknown-session"]
+        plan = self.plan(1)
+        self.assertEqual(self.press(top, plan), (200, {"result": "silent"}))                  # never reported
+        self.assertEqual(self.press(top, self.plan(1, "ghost"), "ghost"), (200, {"result": "silent"}))
+        self.report(plan=plan)
+        for seed in others:
+            with self.subTest(seed=seed):
+                status, body = self.press(seed, plan)
+                self.assertEqual((status, body["code"]), (403, "42501"))
+
+        for bad in (
+            (plan, "worker", None), (plan, "worker", []), (plan, "worker", {}), (plan, "worker", {**ASSERTION, "user_handle": "eA"}),
+            (plan, "worker", {k: v for k, v in ASSERTION.items() if k != "signature"}),
+            (plan, "worker", {**ASSERTION, "signature": "eA=="}), (plan, "worker", {**ASSERTION, "signature": 5}),
+            (plan, "worker", {**ASSERTION, "signature": ""}), (plan, "worker", {**ASSERTION, "client_data": "x" * 4090}),
+            (None, "worker", ASSERTION), ("{}", "worker", ASSERTION), (plan, "db", ASSERTION), (plan, None, ASSERTION),
+        ):
+            with self.subTest(bad=str(bad)[-90:]):
+                status, body = self.press(top, *bad)
+                self.assertEqual((status, body["code"]), (400, "22023"))
+
+        # Only the exact text that the machine shows now. The same fields written again are another text.
+        self.assertEqual(self.press(top, self.plan(2)), (200, {"result": "changed"}))
+        self.assertEqual(self.press(top, json.dumps(json.loads(plan))), (200, {"result": "changed"}))
+
+        # The db machine must have the commit in the plan. What it calls recorded does not count.
+        self.assertEqual(self.press(top, plan), (200, {"result": "db_first"}))
+        self.sync_as("ssc_control_db", {"commits": {"db": "e" * 40}, "programs": [], "config": {"recorded": {"db": "d" * 40}}})
+        self.assertEqual(self.press(top, plan), (200, {"result": "db_first"}))
+        self.assertEqual(self.applies("id"), [])
+        self.sync_as("ssc_control_db", {"commits": {"db": "d" * 40}, "programs": [], "config": {"recorded": {"db": "e" * 40}}})
+        status, body = self.press(top, plan)
+        self.assertEqual((status, body["result"], body["apply"]["state"]), (200, "ok", "pending"))
+        self.assertEqual(self.machine(top, "worker")["apply"], body["apply"])
+
+        # The db machine itself does not wait for itself.
+        plan_of_db = self.plan(3, "db", db="f" * 40)
+        self.report("db", plan=plan_of_db)
+        self.assertEqual(self.press(top, plan_of_db, "db")[1]["result"], "ok")
+
+        with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+            conn.execute("update ssc.cockpit_machines set seen_at = now() - interval '4 minutes' where id = 'worker'")
+        self.assertEqual(self.press(top, plan), (200, {"result": "silent"}))
+
+    def test_two_presses_make_one_apply_that_keeps_who_approved_it(self):
+        top, second = self.member(1, role="superadmin"), self.member(2, role="superadmin")
+        plan = self.plan(1)
+        self.report("db")
+        self.report(plan=plan)
+        call = "select ssc.op_apply_request(%s::bytea, 'worker', %s, %s)"
+        first_press = (call, (digest(top), plan, Jsonb(ASSERTION)))
+        second_press = (call, (digest(second), plan, Jsonb({**ASSERTION, "signature": "c2Vjb25k"})))
+
+        def run_second():
+            with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+                return conn.execute(*second_press).fetchone()[0]
+
+        with ThreadPoolExecutor(1) as pool, psycopg.connect(self.stack.owner_url, autocommit=True) as observer:
+            with psycopg.connect(self.stack.owner_url) as conn:
+                ok = conn.execute(*first_press).fetchone()[0]
+                waiting = pool.submit(run_second)
+                wait_for_lock(observer)
+                conn.commit()
+            busy = waiting.result(30)
+        self.assertEqual((ok["result"], busy["result"]), ("ok", "busy"))
+        self.assertEqual(ok["apply"], busy["apply"])
+        self.assertEqual(self.press(top, plan)[1], busy)                                       # a second click later on
+
+        # A plan that the machine made meanwhile waits, too: one open apply for each machine.
+        self.report(plan=self.plan(2))
+        self.assertEqual(self.press(top, self.plan(2))[1], busy)
+
+        # What was approved, by whom, and when stays in the row after the end.
+        approved = self.applies("plan_id, plan, assertion, requested_by, requested_at")
+        self.assertEqual([row[:4] for row in approved], [(f"{1:032x}", plan, ASSERTION, 1)])
+        self.take_apply_as("ssc_control_worker")
+        self.report(run=run_of(1, "done", step="verify"))
+        self.assertEqual(self.applies("plan_id, plan, assertion, requested_by, requested_at"), approved)
+
+        # The burst: nobody decides who comes first, and there is still one.
+        plan = self.plan(3)
+        self.report(plan=plan)
+        burst = race(self.stack.owner_url, [(call, (digest(seed), plan, Jsonb(ASSERTION))) for seed in (top, second) * 2])
+        self.assertEqual(sorted(r["result"] for r in burst), ["busy"] * 3 + ["ok"])
+        self.assertEqual(len({r["apply"]["id"] for r in burst}), 1)
+        self.assertEqual(len(self.applies("id")), 2)
+
+    def test_op_cockpit_shows_the_newest_apply_without_its_assertion(self):
+        top = self.member(1, role="superadmin")
+        self.report("db")
+        self.assertIsNone(self.machine(top, "worker")["apply"])
+        for number in (1, 2):
+            self.report(plan=self.plan(number))
+            self.press(top, self.plan(number))
+            self.take_apply_as("ssc_control_worker")
+            self.report(run=run_of(number, "failed", message="exit-1"))
+        shown = self.machine(top, "worker")["apply"]
+        self.assertEqual({k: v for k, v in shown.items() if k not in ("id", "requested_at", "taken_at", "finished_at")}, {
+            "plan_id": f"{2:032x}", "plan": self.plan(2), "state": "failed", "step": "install", "message": "exit-1",
+            "requested_by": "Member 1"})
+        self.assertTrue(all(shown[key] for key in ("id", "requested_at", "taken_at", "finished_at")))
+        self.assertIn(shown["state"], CONTROL_APPLY_STATES)
+        _, view = self.cockpit(top)
+        for value in ASSERTION.values():
+            self.assertNotIn(value, json.dumps(view))
+        self.assertIsNone(self.machine(top, "db")["apply"])
+
+    def test_control_apply_take_gives_an_approval_once_to_its_own_machine_in_time(self):
+        top = self.member(1, role="superadmin")
+        plan = self.plan(1)
+        self.report("db")
+        self.report(plan=plan)
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            self.take_apply_as("ssc_control_stranger")
+        self.assertIsNone(self.take_apply_as("ssc_control_worker"))
+        self.press(top, plan)
+        for other in ("ssc_control_db", "ssc_control_pc", "ssc_control_laptop"):
+            self.assertIsNone(self.take_apply_as(other))
+        self.assertEqual(self.applies("state"), [("pending",)])
+        with ThreadPoolExecutor(4) as pool:
+            taken = [t for t in pool.map(self.take_apply_as, ["ssc_control_worker"] * 4) if t]
+        self.assertEqual(taken, [{"plan": plan, "assertion": ASSERTION}])
+        self.assertIsNone(self.take_apply_as("ssc_control_worker"))
+        self.report(run=run_of(1, "done"))
+
+        # An old agent never asks. The approval ends by itself, and a plan has one approval.
+        late, new = self.plan(2), self.plan(3)
+        self.report(plan=late)
+        self.press(top, late)
+        self.pass_minutes(4)
+        self.assertEqual(self.machine(top, "worker")["apply"]["state"], "pending")
+        self.pass_minutes(2)
+        self.assertIsNone(self.take_apply_as("ssc_control_worker"))
+        shown = self.machine(top, "worker")["apply"]
+        self.assertEqual((shown["state"], shown["taken_at"]), ("expired", None))
+        self.assertEqual(self.press(top, late), (200, {"result": "changed"}))
+        self.report(plan=new)
+        self.assertEqual(self.press(top, new)[1]["result"], "ok")
+        # Also when nobody looked and the machine did not ask.
+        self.pass_minutes(6)
+        self.report(plan=self.plan(4))
+        self.assertEqual(self.press(top, self.plan(4))[1]["result"], "ok")
+        self.assertEqual(self.applies("state"), [("done",), ("expired",), ("expired",), ("pending",)])
+
+    def test_a_run_moves_only_the_apply_of_its_own_machine(self):
+        top = self.member(1, role="superadmin")
+        self.report("db")
+        self.report(plan=self.plan(1))
+        self.press(top, self.plan(1))
+        state = "state, step, message, finished_at is not null"
+        self.report(run=run_of(1, "done"))                                                     # nobody took it yet
+        self.assertEqual(self.applies(state), [("pending", None, None, False)])
+        self.take_apply_as("ssc_control_worker")
+        self.report("pc", run=run_of(1, "done"))
+        self.report(run=run_of(9, "done"))
+        self.sync_as("ssc_control_worker", {"programs": []})                                   # an old agent, no config
+        self.report()
+        self.assertEqual(self.applies(state), [("taken", None, None, False)])
+
+        self.report(run=run_of(1, "running", step="backup"))
+        self.report(run=run_of(1, "running", step="install", message="slow"))
+        self.assertEqual(self.applies(state), [("taken", "install", "slow", False)])
+        self.report(run=run_of(1, "done", step="verify"))
+        self.assertEqual(self.applies(state), [("done", "verify", None, True)])
+        ended = self.applies("*")
+        self.report(run=run_of(1, "done", step="verify"))                                      # it says so every minute
+        self.report(run=run_of(1, "failed"))
+        self.assertEqual(self.applies("*"), ended)
+
+        self.report(plan=self.plan(2))
+        self.press(top, self.plan(2))
+        self.take_apply_as("ssc_control_worker")
+        self.report(run=run_of(2, "refused", step="check", message="too-old"))
+        self.assertEqual(self.applies(state)[1:], [("refused", "check", "too-old", True)])
+
+    def test_an_apply_without_an_end_is_unanswered_until_an_end_comes(self):
+        top = self.member(1, role="superadmin")
+        self.report("db")
+        self.report(plan=self.plan(1))
+        self.press(top, self.plan(1))
+        self.take_apply_as("ssc_control_worker")
+        self.pass_minutes(29)
+        self.assertEqual(self.machine(top, "worker")["apply"]["state"], "taken")
+        self.pass_minutes(2)
+        self.assertEqual(self.machine(top, "worker")["apply"]["state"], "unanswered")
+        self.report(plan=self.plan(2), run=run_of(1, "running"))
+        self.assertEqual(self.applies("state, finished_at - taken_at"), [("unanswered", timedelta(minutes=30))])
+
+        # It made room for the next one, and its late end still counts.
+        self.assertEqual(self.press(top, self.plan(2))[1]["result"], "ok")
+        self.report(run=run_of(1, "done", step="verify"))
+        self.assertEqual(self.applies("state, step"), [("done", "verify"), ("pending", None)])
+
+    def test_a_failed_apply_is_one_fault_until_the_next_done(self):
+        top = self.member(1, role="superadmin")
+        faults = "select kind, subject, label, reason, occurrences, resolved_at is not null from ssc.incidents order by id"
+
+        def after(run):
+            self.report(run=run)
+            with psycopg.connect(self.stack.owner_url) as conn:
+                return conn.execute(faults).fetchall()
+
+        self.assertEqual(after(run_of(1, "refused", step="check", message="too-old")), [])
+        self.assertEqual(after(run_of(2, "running")), [])
+        failed = run_of(2, "failed", message="exit-1")
+        one = ("apply", "apply", "구성 맞추기", "install: exit-1", 1, False)
+        self.assertEqual(after(failed), [one])
+        _, feed = self.ax_incidents(0)
+        self.assertEqual([(i["machine_id"], i["kind"]) for i in feed["incidents"]], [("worker", "apply")])
+        self.assertEqual(after(failed), [one])
+        self.assertEqual(self.ax_incidents(feed["incidents"][0]["revision"])[1]["incidents"], [])
+
+        # Neither a report without a run, nor a run that is not the end, nor a refusal closes it.
+        for run in (None, run_of(3, "running", minute=5), run_of(3, "refused", step="check", minute=5)):
+            self.assertEqual(after(run), [one])
+        again = ("apply", "apply", "구성 맞추기", "verify", 2, False)
+        self.assertEqual(after(run_of(4, "failed", step="verify", minute=6)), [again])
+        self.report("db", run=run_of(5, "done", minute=7))                                     # another machine
+        self.assertEqual(after(run_of(4, "failed", step="verify", minute=6)), [again])
+        self.assertEqual(after(run_of(5, "done", minute=8)), [again[:-1] + (True,)])
+        self.assertEqual(self.cockpit(top)[1]["open_incidents"], [])
+        self.assertEqual(len(after(run_of(6, "failed", minute=9))), 2)
