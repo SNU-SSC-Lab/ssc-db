@@ -23,7 +23,8 @@
    - `commits jsonb not null default '{}'` (모듈별 커밋 객체)
    - `programs jsonb not null default '[]'` (1분마다 통째로 덮어쓰는 프로그램 목록. 빠진 프로그램은 즉시 사라짐)
    - `sort_order int not null default 100`
-   - `0009`는 처음 세 줄(`db`, `pc`, `laptop`)을 넣는다. `seen_at`은 `null`로 시작한다.
+   - `config jsonb` (nullable. 기계가 적어 둔 커밋과 자기를 견준 결과. 견주지 않는 기계는 `null`)
+   - `0009`는 처음 세 줄(`db`, `pc`, `laptop`)을, `0011`은 `worker`를 넣는다. `seen_at`은 `null`로 시작한다.
 2. **`ssc.incidents`** (고장 하나 = 한 줄, 봇 알림 커서 겸용)
    - `id bigint generated always as identity primary key`
    - `revision bigint not null default nextval('ssc.incident_revision_seq')` (고장이 열리거나 횟수가 오르거나 닫힐 때마다 단조 증가)
@@ -64,10 +65,11 @@
 
 - **`control_sync` 입력 `p_payload`**: `taken_at`은 받지 않는다(`seen_at`은 언제나 DB `now()`).
   - `commits`(선택 object): 키 `^[a-z0-9_-]{1,32}$`, 값 `^[0-9a-f]{7,40}$`.
-  - `programs`(필수 배열, 최대 100개, `name` 중복 금지): 각 원소는 `name`(`^[a-z0-9][a-z0-9._@-]{0,63}$`), `label`(정제 후 1~80자), `kind`(`'service' | 'timer'`), `status`(`'ok' | 'stopped' | 'failed' | 'unknown'`), 선택 `since`/`last_ok_at`/`next_at`(시간대가 있는 시각 문자열, 표시용이며 판단에 쓰지 않음), 선택 `reason`(정제 후 160자 이하), 선택 `actions`(`restart`/`start`/`stop`/`run`의 중복 없는 부분집합 배열, 생략·`null`이면 `[]`). 형식 오류는 `22023`이며 아무것도 저장하지 않는다.
+  - `programs`(필수 배열, 최대 100개, `name` 중복 금지): 각 원소는 `name`(`^[a-z0-9][a-z0-9._@-]{0,63}$`), `label`(정제 후 1~80자), `kind`(`'service' | 'timer'`), `status`(`'ok' | 'stopped' | 'failed' | 'unknown'`), 선택 `since`/`last_ok_at`/`next_at`(시간대가 있는 시각 문자열, 표시용이며 판단에 쓰지 않음), 선택 `reason`(정제 후 160자 이하), 선택 `actions`(`restart`/`start`/`stop`/`run`의 중복 없는 부분집합 배열, 생략·`null`이면 `[]`), 선택 `numbers`(1~4개. 키 `^[a-z][a-z0-9_]{0,31}$`, 값 0~10^12의 정수. 보이기만 하고 고장을 열지 않는다). 형식 오류는 `22023`이며 아무것도 저장하지 않는다.
+  - `config`(선택 object, 16 KB 이하): `looked_at`(적어 둔 커밋을 마지막으로 읽은 시각), `recorded`(`commits`와 같은 형식), `changes`(최대 10개, `module` 중복 금지). `changes`의 각 원소는 `module`, `count`(0~100000의 정수. 셀 수 없으면 `null`), `subjects`(최대 5개, 정제 후 120자로 자름), `notes`(최대 8개, `^[a-z][a-z0-9-]{0,31}$`)다. 모르는 키는 버린다. 같은지 다른지는 DB가 정하지 않는다. 화면이 `commits`와 `recorded`를 견준다.
 - **`op_cockpit` 출력**:
-  - `machines`: `sort_order, id` 순. 각 항목은 `id`, `name`, `seen_at`, `silent`(bool), `silent_seconds`(정수 또는 `null`), `commits`, `programs`.
-    - `programs`의 각 항목은 기존 키를 그대로 유지하고 `actions`(배열)와 `request`(`null` 또는 `{"id","action","state","reason","message","requested_at","finished_at","requested_by"}`)를 더한다.
+  - `machines`: `sort_order, id` 순. 각 항목은 `id`, `name`, `seen_at`, `silent`(bool), `silent_seconds`(정수 또는 `null`), `commits`, `config`, `programs`.
+    - `programs`의 각 항목은 기존 키를 그대로 유지하고 `actions`(배열)와 `request`(`null` 또는 `{"id","action","state","reason","message","requested_at","finished_at","requested_by"}`)를 더한다. `numbers`는 기계가 보냈을 때만 있다.
   - `open_incidents`: `resolved_at is null` 전체(`opened_at desc, id desc`). 각 항목에 `machine_name` 포함.
   - `recent_resolved`: 최근 7일 내 끝난 고장 최대 50건(`resolved_at desc, id desc`).
   - `recent_requests`: 최근 제어 요청 최대 50건(`requested_at desc, id desc`). 각 항목은 `request`와 같은 8개 키에 `machine_id`, `machine_name`, `program`, `label`을 더한다.

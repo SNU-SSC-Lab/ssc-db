@@ -166,7 +166,7 @@ class MigrateTest(unittest.TestCase):
         with psycopg.connect(self.url) as conn:
             self.assertEqual(
                 conn.execute("select id, login, seen_at from ssc.cockpit_machines order by sort_order").fetchall(),
-                [("db", "ssc_control_db", None), ("pc", "ssc_control_pc", None), ("laptop", "ssc_control_laptop", None)],
+                [(name, f"ssc_control_{name}", None) for name in ("db", "pc", "laptop", "worker")],
             )
             self.assertEqual(backup_lib._check_privileges(conn), [])
         self.assertEqual(migrate(self.url, log=quiet), [])

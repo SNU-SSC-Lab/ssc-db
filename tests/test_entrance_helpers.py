@@ -64,8 +64,8 @@ class RoleAllowlistTest(unittest.TestCase):
 
 class PgAccessRenderingTest(unittest.TestCase):
     def test_control_clients_are_individually_scoped(self):
-        ips = {"pc": "192.0.2.7", "laptop": "192.0.2.8"}
-        hba = entrance_lib.render_pg_hba(control_pc_ip=ips["pc"], control_laptop_ip=ips["laptop"])
+        ips = {"pc": "192.0.2.7", "laptop": "192.0.2.8", "worker": "192.0.2.9"}
+        hba = entrance_lib.render_pg_hba(**{f"control_{name}_ip": ip for name, ip in ips.items()})
         rules = [line.split() for line in hba.splitlines() if line.startswith("hostssl")]
         self.assertEqual(rules, [
             ["hostssl", "ssc", "ssc_control_" + name, ip + "/32", "scram-sha-256"]
@@ -82,6 +82,8 @@ class PgAccessRenderingTest(unittest.TestCase):
             entrance_lib.render_pg_hba(control_pc_ip="192.0.2.7/24")
         with self.assertRaises(ValueError):
             entrance_lib.render_pg_hba(control_pc_ip=ips["pc"], control_laptop_ip=ips["pc"])
+        with self.assertRaises(ValueError):
+            entrance_lib.render_pg_hba(control_pc_ip=ips["pc"], control_worker_ip=ips["pc"])
         self.assertNotIn("ssc_control", entrance_lib.render_pg_hba(ax_client_ip=ips["pc"]))
 
     def test_control_cli_requires_listener_and_at_least_one_client(self):
@@ -90,12 +92,13 @@ class PgAccessRenderingTest(unittest.TestCase):
             args = ["render-pg-access", "--conf-out", str(root / "c"), "--hba-out", str(root / "h"),
                     "--sysctl-out", str(root / "s")]
             listen = ["--control-listen-ip", "192.0.2.10"]
-            client = ["--control-pc-ip", "192.0.2.11"]
             self.assertEqual(entrance_lib.main(args + listen), 1)
-            self.assertEqual(entrance_lib.main(args + client), 1)
-            self.assertEqual(entrance_lib.main(args + listen + client), 0)
-            self.assertIn("ssc_control_pc", (root / "h").read_text())
-            self.assertNotIn("ssc_control_laptop", (root / "h").read_text())
+            for name in ("pc", "worker"):
+                client = [f"--control-{name}-ip", "192.0.2.11"]
+                self.assertEqual(entrance_lib.main(args + client), 1)
+                self.assertEqual(entrance_lib.main(args + listen + client), 0)
+                self.assertIn(f"ssc_control_{name}", (root / "h").read_text())
+                self.assertNotIn("ssc_control_laptop", (root / "h").read_text())
 
     def test_control_machines_can_arrive_on_two_addresses(self):
         with tempfile.TemporaryDirectory() as tmp:

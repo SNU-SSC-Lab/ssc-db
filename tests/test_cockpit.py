@@ -1,6 +1,7 @@
 """Cockpit machine status, fault aggregation, silence detection, and notification feed (SPEC-0006)."""
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 
 import psycopg
 from psycopg import conninfo, sql
@@ -17,7 +18,7 @@ class CockpitTest(unittest.TestCase):
         cls.stack = stack()
         cls.web = token("ssc_web", cls.stack.jwt_secret)
         cls.ax = token("ssc_ax", cls.stack.jwt_secret)
-        cls.roles = ("ssc_control_db", "ssc_control_pc", "ssc_control_laptop", "ssc_control_stranger")
+        cls.roles = ("ssc_control_db", "ssc_control_pc", "ssc_control_laptop", "ssc_control_worker", "ssc_control_stranger")
         with psycopg.connect(cls.stack.owner_url, autocommit=True) as conn:
             assert_test_database(conn.execute("select current_database()").fetchone()[0])
             for role in cls.roles:
@@ -35,7 +36,8 @@ class CockpitTest(unittest.TestCase):
             assert_test_database(conn.execute("select current_database()").fetchone()[0])
             conn.execute("truncate ssc.cockpit_requests, ssc.incidents, ssc.members restart identity cascade")
             conn.execute("alter sequence ssc.incident_revision_seq restart with 1")
-            conn.execute("update ssc.cockpit_machines set seen_at = null, commits = '{}'::jsonb, programs = '[]'::jsonb")
+            conn.execute("update ssc.cockpit_machines set seen_at = null, commits = '{}'::jsonb, programs = '[]'::jsonb, "
+                         "config = null")
 
     def member(self, number: int, role: str = "member", active: bool = True) -> str:
         seed = f"cockpit-s-{number}"
@@ -463,6 +465,66 @@ class CockpitTest(unittest.TestCase):
                     })
         with psycopg.connect(self.stack.owner_url) as conn:
             self.assertIsNone(conn.execute("select seen_at from ssc.cockpit_machines where id = 'laptop'").fetchone()[0])
+
+    def machine(self, seed: str, machine_id: str) -> dict:
+        _, view = self.cockpit(seed)
+        return next(m for m in view["machines"] if m["id"] == machine_id)
+
+    def test_a_program_can_report_numbers(self):  # CP-2b
+        top = self.member(1, role="superadmin")
+        bot = {"name": "bot", "label": "봇", "kind": "service", "status": "ok"}
+        self.sync_as("ssc_control_worker", {"programs": [
+            {**bot, "numbers": {"waiting": 3, "oldest_wait_seconds": 12.0}},
+            {"name": "disk", "label": "디스크", "kind": "timer", "status": "ok"},
+        ]})
+        worker = self.machine(top, "worker")
+        self.assertEqual(worker["name"], "워커 가상머신")
+        self.assertEqual(worker["programs"][0]["numbers"], {"waiting": 3, "oldest_wait_seconds": 12})
+        self.assertNotIn("numbers", worker["programs"][1])
+        self.assertIsNone(worker["config"])
+
+        for bad in (3, [], {}, {"a": -1}, {"a": 1.5}, {"a": "3"}, {"a": None}, {"A": 1}, {"a": 10 ** 13},
+                    {"a": 1, "b": 1, "c": 1, "d": 1, "e": 1}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(psycopg.errors.InvalidParameterValue):
+                    self.sync_as("ssc_control_worker", {"programs": [{**bot, "numbers": bad}]})
+        self.assertEqual(self.machine(top, "worker")["programs"][0]["numbers"]["waiting"], 3)
+
+    def test_a_machine_reports_its_recorded_configuration(self):  # CP-5
+        top = self.member(1, role="superadmin")
+        admin = self.member(2, role="admin")
+        change = {"module": "worker", "count": 3, "subjects": ["예약 알림을\n고친  커밋", "x" * 300, "\u0007"],
+                  "notes": ["stops-bot"]}
+        self.sync_as("ssc_control_worker", {
+            "commits": {"worker": "a" * 40}, "programs": [],
+            "config": {"looked_at": "2026-12-30T12:03:00+09:00", "recorded": {"worker": "b" * 40},
+                       "changes": [change, {"module": "list"}], "later": "a field of another version"},
+        })
+        worker = self.machine(top, "worker")
+        self.assertEqual(worker["commits"], {"worker": "a" * 40})
+        self.assertEqual(set(worker["config"]), {"looked_at", "recorded", "changes"})
+        self.assertEqual(datetime.fromisoformat(worker["config"]["looked_at"]).timestamp(), 1798599780)
+        self.assertEqual(worker["config"]["recorded"], {"worker": "b" * 40})
+        self.assertEqual(worker["config"]["changes"], [
+            {"module": "worker", "count": 3, "subjects": ["예약 알림을 고친 커밋", "x" * 120], "notes": ["stops-bot"]},
+            {"module": "list", "count": None, "subjects": [], "notes": []},
+        ])
+        self.assertEqual(self.cockpit(admin)[0], 403)
+
+        for bad in (
+            "x", {"recorded": {"worker": "main"}}, {"looked_at": "yesterday"}, {"changes": {}},
+            {"changes": [change, change]}, {"changes": [{**change, "module": "../x"}]},
+            {"changes": [{**change, "count": -1}]}, {"changes": [{**change, "count": 1.5}]},
+            {"changes": [{**change, "subjects": ["a"] * 6}]}, {"changes": [{**change, "subjects": [1]}]},
+            {"changes": [{**change, "notes": ["<b>"]}]}, {"later": "x" * 17000},
+        ):
+            with self.subTest(bad=str(bad)[:60]):
+                with self.assertRaises(psycopg.errors.InvalidParameterValue):
+                    self.sync_as("ssc_control_worker", {"programs": [], "config": bad})
+        self.assertEqual(self.machine(top, "worker")["config"]["recorded"], {"worker": "b" * 40})
+
+        self.sync_as("ssc_control_worker", {"programs": []})
+        self.assertIsNone(self.machine(top, "worker")["config"])
 
     def test_op_control_request_auth_and_validation(self):  # CP-4 02
         top = self.member(1, role="superadmin")

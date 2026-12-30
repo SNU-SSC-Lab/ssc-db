@@ -15,6 +15,7 @@ ALLOWED_LOGIN_ROLES: dict[str, str] = {
     "ssc_tcad_app": "ssc_tcad",
     "ssc_control_pc": "ssc_control",
     "ssc_control_laptop": "ssc_control",
+    "ssc_control_worker": "ssc_control",
 }
 
 
@@ -129,11 +130,14 @@ def render_pg_hba(
     tcad_client_ip: str | None = None,
     control_pc_ip: str | None = None,
     control_laptop_ip: str | None = None,
+    control_worker_ip: str | None = None,
 ) -> str:
     """Render role-scoped hostssl /32 pg_hba.conf rejecting all other TCP connections."""
-    if not any((ax_client_ip, tcad_client_ip, control_pc_ip, control_laptop_ip)):
+    control_ips = {"pc": control_pc_ip, "laptop": control_laptop_ip, "worker": control_worker_ip}
+    given = [ip for ip in control_ips.values() if ip]
+    if not (ax_client_ip or tcad_client_ip or given):
         raise ValueError("at least one client is required")
-    if control_pc_ip and control_pc_ip == control_laptop_ip:
+    if len(set(given)) != len(given):
         raise ValueError("control machines require distinct client addresses")
     lines = [
         "# Managed by deploy/set-pg-access.sh. Do not edit by hand.",
@@ -150,7 +154,7 @@ def render_pg_hba(
     if tcad_client_ip is not None:
         ip = validate_ipv4(tcad_client_ip, "tcad_client_ip")
         lines.append(f"hostssl ssc             ssc_tcad_app    {ip}/32       scram-sha-256")
-    for machine, address in (("pc", control_pc_ip), ("laptop", control_laptop_ip)):
+    for machine, address in control_ips.items():
         if address is not None:
             try:
                 ip = validate_ipv4(address)
@@ -186,6 +190,7 @@ def main(argv: list[str] | None = None) -> int:
     p_render.add_argument("--control-listen-ip", action="append", default=[])
     p_render.add_argument("--control-pc-ip")
     p_render.add_argument("--control-laptop-ip")
+    p_render.add_argument("--control-worker-ip")
     p_render.add_argument("--conf-out", required=True, type=Path)
     p_render.add_argument("--hba-out", required=True, type=Path)
     p_render.add_argument("--sysctl-out", required=True, type=Path)
@@ -207,13 +212,15 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--ax-listen-ip and --ax-client-ip must be provided together")
             if bool(args.tcad_listen_ip) != bool(args.tcad_client_ip):
                 raise ValueError("--tcad-listen-ip and --tcad-client-ip must be provided together")
-            if bool(args.control_listen_ip) != bool(args.control_pc_ip or args.control_laptop_ip):
+            if bool(args.control_listen_ip) != bool(
+                    args.control_pc_ip or args.control_laptop_ip or args.control_worker_ip):
                 raise ValueError("control access requires a listener and at least one machine")
             listen_ips = unique_listen_ips(args.ax_listen_ip, args.tcad_listen_ip, *args.control_listen_ip)
             args.conf_out.write_text(render_pg_tls_conf(listen_ips=listen_ips), encoding="utf-8")
             args.hba_out.write_text(
                 render_pg_hba(ax_client_ip=args.ax_client_ip, tcad_client_ip=args.tcad_client_ip,
-                              control_pc_ip=args.control_pc_ip, control_laptop_ip=args.control_laptop_ip),
+                              control_pc_ip=args.control_pc_ip, control_laptop_ip=args.control_laptop_ip,
+                              control_worker_ip=args.control_worker_ip),
                 encoding="utf-8",
             )
             args.sysctl_out.write_text(render_nonlocal_bind_sysctl(), encoding="utf-8")

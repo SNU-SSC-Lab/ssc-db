@@ -7,8 +7,8 @@
 #   sudo bash /opt/ssc-db/deploy/set-pg-access.sh \
 #     --ax-listen-ip <ip> --ax-client-ip <ip> [--rotate-ax-password] [--ax-password-out <file>] \
 #     [--tcad-listen-ip <ip> --tcad-client-ip <ip> [--rotate-tcad-password] [--tcad-password-out <file>]] \
-#     [--control-listen-ip <ip>]... [--control-pc-ip <ip>] [--control-laptop-ip <ip>]
-# The PC reaches the internal address and the laptop the tailnet one, so --control-listen-ip repeats.
+#     [--control-listen-ip <ip>]... [--control-pc-ip <ip>] [--control-laptop-ip <ip>] [--control-worker-ip <ip>]
+# The PC and the worker machine reach the internal address and the laptop the tailnet one, so --control-listen-ip repeats.
 set -euo pipefail
 umask 077
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -50,7 +50,7 @@ control_dir=/root/ssc-db-access
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --control-listen-ip) control_listen_ips+=("${2:?missing control listener}"); shift 2 ;;
-    --control-pc-ip|--control-laptop-ip)
+    --control-pc-ip|--control-laptop-ip|--control-worker-ip)
       machine=${1#--control-}; machine=${machine%-ip}
       [[ -z ${control_ips[$machine]:-} ]] || die "duplicate control machine"
       control_clients+=("$machine")
