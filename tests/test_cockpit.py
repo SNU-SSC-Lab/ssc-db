@@ -837,7 +837,7 @@ class CockpitTest(unittest.TestCase):
         pc = next(m for m in view["machines"] if m["id"] == "pc")
         self.assertEqual(
             set(pc.keys()),
-            {"id", "name", "seen_at", "silent", "silent_seconds", "commits", "programs"},
+            {"id", "name", "seen_at", "silent", "silent_seconds", "commits", "config", "programs"},
         )
         prog = pc["programs"][0]
         self.assertEqual(
