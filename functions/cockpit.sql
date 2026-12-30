@@ -160,6 +160,107 @@ begin
   return v_out;
 end $$;
 
+-- Whole numbers that a program reports beside its status, for example its waiting jobs. They open no fault.
+create or replace function ssc._cockpit_parse_numbers(p_numbers jsonb)
+returns jsonb
+language plpgsql immutable
+as $$
+declare
+  k text;
+  v jsonb;
+  v_number numeric;
+  v_out jsonb := '{}'::jsonb;
+begin
+  if p_numbers is null or jsonb_typeof(p_numbers) = 'null' then
+    return null;
+  end if;
+  if jsonb_typeof(p_numbers) <> 'object' or (select count(*) from jsonb_object_keys(p_numbers)) not between 1 and 4 then
+    raise exception 'numbers must be an object of 1 to 4 entries' using errcode = '22023';
+  end if;
+  for k, v in select * from jsonb_each(p_numbers) loop
+    if k !~ '^[a-z][a-z0-9_]{0,31}$' or jsonb_typeof(v) <> 'number' then
+      raise exception 'invalid numbers entry' using errcode = '22023';
+    end if;
+    v_number := (v #>> '{}')::numeric;
+    if v_number <> trunc(v_number) or v_number not between 0 and 1000000000000 then
+      raise exception 'invalid numbers entry' using errcode = '22023';
+    end if;
+    v_out := v_out || jsonb_build_object(k, v_number::bigint);
+  end loop;
+  return v_out;
+end $$;
+
+-- What the machine should have by the recorded commits, and what changes on the way there. The subjects come
+-- from commits, so they are text of others: cleaned and cut. Whether something differs is not decided here.
+create or replace function ssc._cockpit_parse_config(p_config jsonb)
+returns jsonb
+language plpgsql stable
+as $$
+declare
+  item jsonb;
+  v_word jsonb;
+  v_module text;
+  v_count numeric;
+  v_line text;
+  v_subjects jsonb;
+  v_notes jsonb;
+  v_seen text[] := '{}';
+  v_none constant jsonb := '[]'::jsonb;
+  v_given jsonb;
+  v_raw jsonb;
+  v_changes jsonb := '[]'::jsonb;
+begin
+  if p_config is null or jsonb_typeof(p_config) = 'null' then
+    return null;
+  end if;
+  if jsonb_typeof(p_config) <> 'object' or octet_length(p_config::text) > 16384 then
+    raise exception 'config must be an object of at most 16 KB' using errcode = '22023';
+  end if;
+  v_given := coalesce(nullif(p_config -> 'changes', 'null'::jsonb), v_none);
+  if jsonb_typeof(v_given) <> 'array' or jsonb_array_length(v_given) > 10 then
+    raise exception 'changes must be an array of at most 10 items' using errcode = '22023';
+  end if;
+  for item in select value from jsonb_array_elements(v_given) loop
+    v_subjects := coalesce(nullif(item -> 'subjects', 'null'::jsonb), v_none);
+    v_notes := coalesce(nullif(item -> 'notes', 'null'::jsonb), v_none);
+    if jsonb_typeof(item) <> 'object' or jsonb_typeof(item -> 'module') is distinct from 'string'
+       or jsonb_typeof(coalesce(item -> 'count', 'null'::jsonb)) not in ('null', 'number')
+       or jsonb_typeof(v_subjects) <> 'array' or jsonb_typeof(v_notes) <> 'array' then
+      raise exception 'invalid change' using errcode = '22023';
+    end if;
+    v_module := item ->> 'module';
+    v_count := (item ->> 'count')::numeric;
+    if v_module !~ '^[a-z0-9_-]{1,32}$' or v_module = any(v_seen)
+       or v_count <> trunc(v_count) or v_count not between 0 and 100000
+       or jsonb_array_length(v_subjects) > 5 or jsonb_array_length(v_notes) > 8 then
+      raise exception 'invalid change' using errcode = '22023';
+    end if;
+    v_seen := array_append(v_seen, v_module);
+    v_raw := v_subjects;
+    v_subjects := v_none;
+    for v_word in select value from jsonb_array_elements(v_raw) loop
+      if jsonb_typeof(v_word) <> 'string' then
+        raise exception 'a subject must be a string' using errcode = '22023';
+      end if;
+      v_line := ssc._cockpit_clean_line(v_word #>> '{}', 120);
+      if v_line is not null then
+        v_subjects := v_subjects || jsonb_build_array(v_line);
+      end if;
+    end loop;
+    for v_word in select value from jsonb_array_elements(v_notes) loop
+      if jsonb_typeof(v_word) <> 'string' or (v_word #>> '{}') !~ '^[a-z][a-z0-9-]{0,31}$' then
+        raise exception 'invalid note' using errcode = '22023';
+      end if;
+    end loop;
+    v_changes := v_changes || jsonb_build_array(jsonb_build_object(
+      'module', v_module, 'count', v_count::int, 'subjects', v_subjects, 'notes', v_notes));
+  end loop;
+  return jsonb_build_object(
+    'looked_at', ssc._cockpit_optional_time(p_config -> 'looked_at'),
+    'recorded', ssc._cockpit_parse_commits(p_config -> 'recorded'),
+    'changes', v_changes);
+end $$;
+
 create or replace function ssc._cockpit_parse_programs(p_programs jsonb)
 returns jsonb
 language plpgsql stable
@@ -175,6 +276,7 @@ declare
   v_next timestamptz;
   v_reason text;
   v_actions jsonb;
+  v_numbers jsonb;
   v_seen text[] := '{}';
   v_out jsonb := '[]'::jsonb;
 begin
@@ -207,6 +309,7 @@ begin
     end if;
     v_reason := ssc._cockpit_clean_line(item ->> 'reason', 160);
     v_actions := ssc._cockpit_parse_actions(item -> 'actions');
+    v_numbers := ssc._cockpit_parse_numbers(item -> 'numbers');
     v_out := v_out || jsonb_build_array(jsonb_build_object(
       'name', v_name,
       'label', v_label,
@@ -217,7 +320,7 @@ begin
       'next_at', v_next,
       'reason', v_reason,
       'actions', v_actions
-    ));
+    ) || case when v_numbers is null then '{}'::jsonb else jsonb_build_object('numbers', v_numbers) end);
   end loop;
   return v_out;
 end $$;
@@ -276,6 +379,7 @@ declare
   m ssc.cockpit_machines;
   v_commits jsonb;
   v_programs jsonb;
+  v_config jsonb;
   v_names text[] := '{}';
   p jsonb;
   v_name text;
@@ -297,9 +401,10 @@ begin
   end if;
   v_commits := ssc._cockpit_parse_commits(p_payload -> 'commits');
   v_programs := ssc._cockpit_parse_programs(p_payload -> 'programs');
+  v_config := ssc._cockpit_parse_config(p_payload -> 'config');
 
   update ssc.cockpit_machines
-     set seen_at = now(), commits = v_commits, programs = v_programs
+     set seen_at = now(), commits = v_commits, programs = v_programs, config = v_config
    where id = m.id;
 
   -- Resolve open silence incident if this machine was marked silent.
@@ -560,6 +665,7 @@ begin
                'silent_seconds', case when m.seen_at is not null
                                       then greatest(0, floor(extract(epoch from now() - m.seen_at))::int) end,
                'commits', m.commits,
+               'config', m.config,
                'programs', (
                  select coalesce(jsonb_agg(
                    p || jsonb_build_object(
