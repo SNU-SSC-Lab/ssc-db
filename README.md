@@ -21,7 +21,7 @@ SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 일곱
 | 사이트 | `ssc_web` | `web_`, 운영자 화면은 `op_` |
 | ax-server | `ssc_ax` | `ax_` |
 | TCAD 에이전트 | `ssc_tcad` | `tcad_` |
-| 조종석 기계 담당 | `ssc_control` | `control_` |
+| 컨트롤 모듈의 기계 담당 | `ssc_control` | `control_` |
 | 없음. 다른 함수가 안에서 부른다 | 없음 | `_` |
 
 - 함수의 목록은 `ssc_db/contract.py`에 있고, 인자와 답은 SPEC에 있다. 테스트가 DB와 사이트 앞의 nginx를 이 목록과 비교한다.

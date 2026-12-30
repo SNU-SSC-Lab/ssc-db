@@ -6,7 +6,7 @@
 
 ## 사용자 시나리오·범위·제외 범위
 
-- 부원이 사이트에서 FPGA 보드 열 대를 하루 단위로 예약한다. 사물함에서 꺼내면 받았다고 누르고, 되돌려 놓으면 돌려주었다고 누른다. 승인은 없다. 규칙은 DB가 판단한다.
+- 부원이 사이트에서 FPGA 보드를 하루 단위로 예약한다. 사물함에서 꺼내면 받았다고 누르고, 되돌려 놓으면 돌려주었다고 누른다. 승인은 없다. 규칙은 DB가 판단한다.
 - owner 이상은 보드의 상태를 고치고, 한 대 넘게 배정하고, 예약을 취소하거나 대신 돌려받는다. admin 이상은 사물함의 위치와 번호를 넣는다. ax-server는 일어난 일을 읽어 Slack으로 알린다.
 - 범위: 표 네 개와 처음 넣는 보드 열 대(`migrations/0008_equipment.sql`), 함수 열한 개(`functions/equipment.sql`).
 - 제외: 사이트의 화면, 알림 발송, 사물함을 여는 사람을 기록하는 장치.
@@ -43,7 +43,7 @@
 | 표 | 담는 것 |
 | --- | --- |
 | `equipment_lockers` | 사물함의 위치와 번호. 값이 있는 곳은 이 표 하나다. `0008`은 빈 줄 `main`만 넣는다 |
-| `equipment_items` | 보드 열 대. 모델, 케이스의 이름, 자산 번호, 케이블, 상태(`available`, `broken`, `lost`, `retired`), 메모 |
+| `equipment_items` | 보드. 처음에 열 대를 넣었고 지금은 열한 대다. 모델, 케이스의 이름, 자산 번호, 케이블, 상태(`available`, `broken`, `lost`, `retired`), 메모 |
 | `equipment_reservations` | 예약. 상태는 `reserved`, `picked_up`, `returned`, `cancelled`, `no_show`, `lost`다. 늘려도 같은 줄이 이어진다. 한 대를 가진 예약은 하나다 |
 | `equipment_events` | 일어난 일. 넣기만 한다. `on_date`는 하루 알림에만 있다 |
 
