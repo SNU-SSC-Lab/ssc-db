@@ -1,6 +1,7 @@
 -- Cockpit machine status, fault aggregation, and bot notification feed (SPEC-0006).
 --
 -- Lock order: ssc.cockpit_machines (by id) -> advisory lock on incident revisions.
+-- Whoever changes a row of ssc.cockpit_applies locks its machine first, so only one of them is at work at a time.
 -- Every contract function is SECURITY DEFINER with fixed search_path and UTC time zone.
 
 -- ---------------------------------------------------------------- helpers (not executable by anyone)
@@ -190,6 +191,63 @@ begin
   return v_out;
 end $$;
 
+-- The plan that a person signs, made by the machine. It is stored and compared as the exact text: this gives its
+-- fields to look at, and nobody writes the JSON again.
+create or replace function ssc._cockpit_parse_plan(p_plan text)
+returns jsonb
+language plpgsql stable
+as $$
+declare
+  v_plan jsonb;
+begin
+  if p_plan is null or length(p_plan) > 2048 or p_plan ~ '[^ -~]' then
+    raise exception 'a plan must be at most 2 KB of printable ASCII' using errcode = '22023';
+  end if;
+  begin
+    v_plan := p_plan::jsonb;
+  exception when data_exception then
+    raise exception 'a plan must be JSON' using errcode = '22023';
+  end;
+  if (v_plan -> 'v' = '1'::jsonb
+      and v_plan ->> 'id' ~ '^[0-9a-f]{32}$'
+      and v_plan ->> 'machine' ~ '^[a-z][a-z0-9_-]{0,63}$'
+      and v_plan ->> 'infra' ~ '^[0-9a-f]{40}$'
+      and v_plan ->> 'db' ~ '^[0-9a-f]{40}$'
+      and jsonb_typeof(v_plan -> 'made_at') = 'string'
+      and jsonb_typeof(v_plan -> 'from') = 'object'
+      and jsonb_typeof(v_plan -> 'to') = 'object') is not true then
+    raise exception 'invalid plan' using errcode = '22023';
+  end if;
+  perform ssc._cockpit_optional_time(v_plan -> 'made_at');
+  perform ssc._cockpit_parse_commits(v_plan -> 'from');
+  perform ssc._cockpit_parse_commits(v_plan -> 'to');
+  return v_plan;
+end $$;
+
+-- What the machine says about its last apply, or null.
+create or replace function ssc._cockpit_parse_run(p_run jsonb)
+returns jsonb
+language plpgsql stable
+as $$
+begin
+  if p_run is null or jsonb_typeof(p_run) = 'null' then
+    return null;
+  end if;
+  if (p_run ->> 'id' ~ '^[0-9a-f]{32}$'
+      and p_run ->> 'state' in ('running', 'done', 'failed', 'refused')
+      and p_run ->> 'step' ~ '^[a-z][a-z0-9-]{0,31}$'
+      and (p_run ->> 'message' is null or p_run ->> 'message' ~ '^[a-z][a-z0-9-]{0,31}$')
+      and jsonb_typeof(p_run -> 'at') = 'string') is not true then
+    raise exception 'invalid run' using errcode = '22023';
+  end if;
+  return jsonb_build_object(
+    'id', p_run ->> 'id',
+    'state', p_run ->> 'state',
+    'step', p_run ->> 'step',
+    'message', p_run ->> 'message',
+    'at', ssc._cockpit_optional_time(p_run -> 'at'));
+end $$;
+
 -- What the machine should have by the recorded commits, and what changes on the way there. The subjects come
 -- from commits, so they are text of others: cleaned and cut. Whether something differs is not decided here.
 create or replace function ssc._cockpit_parse_config(p_config jsonb)
@@ -209,6 +267,8 @@ declare
   v_given jsonb;
   v_raw jsonb;
   v_changes jsonb := '[]'::jsonb;
+  v_plan jsonb := nullif(p_config -> 'plan', 'null'::jsonb);
+  v_run jsonb;
 begin
   if p_config is null or jsonb_typeof(p_config) = 'null' then
     return null;
@@ -255,10 +315,19 @@ begin
     v_changes := v_changes || jsonb_build_array(jsonb_build_object(
       'module', v_module, 'count', v_count::int, 'subjects', v_subjects, 'notes', v_notes));
   end loop;
+  if v_plan is not null then
+    if jsonb_typeof(v_plan) <> 'string' then
+      raise exception 'a plan must be a string' using errcode = '22023';
+    end if;
+    perform ssc._cockpit_parse_plan(v_plan #>> '{}');
+  end if;
+  v_run := ssc._cockpit_parse_run(p_config -> 'run');
   return jsonb_build_object(
     'looked_at', ssc._cockpit_optional_time(p_config -> 'looked_at'),
     'recorded', ssc._cockpit_parse_commits(p_config -> 'recorded'),
-    'changes', v_changes);
+    'changes', v_changes
+  ) || case when v_plan is null then '{}'::jsonb else jsonb_build_object('plan', v_plan) end
+    || case when v_run is null then '{}'::jsonb else jsonb_build_object('run', v_run) end;
 end $$;
 
 create or replace function ssc._cockpit_parse_programs(p_programs jsonb)
@@ -369,6 +438,74 @@ as $$
   )
 $$;
 
+-- Closes what nobody will end: an approval that the machine did not take in time, and an apply that said no end.
+create or replace function ssc._cockpit_settle_applies(p_machine text)
+returns void
+language sql volatile
+as $$
+  update ssc.cockpit_applies
+     set state = 'expired', finished_at = requested_at + interval '5 minutes'
+   where machine_id = p_machine and state = 'pending' and requested_at < now() - interval '5 minutes';
+  update ssc.cockpit_applies
+     set state = 'unanswered', finished_at = taken_at + interval '30 minutes'
+   where machine_id = p_machine and state = 'taken' and taken_at < now() - interval '30 minutes';
+$$;
+
+-- An apply as the cockpit shows it. The assertion stays in the table: only the machine gets it.
+create or replace function ssc._cockpit_apply_json(a ssc.cockpit_applies)
+returns jsonb
+language sql stable
+as $$
+  select jsonb_build_object(
+    'id', a.id,
+    'plan_id', a.plan_id,
+    'plan', a.plan,
+    'state', a.state,
+    'step', a.step,
+    'message', a.message,
+    'requested_at', a.requested_at,
+    'taken_at', a.taken_at,
+    'finished_at', a.finished_at,
+    'requested_by', (select coalesce(nullif(btrim(u.display_name), ''), u.email)
+                       from ssc.members u where u.id = a.requested_by)
+  )
+$$;
+
+-- The machine reports its last apply again with every report, so the same run changes nothing the second time.
+create or replace function ssc._cockpit_note_run(p_machine text, p_run jsonb)
+returns void
+language plpgsql volatile
+as $$
+declare
+  v_state text := p_run ->> 'state';
+begin
+  -- An end corrects 'unanswered', because the way to the database may have been cut. An end stays as it is.
+  update ssc.cockpit_applies
+     set state = case v_state when 'running' then state else v_state end,
+         finished_at = case v_state when 'running' then null else now() end,
+         step = p_run ->> 'step',
+         message = p_run ->> 'message'
+   where machine_id = p_machine and plan_id = p_run ->> 'id'
+     and (state = 'taken' or (state = 'unanswered' and v_state <> 'running'));
+
+  -- The fault follows the run and not the row: an apply by hand on the machine has no row, and it can repair, too.
+  if v_state = 'failed' then
+    perform ssc._cockpit_lock_revisions();
+    insert into ssc.incidents as i (revision, source, machine_id, kind, subject, label, reason, last_event_at)
+    values (nextval('ssc.incident_revision_seq'), 'machine', p_machine, 'apply', 'apply', '구성 맞추기',
+            concat_ws(': ', p_run ->> 'step', p_run ->> 'message'), (p_run ->> 'at')::timestamptz)
+    on conflict (source, coalesce(machine_id, ''), kind, subject) where resolved_at is null
+    do update set occurrences = i.occurrences + 1, last_seen_at = now(), last_event_at = excluded.last_event_at,
+                  reason = excluded.reason, revision = excluded.revision
+     where i.last_event_at <> excluded.last_event_at;
+  elsif v_state = 'done' then
+    perform ssc._cockpit_lock_revisions();
+    update ssc.incidents
+       set resolved_at = now(), last_seen_at = now(), revision = nextval('ssc.incident_revision_seq')
+     where source = 'machine' and machine_id = p_machine and kind = 'apply' and resolved_at is null;
+  end if;
+end $$;
+
 -- ---------------------------------------------------------------- machine agent
 
 create or replace function ssc.control_sync(p_payload jsonb)
@@ -471,6 +608,10 @@ begin
      where id = v_inc.id;
   end loop;
 
+  if v_config ? 'run' then
+    perform ssc._cockpit_note_run(m.id, v_config -> 'run');
+  end if;
+
   perform ssc._cockpit_prune_incidents();
   return ssc._answer('ok', jsonb_build_object('now', now()));
 end $$;
@@ -559,6 +700,32 @@ begin
   return ssc._answer('ok');
 end $$;
 
+-- The approval for the machine of this login, once. The machine judges the signature.
+create or replace function ssc.control_apply_take()
+returns jsonb
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare
+  m ssc.cockpit_machines;
+  v_apply ssc.cockpit_applies;
+begin
+  select * into m from ssc.cockpit_machines where login = session_user for update;
+  if not found then
+    raise exception 'unknown control login' using errcode = '42501';
+  end if;
+  perform ssc._cockpit_settle_applies(m.id);
+
+  update ssc.cockpit_applies
+     set state = 'taken', taken_at = now()
+   where machine_id = m.id and state = 'pending'
+  returning * into v_apply;
+  if not found then
+    return ssc._answer('ok', jsonb_build_object('approval', null));
+  end if;
+  return ssc._answer('ok', jsonb_build_object(
+    'approval', jsonb_build_object('plan', v_apply.plan, 'assertion', v_apply.assertion)));
+end $$;
+
 -- ---------------------------------------------------------------- cockpit view and requests (superadmin only)
 
 create or replace function ssc.op_control_request(
@@ -645,6 +812,57 @@ begin
   ));
 end $$;
 
+-- Stores the approval of the plan that the machine shows now. It never judges the signature: only the machine knows
+-- the keys, and it checks everything again.
+create or replace function ssc.op_apply_request(p_token_hash bytea, p_machine text, p_plan text, p_assertion jsonb)
+returns jsonb
+language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
+as $$
+declare
+  v_me ssc.members := ssc._require_superadmin(ssc._session_member(p_token_hash));
+  v_plan jsonb := ssc._cockpit_parse_plan(p_plan);
+  v_machine ssc.cockpit_machines;
+  v_apply ssc.cockpit_applies;
+begin
+  if v_plan ->> 'machine' is distinct from p_machine then
+    raise exception 'the plan is not for this machine' using errcode = '22023';
+  end if;
+  if jsonb_typeof(p_assertion) is distinct from 'object' then
+    raise exception 'the assertion must be an object' using errcode = '22023';
+  end if;
+  if (select count(*) <> 4 or sum(length(value #>> '{}')) > 4096
+             or not bool_and(key in ('credential_id', 'client_data', 'authenticator_data', 'signature')
+                             and jsonb_typeof(value) = 'string' and value #>> '{}' ~ '^[A-Za-z0-9_-]+$')
+        from jsonb_each(p_assertion)) then
+    raise exception 'invalid assertion' using errcode = '22023';
+  end if;
+
+  select * into v_machine from ssc.cockpit_machines where id = p_machine for update;
+  if v_machine.seen_at is null or v_machine.seen_at < now() - interval '3 minutes' then
+    return ssc._answer('silent');
+  end if;
+  perform ssc._cockpit_settle_applies(p_machine);
+  select * into v_apply from ssc.cockpit_applies where machine_id = p_machine and finished_at is null;
+  if found then
+    return ssc._answer('busy', jsonb_build_object('apply', ssc._cockpit_apply_json(v_apply)));
+  end if;
+  -- The machine takes each plan once. After an approval of it ended, only a new plan helps.
+  if v_machine.config ->> 'plan' is distinct from p_plan
+     or exists (select from ssc.cockpit_applies where plan_id = v_plan ->> 'id') then
+    return ssc._answer('changed');
+  end if;
+  -- The other machines call functions of the database, so it goes first. The plan says which commit it needs.
+  if p_machine <> 'db'
+     and (select commits ->> 'db' from ssc.cockpit_machines where id = 'db') is distinct from v_plan ->> 'db' then
+    return ssc._answer('db_first');
+  end if;
+
+  insert into ssc.cockpit_applies (machine_id, plan_id, plan, assertion, requested_by)
+  values (p_machine, v_plan ->> 'id', p_plan, p_assertion, v_me.id)
+  returning * into v_apply;
+  return ssc._answer('ok', jsonb_build_object('apply', ssc._cockpit_apply_json(v_apply)));
+end $$;
+
 create or replace function ssc.op_cockpit(p_token_hash bytea)
 returns jsonb
 language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
@@ -654,6 +872,7 @@ declare
 begin
   perform ssc._require_superadmin(ssc._session_member(p_token_hash));
   perform ssc._cockpit_settle_silence();
+  perform ssc._cockpit_settle_applies(id) from ssc.cockpit_machines;
   return ssc._answer('ok', jsonb_build_object(
     'now', now(),
     'machines', to_jsonb(array(
@@ -666,6 +885,13 @@ begin
                                       then greatest(0, floor(extract(epoch from now() - m.seen_at))::int) end,
                'commits', m.commits,
                'config', m.config,
+               'apply', (
+                 select ssc._cockpit_apply_json(a)
+                   from ssc.cockpit_applies a
+                  where a.machine_id = m.id
+                  order by a.id desc
+                  limit 1
+               ),
                'programs', (
                  select coalesce(jsonb_agg(
                    p || jsonb_build_object(
@@ -794,10 +1020,12 @@ end $$;
 
 grant execute on function ssc.control_sync(jsonb),
                           ssc.control_take(),
-                          ssc.control_finish(bigint, boolean, text)
+                          ssc.control_finish(bigint, boolean, text),
+                          ssc.control_apply_take()
    to ssc_control;
 grant execute on function ssc.op_cockpit(bytea),
-                          ssc.op_control_request(bytea, text, text, text, text)
+                          ssc.op_control_request(bytea, text, text, text, text),
+                          ssc.op_apply_request(bytea, text, text, jsonb)
    to ssc_web;
 grant execute on function ssc.ax_incidents(bigint, int),
                           ssc.ax_report_incident(text, text, text),

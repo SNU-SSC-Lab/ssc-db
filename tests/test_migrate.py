@@ -171,6 +171,23 @@ class MigrateTest(unittest.TestCase):
             self.assertEqual(backup_lib._check_privileges(conn), [])
         self.assertEqual(migrate(self.url, log=quiet), [])
 
+    def test_a_database_of_0011_keeps_its_faults_and_takes_the_new_kind(self):
+        fault = "insert into ssc.incidents (source, machine_id, kind, subject, label) values ('machine', 'db', %s, 'x', 'x')"
+        with psycopg.connect(self.url) as conn:
+            self.apply_before(conn, "0012_cockpit_applies.sql")
+            for kind in ("program", "machine_silent"):
+                conn.execute(fault, (kind,))
+            conn.execute("insert into ssc.incidents (source, kind, subject, label) values ('bot', 'module_error', 'x', 'x')")
+        self.assertEqual(migrate(self.url, log=quiet), ["0012_cockpit_applies.sql"])
+        with psycopg.connect(self.url, autocommit=True) as conn:
+            conn.execute(fault, ("apply",))
+            for kind in ("module_error", "other"):                   # not of a machine, and none at all
+                with self.subTest(kind=kind), self.assertRaises(psycopg.errors.CheckViolation):
+                    conn.execute(fault, (kind,))
+            self.assertEqual([kind for kind, in conn.execute("select kind from ssc.incidents order by id")],
+                             ["program", "machine_silent", "module_error", "apply"])
+            self.assertEqual(backup_lib._check_privileges(conn), [])
+
     def test_a_second_run_changes_no_table(self):
         columns = ("select string_agg(concat_ws(' ', attrelid::regclass, attname, atttypid::regtype, attnotnull), ', ' "
                    "order by attrelid, attnum) from pg_attribute join pg_class c on c.oid = attrelid "
