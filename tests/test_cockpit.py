@@ -498,7 +498,7 @@ class CockpitTest(unittest.TestCase):
         self.sync_as("ssc_control_worker", {
             "commits": {"worker": "a" * 40}, "programs": [],
             "config": {"looked_at": "2026-12-30T12:03:00+09:00", "recorded": {"worker": "b" * 40},
-                       "changes": [change, {"module": "list"}], "later": "a field of another version"},
+                       "changes": [change, {"module": "list", "subjects": None, "notes": None}], "later": "a field of another version"},
         })
         worker = self.machine(top, "worker")
         self.assertEqual(worker["commits"], {"worker": "a" * 40})
@@ -516,13 +516,15 @@ class CockpitTest(unittest.TestCase):
             {"changes": [change, change]}, {"changes": [{**change, "module": "../x"}]},
             {"changes": [{**change, "count": -1}]}, {"changes": [{**change, "count": 1.5}]},
             {"changes": [{**change, "subjects": ["a"] * 6}]}, {"changes": [{**change, "subjects": [1]}]},
-            {"changes": [{**change, "notes": ["<b>"]}]}, {"later": "x" * 17000},
+            {"changes": [{**change, "notes": ["<b>"]}]}, {"later": "x" * 17000}, {"later": "가" * 6000},
         ):
             with self.subTest(bad=str(bad)[:60]):
                 with self.assertRaises(psycopg.errors.InvalidParameterValue):
                     self.sync_as("ssc_control_worker", {"programs": [], "config": bad})
         self.assertEqual(self.machine(top, "worker")["config"]["recorded"], {"worker": "b" * 40})
 
+        self.sync_as("ssc_control_worker", {"programs": [], "config": {"changes": None}})
+        self.assertEqual(self.machine(top, "worker")["config"], {"looked_at": None, "recorded": {}, "changes": []})
         self.sync_as("ssc_control_worker", {"programs": []})
         self.assertIsNone(self.machine(top, "worker")["config"])
 

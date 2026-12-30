@@ -205,36 +205,40 @@ declare
   v_subjects jsonb;
   v_notes jsonb;
   v_seen text[] := '{}';
+  v_none constant jsonb := '[]'::jsonb;
+  v_given jsonb;
+  v_raw jsonb;
   v_changes jsonb := '[]'::jsonb;
 begin
   if p_config is null or jsonb_typeof(p_config) = 'null' then
     return null;
   end if;
-  if jsonb_typeof(p_config) <> 'object' or length(p_config::text) > 16384 then
+  if jsonb_typeof(p_config) <> 'object' or octet_length(p_config::text) > 16384 then
     raise exception 'config must be an object of at most 16 KB' using errcode = '22023';
   end if;
-  if jsonb_typeof(coalesce(p_config -> 'changes', '[]'::jsonb)) <> 'array'
-     or jsonb_array_length(coalesce(p_config -> 'changes', '[]'::jsonb)) > 10 then
+  v_given := coalesce(nullif(p_config -> 'changes', 'null'::jsonb), v_none);
+  if jsonb_typeof(v_given) <> 'array' or jsonb_array_length(v_given) > 10 then
     raise exception 'changes must be an array of at most 10 items' using errcode = '22023';
   end if;
-  for item in select value from jsonb_array_elements(coalesce(p_config -> 'changes', '[]'::jsonb)) loop
+  for item in select value from jsonb_array_elements(v_given) loop
+    v_subjects := coalesce(nullif(item -> 'subjects', 'null'::jsonb), v_none);
+    v_notes := coalesce(nullif(item -> 'notes', 'null'::jsonb), v_none);
     if jsonb_typeof(item) <> 'object' or jsonb_typeof(item -> 'module') is distinct from 'string'
        or jsonb_typeof(coalesce(item -> 'count', 'null'::jsonb)) not in ('null', 'number')
-       or jsonb_typeof(coalesce(item -> 'subjects', '[]'::jsonb)) <> 'array'
-       or jsonb_typeof(coalesce(item -> 'notes', '[]'::jsonb)) <> 'array' then
+       or jsonb_typeof(v_subjects) <> 'array' or jsonb_typeof(v_notes) <> 'array' then
       raise exception 'invalid change' using errcode = '22023';
     end if;
     v_module := item ->> 'module';
     v_count := (item ->> 'count')::numeric;
     if v_module !~ '^[a-z0-9_-]{1,32}$' or v_module = any(v_seen)
        or v_count <> trunc(v_count) or v_count not between 0 and 100000
-       or jsonb_array_length(coalesce(item -> 'subjects', '[]'::jsonb)) > 5
-       or jsonb_array_length(coalesce(item -> 'notes', '[]'::jsonb)) > 8 then
+       or jsonb_array_length(v_subjects) > 5 or jsonb_array_length(v_notes) > 8 then
       raise exception 'invalid change' using errcode = '22023';
     end if;
     v_seen := array_append(v_seen, v_module);
-    v_subjects := '[]'::jsonb;
-    for v_word in select value from jsonb_array_elements(coalesce(item -> 'subjects', '[]'::jsonb)) loop
+    v_raw := v_subjects;
+    v_subjects := v_none;
+    for v_word in select value from jsonb_array_elements(v_raw) loop
       if jsonb_typeof(v_word) <> 'string' then
         raise exception 'a subject must be a string' using errcode = '22023';
       end if;
@@ -243,12 +247,10 @@ begin
         v_subjects := v_subjects || jsonb_build_array(v_line);
       end if;
     end loop;
-    v_notes := '[]'::jsonb;
-    for v_word in select value from jsonb_array_elements(coalesce(item -> 'notes', '[]'::jsonb)) loop
+    for v_word in select value from jsonb_array_elements(v_notes) loop
       if jsonb_typeof(v_word) <> 'string' or (v_word #>> '{}') !~ '^[a-z][a-z0-9-]{0,31}$' then
         raise exception 'invalid note' using errcode = '22023';
       end if;
-      v_notes := v_notes || jsonb_build_array(v_word);
     end loop;
     v_changes := v_changes || jsonb_build_array(jsonb_build_object(
       'module', v_module, 'count', v_count::int, 'subjects', v_subjects, 'notes', v_notes));
