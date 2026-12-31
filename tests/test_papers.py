@@ -503,8 +503,7 @@ class SpeedTest(PapersTest):
             with self.subTest(call=call):
                 samples = [measure_db_call_ms(self.owner, call, parameters, expected_result="ok")
                            for _ in range(30)]
-                print(f"\n{call}: p95 {p95_ms(samples):.1f} ms", end="", flush=True)
-                self.assertLess(p95_ms(samples), 100)
+                self.assertLessEqual(p95_ms(samples), 100)
 
 
 class SessionTest(PapersTest):

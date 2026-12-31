@@ -179,7 +179,7 @@ class MigrateTest(unittest.TestCase):
             for kind in ("program", "machine_silent"):
                 conn.execute(fault, (kind,))
             conn.execute("insert into ssc.incidents (source, kind, subject, label) values ('bot', 'module_error', 'x', 'x')")
-        self.assertEqual(migrate(self.url, log=quiet), ["0012_cockpit_applies.sql"])
+        self.assertEqual(migrate(self.url, log=quiet), ALL[ALL.index("0012_cockpit_applies.sql"):])
         with psycopg.connect(self.url, autocommit=True) as conn:
             conn.execute(fault, ("apply",))
             for kind in ("module_error", "other"):                   # not of a machine, and none at all
@@ -187,6 +187,19 @@ class MigrateTest(unittest.TestCase):
                     conn.execute(fault, (kind,))
             self.assertEqual([kind for kind, in conn.execute("select kind from ssc.incidents order by id")],
                              ["program", "machine_silent", "module_error", "apply"])
+            self.assertEqual(backup_lib._check_privileges(conn), [])
+
+    def test_a_database_of_0012_gives_its_session_two_more_columns(self):
+        with psycopg.connect(self.url) as conn:
+            self.apply_before(conn, "0013_papers.sql")
+            conn.execute("create function ssc.web_session(p_token_hash bytea) returns table (member_id bigint, display_name text, "
+                         "email text, role ssc.member_role, linux_account text) language sql as "
+                         "$$ select null::bigint, '', '', 'member'::ssc.member_role, '' $$")
+        self.assertEqual(migrate(self.url, log=quiet), ALL[ALL.index("0013_papers.sql"):])
+        with psycopg.connect(self.url) as conn:
+            answer = conn.execute("select * from ssc.web_session(null)")
+            self.assertEqual([column.name for column in answer.description],
+                             ["member_id", "display_name", "email", "role", "linux_account", "division", "generation"])
             self.assertEqual(backup_lib._check_privileges(conn), [])
 
     def test_a_second_run_changes_no_table(self):
