@@ -78,11 +78,6 @@ returns jsonb
 language sql stable security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$ select ssc._machines(ssc._require_member(p_token_hash), p_from, p_to) $$;
 
-create or replace function ssc.ax_machines(p_linux_account text, p_from timestamptz, p_to timestamptz)
-returns jsonb
-language sql stable security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
-as $$ select ssc._machines(ssc._member_by_linux_account(p_linux_account), p_from, p_to) $$;
-
 create or replace function ssc.tcad_machines(p_linux_account text, p_from timestamptz, p_to timestamptz)
 returns jsonb
 language sql stable security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
@@ -172,5 +167,4 @@ grant execute on function ssc.web_machines(bytea, timestamptz, timestamptz),
                           ssc.op_set_open(bytea, text, boolean, text),
                           ssc.op_set_resource(bytea, text, text, int, int)
    to ssc_web;
-grant execute on function ssc.ax_machines(text, timestamptz, timestamptz) to ssc_ax;
 grant execute on function ssc.tcad_machines(text, timestamptz, timestamptz) to ssc_tcad;

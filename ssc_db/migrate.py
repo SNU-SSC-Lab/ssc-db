@@ -140,7 +140,7 @@ def _apply(conn: psycopg.Connection, root: Path, log: Callable[[str], None]) -> 
         # `create or replace` keeps a function that left the files, and makes a second one when the arguments change.
         leftovers = sorted(name for name, _ in before & _functions(conn))
         if leftovers:
-            raise Refused(f"no file in functions/ defines {', '.join(leftovers)}; drop it in a new migration "
+            raise Refused(f"no file in functions/ defines {', '.join(leftovers)}; drop it in functions/removed.sql "
                           "with drop function if exists, or run the checkout that defines it")
     for path in todo:
         log(f"applied {path.name}")

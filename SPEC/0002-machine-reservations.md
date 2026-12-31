@@ -8,7 +8,7 @@
 
 ## 사용자 시나리오·범위·제외 범위
 
-- 부원은 사이트, 자기 AI 세션(ax-server), PC의 터미널에서 TCAD PC의 현황을 본다. 묶음 하나를 예약하고, 끝 시각을 바꾸고, 취소한다. 쓰지 않는 예약을 이어받는다.
+- 부원은 사이트와 PC의 명령 `ssc-tcad`로 TCAD PC의 현황을 본다. 부원의 AI도 PC의 명령을 쓴다. 묶음 하나를 예약하고, 끝 시각을 바꾸고, 취소한다. 쓰지 않는 예약을 이어받는다.
 - PC의 프로그램(TCAD 에이전트)은 측정값을 올리고, 예약과 할 일을 받아 간다. 예약을 이어받을 수 있는지는 DB가 판단한다.
 - 운영자(`owner` 이상, [SPEC-0001](0001-club-record-db.md))는 예약 받기를 멈추거나 다시 열고, 자원의 한도를 바꾼다. 이유를 적고 예약을 끝내거나, 예약 시간을 넘긴 계산을 끊어 달라고 PC에 요청한다.
 - 범위: 역할 `ssc_tcad`와 표 여덟 개(`migrations/0003_machine_reservations.sql`), 함수(`functions/`의 `reservations.sql`, `takeovers.sql`, `machines.sql`, `machine_sync.sql`).
@@ -62,11 +62,11 @@
 - 시각은 UTC로 주고받고 9999년까지만 받는다. 그 밖의 값은 `bad_time`이다.
 - 답은 모두 `jsonb` 하나이고 `result`가 들어 있다.
 - `web_*`와 `op_*`의 첫 인자는 세션 토큰의 해시(`p_token_hash bytea`)다. 세션이 없거나 만료됐거나 부원이 비활성이면 오류 코드 `42501`이다. 운영자가 아닌 세션이 `op_*`를 불러도 같다.
-- `ax_*`와 `tcad_*`의 첫 인자는 서버 계정(`p_linux_account text`)이다. 활성 부원의 계정이 아니면 `no_account`다. 서버 계정이 없는 부원은 사이트에서 예약하거나 이어받을 때 같은 답을 받는다.
+- `tcad_*`의 첫 인자는 서버 계정(`p_linux_account text`)이다. `tcad_sync`만 다르다. 활성 부원의 계정이 아니면 `no_account`다. 서버 계정이 없는 부원은 사이트에서 예약하거나 이어받을 때 같은 답을 받는다.
 
-### 세 곳이 함께 쓰는 함수
+### 두 곳이 함께 쓰는 함수
 
-`web_`, `ax_`, `tcad_`가 같은 내부 함수를 부르고 같은 답을 받는다. 인자는 첫 인자를 뺀 나머지다.
+`web_`과 `tcad_`가 같은 내부 함수를 부르고 같은 답을 받는다. 인자는 첫 인자를 뺀 나머지다.
 
 | 함수 | 인자 | `result` |
 | --- | --- | --- |
@@ -98,9 +98,10 @@
 
 ### ax-server의 함수
 
+봇은 읽기만 한다. 예약을 만들거나 바꾸는 `ax_` 함수는 없다.
+
 | 함수 | 인자 | `result` |
 | --- | --- | --- |
-| `ax_my_reservations` | `p_linux_account` | `ok`(`now`, `my_waiting`, `my_waiting_max`, `reservations`), `no_account` |
 | `ax_reservation_events` | `p_after bigint`, `p_limit int` | `ok`(`events`). ID가 `p_after`보다 큰 것을 1건부터 500건까지 준다. 이메일과 Google ID는 없다 |
 | `ax_upcoming_reservations` | `p_minutes int` | `ok`(`now`, `reservations`). 앞으로 1분부터 1,440분 안에 시작하거나 끝나는 예약이다. `id`, `machine`, `slack_user_id`, `starts_at`, `ends_at`을 준다. 이메일과 Google ID는 없다 |
 
@@ -160,7 +161,7 @@
 | 10 | 운영자가 계산 끊기를 요청하고 PC가 답한다. 부원이 요청한다 | `asked`, 다음 `tcad_sync`에 요청이 온다. PC가 `stopped`로 답하거나 그 계정이 다시 예약하면 사라진다. 부원은 거절된다 | `test_an_owner_asks_and_the_pc_answers`, `test_a_new_reservation_ends_the_request`, `test_only_an_owner_may` |
 | 11 | 자리를 받지 못한 예약이 1시간을 넘긴다 | 기록 `waiting_for_calculation`이 예약마다 한 번 남는다. 기다린 예약은 이어받을 수 없다 | `test_an_hour_of_waiting_for_a_calculation_is_told_once`, `test_waiting_is_told_of_reservations_that_run`, `test_who_waits_for_a_calculation_does_not_lose_the_reservation` |
 | 12 | 틀린 표본과 같은 표본 두 번 | `22023`이고 저장하지 않는다. 두 번째는 바꾸는 것이 없다 | `test_a_malformed_sample_is_refused`, `test_the_same_sample_twice_changes_nothing` |
-| 13 | 예약 250건이 있는 DB에서 함수를 50번씩 부른다 | DB 안의 실행 시간 p95가 `ax_reserve`와 `ax_take_over`는 20 ms 이하, `tcad_sync`는 50 ms 이하다 | `test_p95_with_250_reservations_is_under_20_ms`, `test_p95_with_250_reservations_is_under_50_ms` |
+| 13 | 예약 250건이 있는 DB에서 함수를 50번씩 부른다 | DB 안의 실행 시간 p95가 `tcad_reserve`와 `tcad_take_over`는 20 ms 이하, `tcad_sync`는 50 ms 이하다 | `test_p95_with_250_reservations_is_under_20_ms`, `test_p95_with_250_reservations_is_under_50_ms` |
 | 14 | 역할이 자기 것이 아닌 함수를 부르거나 표를 읽는다. 설치한 PostgREST에 `ssc_tcad`의 토큰을 보낸다 | 모두 403이다 | `tests/test_contract.py`, `deploy/verify.py` |
 | 15 | `0002`까지만 적용한 DB의 덤프를 `restore.sh`로 복구한다. 이어서 실행기를 다시 돌린다 | 부원이 남고 새 표와 함수가 생긴다. 다시 돌린 뒤의 덤프는 똑같다. 함수 파일의 한 줄을 고치고 돌리면 덤프에서 그 줄만 다르다 | `deploy/test.sh` |
 | 16 | 곧 시작하는 예약, 곧 끝나는 예약, 먼 예약, 취소한 예약이 있을 때 앞으로의 예약을 묻는다 | 시작이나 끝이 그 시간 안에 있는 것만 시작 순으로 나온다. 분이 1부터 1,440이 아니면 `22023`이다 | `test_what_begins_or_ends_soon` |

@@ -140,14 +140,13 @@ class TakeoverTest(TcadTest):
 
     def test_extending_is_no_use(self):
         new = self.ask()
-        self.assertEqual(self.call("ax_change_end", p_linux_account="ssc01", p_id=self.held, p_ends_at=self.at(48)),
-                         {"result": "changed"})
+        self.assertEqual(self.change_end(1, self.held, 48), {"result": "changed"})
         self.later()
         self.assertEqual((self.ids(1), self.ids(2)), ([], [new]))
 
     def test_it_begins_at_once_when_the_one_before_ends_early(self):
         new = self.ask()
-        self.call("ax_change_end", p_linux_account="ssc01", p_id=self.held, p_ends_at=self.at(-1))
+        self.change_end(1, self.held, -1)
         self.assertEqual(self.ids(2), [new])
 
     def test_it_begins_at_once_when_an_owner_cancels_the_one_before(self):
@@ -161,7 +160,7 @@ class TakeoverTest(TcadTest):
         self.assertEqual(self.ids(2), [new])
 
     def test_it_begins_with_the_next_sample_when_the_one_before_runs_out(self):
-        self.call("ax_change_end", p_linux_account="ssc01", p_id=self.held, p_ends_at=self.at(0.05))
+        self.change_end(1, self.held, 0.05)
         new = self.ask()
         self.pass_time(0.06)
         self.sync()
@@ -220,9 +219,10 @@ class TakeoverTest(TcadTest):
         self.assertEqual(self.take_over(3, self.held, 6), again)
 
     def test_refusals_because_of_the_reservation(self):
+        self.member(5, account=False)
         later = self.reserve(1, 30, 31)
         for member, target, result in ((2, str(uuid.uuid4()), "not_found"), (1, self.held, "mine"),
-                                       (1, later, "mine"), (99, self.held, "no_account")):
+                                       (1, later, "mine"), (5, self.held, "no_account")):
             with self.subTest(result=result):
                 self.assertEqual(self.take_over(member, target, 6), {"result": result})
         self.assertEqual(self.take_over(2, later, 31), {"result": "not_running"})
@@ -267,7 +267,7 @@ class TakeoverTest(TcadTest):
     # ---------------------------------------------------------------- the time that it holds
 
     def test_nobody_else_gets_the_time_while_it_is_open(self):
-        self.call("ax_change_end", p_linux_account="ssc01", p_id=self.held, p_ends_at=self.at(2))
+        self.change_end(1, self.held, 2)
         new = self.ask()
         self.assertEqual(self.try_to_reserve(3, 3, 4)["result"], "short")
         self.reserve(3, 6, 8)
@@ -291,7 +291,7 @@ class TakeoverTest(TcadTest):
         for number in range(10, 20):
             self.member(number)
         results = race(self.stack.owner_url, [(
-            "select ssc.ax_take_over(%s, %s, gen_random_uuid(), now() + interval '6 hours', %s) ->> 'result'",
+            "select ssc.tcad_take_over(%s, %s, gen_random_uuid(), now() + interval '6 hours', %s) ->> 'result'",
             (f"ssc{number}", self.held, Jsonb(ALL))) for number in range(10, 20)])
         self.assertEqual(sorted(results), ["already_asked"] * 9 + ["asked"])
 
@@ -307,6 +307,7 @@ class TakeoverTest(TcadTest):
             self.assertEqual(self.ids(2), [new])
             self.owner.execute("truncate ssc.reservations cascade")
             self.owner.execute("update ssc.members set active = true")
+            self.open_session(1, 1)
             self.held = self.reserve(1, 0, 24)
             self.pass_time(4)
             self.sync()
@@ -317,6 +318,6 @@ class TakeoverTest(TcadTest):
         for _ in range(55):
             with self.owner.transaction(force_rollback=True):
                 times.append(measure_db_call_ms(
-                    self.owner, "ssc.ax_take_over('ssc02', %s, gen_random_uuid(), now() + interval '20 hours', %s)",
+                    self.owner, "ssc.tcad_take_over('ssc02', %s, gen_random_uuid(), now() + interval '20 hours', %s)",
                     (self.held, Jsonb(ALL)), expected_result="asked"))
         self.assertLessEqual(p95_ms(times[5:]), 20.0)
