@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
 
-from ssc_db.contract import CONTRACT, EXECUTORS, OUTSIDE, wrong_executors
+from ssc_db.contract import CLOSED_TO_THE_SITE, CONTRACT, EXECUTORS, OUTSIDE, wrong_executors
 from ssc_db.migrate import ROOT
 from ssc_db.rest import get, rpc, token
 from stack import assert_test_database, digest, stack, wait_for_lock
@@ -213,7 +213,8 @@ class ContractTest(unittest.TestCase):
         with psycopg.connect(self.stack.owner_url) as conn:
             for role, functions in CONTRACT.items():
                 with self.subTest(role=role):
-                    self.assertEqual(set(conn.execute(callable_by, (role,)).fetchone()[0]), functions)
+                    closed = CLOSED_TO_THE_SITE if role == "ssc_web" else set()
+                    self.assertEqual(set(conn.execute(callable_by, (role,)).fetchone()[0]), functions | closed)
 
     def test_no_function_is_outside_the_schema(self):                        # 20
         with psycopg.connect(self.stack.owner_url) as conn:

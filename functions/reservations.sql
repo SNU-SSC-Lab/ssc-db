@@ -1,6 +1,6 @@
 -- Reservations of a machine (SPEC-0002).
 --
--- web_*, ax_* and tcad_* find the member and call the same inner function. Only the owner may execute a
+-- web_* and tcad_* find the member and call the same inner function. Only the owner may execute a
 -- function whose name begins with _, and it runs with the settings of its caller: search_path and time zone.
 -- Every answer is one jsonb object with "result".
 --
@@ -391,16 +391,6 @@ as $$
      order by r.starts_at))
 $$;
 
-create or replace function ssc.ax_my_reservations(p_linux_account text)
-returns jsonb
-language sql stable security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
-as $$
-  select case when me.id is null then ssc._answer('no_account')
-              else ssc._answer('ok', to_jsonb(ssc._waiting(me.id)) || jsonb_build_object(
-                     'now', now(), 'reservations', ssc._own_reservations(me.id))) end
-    from ssc._member_by_linux_account(p_linux_account) me
-$$;
-
 -- The events after p_after, for the notifications that AX sends. No emails and no Google IDs.
 create or replace function ssc.ax_reservation_events(p_after bigint, p_limit int)
 returns jsonb
@@ -452,15 +442,6 @@ as $$
   select ssc._reserve(ssc._require_member(p_token_hash), 'web', p_id, p_machine, p_starts_at, p_ends_at, p_amounts)
 $$;
 
-create or replace function ssc.ax_reserve(p_linux_account text, p_id uuid, p_machine text, p_starts_at timestamptz,
-                                          p_ends_at timestamptz, p_amounts jsonb)
-returns jsonb
-language sql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
-as $$
-  select ssc._reserve(ssc._member_by_linux_account(p_linux_account), 'ax', p_id, p_machine, p_starts_at, p_ends_at,
-                      p_amounts)
-$$;
-
 create or replace function ssc.tcad_reserve(p_linux_account text, p_id uuid, p_machine text, p_starts_at timestamptz,
                                             p_ends_at timestamptz, p_amounts jsonb)
 returns jsonb
@@ -475,11 +456,6 @@ returns jsonb
 language sql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$ select ssc._cancel(ssc._require_member(p_token_hash), 'web', p_id) $$;
 
-create or replace function ssc.ax_cancel(p_linux_account text, p_id uuid)
-returns jsonb
-language sql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
-as $$ select ssc._cancel(ssc._member_by_linux_account(p_linux_account), 'ax', p_id) $$;
-
 create or replace function ssc.tcad_cancel(p_linux_account text, p_id uuid)
 returns jsonb
 language sql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
@@ -489,11 +465,6 @@ create or replace function ssc.web_change_end(p_token_hash bytea, p_id uuid, p_e
 returns jsonb
 language sql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$ select ssc._change_end(ssc._require_member(p_token_hash), 'web', p_id, p_ends_at) $$;
-
-create or replace function ssc.ax_change_end(p_linux_account text, p_id uuid, p_ends_at timestamptz)
-returns jsonb
-language sql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
-as $$ select ssc._change_end(ssc._member_by_linux_account(p_linux_account), 'ax', p_id, p_ends_at) $$;
 
 create or replace function ssc.tcad_change_end(p_linux_account text, p_id uuid, p_ends_at timestamptz)
 returns jsonb
@@ -505,11 +476,7 @@ grant execute on function ssc.web_reserve(bytea, uuid, text, timestamptz, timest
                           ssc.web_change_end(bytea, uuid, timestamptz),
                           ssc.op_cancel(bytea, uuid, text)
    to ssc_web;
-grant execute on function ssc.ax_reserve(text, uuid, text, timestamptz, timestamptz, jsonb),
-                          ssc.ax_cancel(text, uuid),
-                          ssc.ax_change_end(text, uuid, timestamptz),
-                          ssc.ax_my_reservations(text),
-                          ssc.ax_reservation_events(bigint, int),
+grant execute on function ssc.ax_reservation_events(bigint, int),
                           ssc.ax_upcoming_reservations(int)
    to ssc_ax;
 grant execute on function ssc.tcad_reserve(text, uuid, text, timestamptz, timestamptz, jsonb),

@@ -11,9 +11,9 @@ from ssc_db.migrate import migrate
 from stack import (ALL, EDIT, TcadTest, digest, measure_db_call_ms, overlap, p95_ms, race, scratch_database, utc,
                    wait_for_lock, without_locks)
 
-RESERVE = ("select ssc.ax_reserve(%s, gen_random_uuid(), 'pc', now() + interval '1 day', now() + interval '2 days', %s)"
+RESERVE = ("select ssc.tcad_reserve(%s, gen_random_uuid(), 'pc', now() + interval '1 day', now() + interval '2 days', %s)"
            " ->> 'result'")
-EXTEND = "select ssc.ax_change_end(%s, %s, now() + interval '9 days') ->> 'result'"
+EXTEND = "select ssc.tcad_change_end(%s, %s, now() + interval '9 days') ->> 'result'"
 
 
 def ram(amount) -> dict:
@@ -25,13 +25,6 @@ class ReservationsTest(TcadTest):
         super().setUp()
         for number in range(1, 5):
             self.member(number)
-
-    def change_end(self, member: int, reservation: str, ends) -> dict:
-        return self.call("ax_change_end", p_linux_account=f"ssc{member:02}", p_id=reservation,
-                         p_ends_at=self.at(ends) if isinstance(ends, (int, float)) else ends)
-
-    def cancel(self, member: int, reservation: str) -> dict:
-        return self.call("ax_cancel", p_linux_account=f"ssc{member:02}", p_id=reservation)
 
     # ---------------------------------------------------------------- reserve
 
@@ -88,7 +81,7 @@ class ReservationsTest(TcadTest):
                          ["booked", "id_taken"])
 
     def test_every_machine_has_its_own_calendar(self):
-        book = "select ssc.ax_reserve('ssc01', gen_random_uuid(), %s, now(), now() + interval '1 day', %s) ->> 'result'"
+        book = "select ssc.tcad_reserve('ssc01', gen_random_uuid(), %s, now(), now() + interval '1 day', %s) ->> 'result'"
         with self.owner.transaction(force_rollback=True):
             self.owner.execute("insert into ssc.machines select (jsonb_populate_record(m, '{\"id\": \"pc2\"}')).* from ssc.machines m")
             for table in ("resources", "bundles"):
@@ -114,16 +107,14 @@ class ReservationsTest(TcadTest):
     def test_who_cannot_reserve(self):
         self.member(5, account=False)
         self.member(6, active=False)
-        self.assertEqual(self.call("web_reserve", p_token_hash=digest("5"), p_id=uuid.uuid4(), p_machine="pc",
-                                   p_starts_at=self.at(1), p_ends_at=self.at(2), p_amounts=EDIT), {"result": "no_account"})
+        self.assertEqual(self.try_to_reserve(5, 1, 2), {"result": "no_account"})
         self.assertEqual(self.try_to_reserve(1, 1, 2, p_machine="none"), {"result": "not_found"})
         window = {"p_from": self.at(0), "p_to": self.at(1)}
         change = {"p_id": uuid.uuid4(), "p_ends_at": self.at(1)}
         order = {"p_id": uuid.uuid4(), "p_machine": "pc", "p_starts_at": self.at(0), "p_ends_at": self.at(1),
                  "p_amounts": EDIT}
         for function, arguments in {
-                "ax_machines": window, "ax_reserve": order, "ax_change_end": change, "ax_cancel": {"p_id": uuid.uuid4()},
-                "ax_my_reservations": {}, "tcad_machines": window, "tcad_reserve": order, "tcad_change_end": change,
+                "tcad_machines": window, "tcad_reserve": order, "tcad_change_end": change,
                 "tcad_cancel": {"p_id": uuid.uuid4()}}.items():
             for account in ("ssc06", "ssc99", "", None):
                 with self.subTest(function=function, account=account):
@@ -231,8 +222,7 @@ class ReservationsTest(TcadTest):
         self.reserve(1, 1, 2)
         window = {"p_from": self.at(0), "p_to": self.at(3)}
         site = self.call("web_machines", p_token_hash=digest("1"), **window)
-        for function in ("ax_machines", "tcad_machines"):
-            self.assertEqual({**self.call(function, p_linux_account="ssc01", **window), "now": site["now"]}, site)
+        self.assertEqual({**self.call("tcad_machines", p_linux_account="ssc01", **window), "now": site["now"]}, site)
         machine = site["machines"][0]
         self.assertEqual((machine["id"], machine["name"], machine["open"], machine["state"]), ("pc", "TCAD PC", True, None))
         self.assertEqual(machine["bundles"], [{"name": "all", "amounts": ALL}, {"name": "edit", "amounts": EDIT}])
@@ -240,7 +230,7 @@ class ReservationsTest(TcadTest):
                          {"swb": (1, 1), "sdevice": (1, 1), "sprocess": (1, 1), "svisual": (1, 1), "sparallel": (1, 1),
                           "sde": (3, 1), "ram_gib": (36, 36)})
         for wrong in ((self.at(1), self.at(0)), (self.at(0), "infinity"), (None, self.at(0))):
-            self.assertEqual(self.call("ax_machines", p_linux_account="ssc01", p_from=wrong[0], p_to=wrong[1]),
+            self.assertEqual(self.call("tcad_machines", p_linux_account="ssc01", p_from=wrong[0], p_to=wrong[1]),
                              {"result": "bad_time"})
 
     def test_what_begins_or_ends_soon(self):                                                    # 16
@@ -248,7 +238,7 @@ class ReservationsTest(TcadTest):
         ending = self.reserve(2, 1, 1.5, ram(1))
         self.reserve(3, 2, 4, ram(1))
         cancelled = self.reserve(3, 1.25, 1.75, ram(1))
-        self.call("ax_cancel", p_linux_account="ssc03", p_id=cancelled)
+        self.cancel(3, cancelled)
         def upcoming(minutes):
             answer = self.call("ax_upcoming_reservations", p_minutes=minutes)
             return [entry["id"] for entry in answer["reservations"]]
@@ -329,6 +319,6 @@ class ReservationsTest(TcadTest):
         for _ in range(55):
             with self.owner.transaction(force_rollback=True):
                 times.append(measure_db_call_ms(
-                    self.owner, "ssc.ax_reserve('ssc01', gen_random_uuid(), 'pc', now(), now() + interval '60 days', %s)",
+                    self.owner, "ssc.tcad_reserve('ssc01', gen_random_uuid(), 'pc', now(), now() + interval '60 days', %s)",
                     (Jsonb(ALL),), expected_result="booked"))
         self.assertLessEqual(p95_ms(times[5:]), 20.0)

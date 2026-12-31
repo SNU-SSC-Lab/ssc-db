@@ -102,6 +102,7 @@ class CommandTest(TcadTest):
 
     def test_two_members_swap_their_emails_and_accounts(self):                               # defect 6
         self.members("import", roster=TOP + "U0M02\tm02@example.com\tTwo\tssc02\nU0M03\tm03@example.com\tThree\tssc03\n")
+        self.open_session(2, self.one("select id from ssc.members where slack_user_id = 'U0M02'"))
         held = self.reserve(2, 1, 2)
         swap = "U0M02\tm03@example.com\tTwo\tssc03\nU0M03\tm02@example.com\tThree\tssc02\n"
         for argv in (["--plan"], []):

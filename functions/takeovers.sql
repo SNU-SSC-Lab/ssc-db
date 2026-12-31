@@ -152,14 +152,6 @@ as $$
   select ssc._take_over(ssc._require_member(p_token_hash), 'web', p_target, p_id, p_ends_at, p_amounts)
 $$;
 
-create or replace function ssc.ax_take_over(p_linux_account text, p_target uuid, p_id uuid, p_ends_at timestamptz,
-                                            p_amounts jsonb)
-returns jsonb
-language sql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
-as $$
-  select ssc._take_over(ssc._member_by_linux_account(p_linux_account), 'ax', p_target, p_id, p_ends_at, p_amounts)
-$$;
-
 create or replace function ssc.tcad_take_over(p_linux_account text, p_target uuid, p_id uuid, p_ends_at timestamptz,
                                               p_amounts jsonb)
 returns jsonb
@@ -169,5 +161,4 @@ as $$
 $$;
 
 grant execute on function ssc.web_take_over(bytea, uuid, uuid, timestamptz, jsonb) to ssc_web;
-grant execute on function ssc.ax_take_over(text, uuid, uuid, timestamptz, jsonb) to ssc_ax;
 grant execute on function ssc.tcad_take_over(text, uuid, uuid, timestamptz, jsonb) to ssc_tcad;

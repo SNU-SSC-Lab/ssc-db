@@ -26,7 +26,7 @@ SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 일곱
 
 - 함수의 목록은 `ssc_db/contract.py`에 있고, 인자와 답은 SPEC에 있다. 테스트가 DB와 사이트 앞의 nginx를 이 목록과 비교한다.
 - `ssc_web`, `ssc_ax`, `ssc_tcad`, `ssc_control`은 로그인할 수 없는 역할이다. 로그인 역할과 비밀번호는 Git 밖에서 만든다.
-- 부원은 `member`, `owner`, `admin`, `superadmin` 네 단계다. 운영자는 `owner` 이상이다. `op_*` 함수는 세션에서, `ax_*`의 단추는 누른 사람의 Slack ID로 확인한다. 부원을 바꾸는 규칙은 `functions/member_changes.sql` 한 곳에 있다.
+- 부원은 `member`, `owner`, `admin`, `superadmin` 네 단계다. 운영자는 `owner` 이상이다. `op_*` 함수는 세션에서, `ax_*`의 단추는 누른 사람의 Slack ID로 확인한다. Slack ID는 봇이 적은 것이라서, 누구의 ID든 봇을 거치면 `member`만 바꾼다. 부원을 바꾸는 규칙은 `functions/member_changes.sql` 한 곳에 있다.
 - 캠퍼스 안의 서비스는 PostgreSQL 프로토콜로, 사이트는 PostgREST가 내보내는 HTTP로 같은 함수를 부른다.
 
 ## 실행
@@ -69,9 +69,9 @@ uv run --frozen python -m ssc_db.migrate          # 새 migration은 파일마�
 
 ## 함수 규칙
 
-- 함수는 `functions/`의 파일에서 바로 고친다. 형태는 `create or replace function`이다. `drop function`은 쓰지 않는다.
-- 부를 역할이 있는 함수는 같은 파일에서 `grant execute`로 권한을 주고 `ssc_db/contract.py`에 이름을 더한다. 사이트가 부르는 함수는 `deploy/nginx-ssc-db.conf`에도 더한다.
-- 함수를 없애거나 인자나 답의 모양을 바꾸면 새 migration에 옛 함수의 `drop function if exists`를 넣는다. `if exists`가 없으면 새 DB에서 실패한다. 빠뜨리면 이미 쓰던 DB에서 실행기가 멈춘다.
+- 함수는 `functions/`의 파일에서 바로 고친다. 형태는 `create or replace function`이다.
+- 부를 역할이 있는 함수는 같은 파일에서 `grant execute`로 권한을 주고 `ssc_db/contract.py`에 이름을 더한다. 사이트가 부르는 함수는 `deploy/nginx-ssc-db.conf`에도 더한다. `deploy/`를 바꾸지 않는 커밋이면 이름을 `CLOSED_TO_THE_SITE`에 두고 다음에 연다.
+- 함수를 없애거나 인자의 모양을 바꾸면 `functions/removed.sql`에 옛 함수의 `drop function if exists`를 넣는다. `if exists`가 없으면 새 DB에서 실패한다. 빠뜨리면 이미 쓰던 DB에서 실행기가 멈춘다. 답의 모양을 바꾸면 새 migration에 넣는다. migration이 든 커밋은 책임자의 단추로 설치할 수 없다.
 
 ## 라이선스
 

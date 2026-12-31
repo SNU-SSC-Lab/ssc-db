@@ -218,16 +218,16 @@ class RandomSequenceTest(TcadTest):
             kind = "reserve"
             starts = rules.now + rng.choice((0, 0, 1, 5, 30, 60)) * HOUR
             arguments = member, new, starts, starts + rng.choice((0.1, 1, 4, 24, 100)) * HOUR, amounts
-            given = self.ask("ax_reserve", account, new, "pc", *arguments[2:])
+            given = self.ask("tcad_reserve", account, new, "pc", *arguments[2:])
         elif kind == "take_over":
             target = rng.choice(rng.choice([some for some in (idle, idle, running, live) if some]))
             arguments = member, target, new, rules.now + rng.choice((0.1, 1, 6, 40)) * HOUR, amounts
-            given = self.ask("ax_take_over", account, target.id, *arguments[2:])
+            given = self.ask("tcad_take_over", account, target.id, *arguments[2:])
         else:
             r = rng.choice(live)
             actor = r.id
             arguments = (r,) if kind == "cancel" else (r, r.ends + rng.choice((-200, -2, 0.05, 1, 12, 48)) * HOUR)
-            given = self.ask(f"ax_{kind}", f"ssc{r.member:02}", r.id, *arguments[1:])
+            given = self.ask(f"tcad_{kind}", f"ssc{r.member:02}", r.id, *arguments[1:])
         self.assertEqual(given, getattr(rules, kind)(*arguments), kind)
         self.counts[kind, given["result"]] += 1
         self.check(allowed={actor})

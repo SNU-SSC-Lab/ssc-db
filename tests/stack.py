@@ -85,7 +85,8 @@ class DatabaseTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.stack = stack()
-        cls.tokens = {role: token(role, cls.stack.jwt_secret) for role in set(ROLES.values())}
+        # A class can take longer than the five minutes of a token when the computer is busy.
+        cls.tokens = {role: token(role, cls.stack.jwt_secret, ttl=3600) for role in set(ROLES.values())}
 
     def setUp(self):
         self.owner = psycopg.connect(self.stack.owner_url, autocommit=True)
@@ -111,9 +112,12 @@ class DatabaseTest(unittest.TestCase):
             "values (%s, %s, %s, %s, %s, %s, 'test') returning id",
             f"U0M{number:02}", f"m{number:02}@example.com", f"Member {number}", role,
             f"ssc{number:02}" if account else None, active)
+        self.open_session(number, member_id)
+        return member_id
+
+    def open_session(self, number: int, member_id: int) -> None:
         self.owner.execute("insert into ssc.sessions (token_hash, member_id, expires_at) "
                            "values (%s, %s, now() + interval '7 days')", (digest(str(number)), member_id))
-        return member_id
 
 
 def p95_ms(samples: list[float]) -> float:
@@ -200,8 +204,8 @@ class TcadTest(DatabaseTest):
             self.owner.execute(f"update ssc.{table} set {moved}", {"span": timedelta(hours=hours)})
 
     def try_to_reserve(self, member: int, starts: float, ends: float, amounts: dict = ALL, **changed) -> dict:
-        return self.call("ax_reserve", **{
-            "p_linux_account": f"ssc{member:02}", "p_id": uuid.uuid4(), "p_machine": "pc",
+        return self.call("web_reserve", **{
+            "p_token_hash": digest(str(member)), "p_id": uuid.uuid4(), "p_machine": "pc",
             "p_starts_at": self.at(starts), "p_ends_at": self.at(ends), "p_amounts": amounts, **changed})
 
     def reserve(self, member: int, starts: float, ends: float, amounts: dict = ALL) -> str:
@@ -211,9 +215,16 @@ class TcadTest(DatabaseTest):
         return reservation
 
     def take_over(self, member: int, target: str, ends: float, amounts: dict = ALL, **changed) -> dict:
-        return self.call("ax_take_over", **{
-            "p_linux_account": f"ssc{member:02}", "p_target": target, "p_id": uuid.uuid4(),
+        return self.call("web_take_over", **{
+            "p_token_hash": digest(str(member)), "p_target": target, "p_id": uuid.uuid4(),
             "p_ends_at": self.at(ends), "p_amounts": amounts, **changed})
+
+    def change_end(self, member: int, reservation: str, ends) -> dict:
+        return self.call("web_change_end", p_token_hash=digest(str(member)), p_id=reservation,
+                         p_ends_at=self.at(ends) if isinstance(ends, (int, float)) else ends)
+
+    def cancel(self, member: int, reservation: str) -> dict:
+        return self.call("web_cancel", p_token_hash=digest(str(member)), p_id=reservation)
 
     def sync(self, *seats: tuple[str, int, float], ago: float = 0, **changed) -> dict:
         """Send what the PC measured. A seat is (resource, member, hours since its last use)."""
@@ -225,7 +236,9 @@ class TcadTest(DatabaseTest):
             **changed})
 
     def mine(self, member: int) -> list[dict]:
-        return self.call("ax_my_reservations", p_linux_account=f"ssc{member:02}")["reservations"]
+        """What the command on the PC lists for this account."""
+        return self.call("tcad_machines", p_linux_account=f"ssc{member:02}", p_from=self.at(0),
+                         p_to=self.at(1))["my_reservations"]
 
     def page(self, member: int, hours: float = 24) -> dict:
         """What the site shows a member of the PC."""

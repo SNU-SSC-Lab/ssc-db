@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -127,7 +128,7 @@ class MigrateTest(unittest.TestCase):
         self.assertEqual(migrate(self.url, log=quiet), ALL[2:])
         with psycopg.connect(self.url) as conn:
             self.assertEqual(backup_lib._check_privileges(conn), [])
-            self.assertEqual(conn.execute("select ssc.ax_my_reservations('ssc01') ->> 'result'").fetchone(), ("ok",))
+            self.assertEqual(conn.execute("select ssc.tcad_cancel('ssc01', gen_random_uuid()) ->> 'result'").fetchone(), ("not_found",))
             self.assertEqual(conn.execute("select role::text from ssc.ax_members()").fetchall(), [("owner",)])
 
     def test_requests_of_a_tool_that_goes_go_with_it(self):
@@ -263,7 +264,7 @@ class MigrateTest(unittest.TestCase):
         migrate(self.url, checkout(functions={"a.sql": calls_b, "b.sql": returns(7, "b")}), log=quiet)
         self.assertEqual(self.scalar("select ssc.a()"), 7)
 
-    def test_a_function_that_no_file_defines_stops_the_run_until_a_migration_drops_it(self):
+    def test_a_function_that_no_file_defines_stops_the_run_until_a_file_drops_it(self):
         root = checkout(functions={"a.sql": returns(1, "a"), "b.sql": returns(1, "b")})
         migrate(self.url, root, log=quiet)
         (root / "functions" / "a.sql").write_text(returns(2, "a"), encoding="utf-8")
@@ -271,10 +272,27 @@ class MigrateTest(unittest.TestCase):
         with self.assertRaisesRegex(Refused, r"no file in functions/ defines ssc\.b\(\)"):
             migrate(self.url, root, log=quiet)
         self.assertEqual((self.scalar("select ssc.a()"), self.scalar("select ssc.b()")), (1, 1))
-        (root / "migrations" / "0001_drop_b.sql").write_text("drop function if exists ssc.b();", encoding="utf-8")
-        migrate(self.url, root, log=quiet)
-        self.assertEqual((self.scalar("select ssc.a()"), self.scalar("select ssc.b()")), (2, 2))
+        (root / "functions" / "removed.sql").write_text("drop function if exists ssc.b();", encoding="utf-8")
+        for _ in range(2):
+            migrate(self.url, root, log=quiet)
+            self.assertEqual((self.scalar("select ssc.a()"), self.scalar("select ssc.b()")), (2, 2))
         migrate(scratch_database(stack()), root, log=quiet)           # where b() never was
+
+    def test_the_functions_of_earlier_commits_go_and_the_callers_of_then_still_work(self):
+        removed = re.sub(r"--[^\n]*", "", (ROOT / "functions" / "removed.sql").read_text(encoding="utf-8"))
+        signatures = re.findall(r"ssc\.\w+\([^)]*\)", removed)
+        migrate(self.url, log=quiet)
+        with psycopg.connect(self.url) as conn:
+            for signature in signatures:
+                conn.execute(f"create function {signature} returns int language sql as 'select 1'")
+        migrate(self.url, log=quiet)
+        with psycopg.connect(self.url, autocommit=True) as conn:
+            self.assertEqual([s for s in signatures if conn.execute("select to_regprocedure(%s)", (s,)).fetchone()[0]], [])
+            # Two functions that fit would be 42725. This is the session, so one was found.
+            for more in ("", ", p_updated_at => now()"):
+                with self.subTest(more=more), self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                    conn.execute("select ssc.op_update_member(p_token_hash => '\\x00', p_member_id => 1, p_role => 'member', "
+                                 f"p_linux_account => null, p_active => true, p_division => null, p_generation => null{more})")
 
     def test_the_command_reports_a_refusal_in_one_line_and_exits_1(self):
         migrate(self.url, log=quiet)

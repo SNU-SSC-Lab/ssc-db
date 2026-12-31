@@ -28,7 +28,7 @@
    - `0009`는 처음 세 줄(`db`, `pc`, `laptop`)을, `0011`은 `worker`를 넣는다. `seen_at`은 `null`로 시작한다.
 2. **`ssc.incidents`** (고장 하나 = 한 줄, 봇 알림 커서 겸용)
    - `id bigint generated always as identity primary key`
-   - `revision bigint not null default nextval('ssc.incident_revision_seq')` (고장이 열리거나 횟수가 오르거나 닫힐 때마다 단조 증가)
+   - `revision bigint not null default nextval('ssc.incident_revision_seq')` (고장이 열리거나 횟수나 이유가 바뀌거나 닫힐 때마다 단조 증가)
    - `source text not null check (source in ('machine', 'bot'))`
    - `machine_id text references ssc.cockpit_machines(id)` (`source = 'machine'`일 때만 not null)
    - `kind text not null check (kind in ('program', 'machine_silent', 'apply', 'module_error'))` (`source = 'machine'`이면 `program`/`machine_silent`/`apply`, `'bot'`이면 `module_error`)
@@ -90,13 +90,15 @@
   - `open_incidents`: `resolved_at is null` 전체(`opened_at desc, id desc`). 각 항목에 `machine_name` 포함.
   - `recent_resolved`: 최근 7일 내 끝난 고장 최대 50건(`resolved_at desc, id desc`).
   - `recent_requests`: 최근 제어 요청 최대 50건(`requested_at desc, id desc`). 각 항목은 `request`와 같은 8개 키에 `machine_id`, `machine_name`, `program`, `label`을 더한다.
-- **`ax_incidents` 출력**: 각 항목은 `id`, `revision`, `source`, `machine_id`, `machine_name`, `kind`, `subject`, `label`, `reason`, `opened_at`, `last_seen_at`, `occurrences`, `resolved_at`. 봇은 `revision`을 커서로 두고 `id`별로 Slack 글 하나를 갱신한다(`resolved_at is not null`이면 "복구").
+- **`ax_incidents` 출력**: 각 항목은 `id`, `revision`, `source`, `machine_id`, `machine_name`, `kind`, `subject`, `label`, `reason`, `opened_at`, `last_seen_at`, `occurrences`, `resolved_at`. 봇은 `revision`을 커서로 두고 `id`별로 Slack 글 하나를 갱신한다(`resolved_at is not null`이면 "복구"). 새 `id`는 새 글이라서 소리가 나고, 같은 `id`의 새 `revision`은 글을 고칠 뿐이라서 소리가 나지 않는다.
 
 ## 고장·무응답·제어 요청·보관·정제 규칙
 
-1. **프로그램 고장 집계**: `status = 'failed'`이면 `(machine, machine_id, program, name)` 고장을 열거나 갱신한다. 이미 열린 고장에서는 `since`가 비어 있지 않고 기존 `last_event_at`과 달라졌을 때만 `occurrences + 1`과 새 `revision`을 부여한다. `since`가 없거나 같으면 1분 폴링 중복으로 보아 `last_seen_at`만 갱신한다.
+1. **프로그램 고장 집계**: `status = 'failed'`이면 `(machine, machine_id, program, name)` 고장을 열거나 갱신한다. 이미 열린 고장에서는 `since`가 비어 있지 않고 기존 `last_event_at`과 달라졌거나, 바로 앞 보고에서 이 프로그램이 `ok`였을 때 다시 난 것으로 보고 `occurrences + 1`과 새 `revision`을 부여한다. 둘 다 아니면 1분 폴링 중복이다. 이유가 바뀌었으면 새 `revision`과 함께 이유를 고치고, 같으면 `last_seen_at`만 갱신한다.
+   - **`ok`가 와도 마지막 실패 보고에서 10분이 지나야 고장을 닫는다.** 원인이 남은 프로그램도 다시 켜지면 몇 분은 돈다. 그사이의 실패는 같은 고장이고 새 글을 만들지 않는다. 첫 글은 늦어지지 않는다. `resolved_at`에는 닫은 때가 아니라 마지막으로 실패가 보고된 때(`last_seen_at`)를 적는다. 봇의 고장(`module_error`), 무응답, 적용의 고장은 전과 같이 바로 닫힌다.
+   - **디스크는 나빠질 때만 다시 알린다.** 이유가 `disk-full:<퍼센트>%:<가장 찬 자리>(<자리의 수>)`인 고장은 퍼센트의 십의 자리가 오르거나(81% → 90% → 100%), 십의 자리가 같으면서 찬 자리가 늘거나, 하나뿐이던 자리가 다른 자리로 바뀌면 새 고장이다. 앞의 고장은 이유를 `새 고장으로 이어짐: 81%:/data`처럼 고치고 닫는다. 그 밖의 숫자는 1분마다 오르내리므로 `revision`을 올리지 않고 이유도 두지 않는다. 그래서 디스크 고장의 이유는 지금 값이 아니라 마지막으로 알린 값이다. 지금 값은 `programs`에 있다.
    - `unknown`은 조회할 수 없는 상태다. 기계의 최근 보고 시각과 프로그램 목록은 갱신한다. 이 프로그램의 고장을 열거나 닫지 않으며 기존 고장의 횟수, 시각, 사유와 `revision`도 유지한다.
-2. **`failed -> stopped` 처리**: 고장이던 프로그램이 `stopped`가 되면 고장을 닫는다. 운영자가 문제를 확인하고 일부러 끈 뒤에도 고장이 열려 있으면 가짜 경보가 남고, 의도치 않게 꺼진 서비스는 기계 담당이 `failed`로 올리거나 컨트롤 모듈의 "멈춤" 표시로 바로 드러난다. 목록에서 빠진 프로그램의 열린 고장도 닫는다.
+2. **`failed -> stopped` 처리**: 고장이던 프로그램이 `stopped`가 되면 고장을 바로 닫는다. 운영자가 문제를 확인하고 일부러 끈 뒤에도 고장이 열려 있으면 가짜 경보가 남고, 의도치 않게 꺼진 서비스는 기계 담당이 `failed`로 올리거나 컨트롤 모듈의 "멈춤" 표시로 바로 드러난다. 목록에서 빠진 프로그램의 열린 고장도 닫는다.
 3. **기계 3분 무응답 판단**: 단일 내부 함수 `_cockpit_settle_silence()`가 `seen_at is not null`이고 `seen_at < now() - interval '3 minutes'`인 기계에 `machine_silent` 고장을 연다(최초 보고 전에는 열지 않음). 봇의 `ax_incidents`, superadmin의 `op_cockpit`, 기계의 `control_sync` 시작 시 부른다. 그래서 아무도 보지 않을 때 끊겼다 돌아온 일도 이력에 남는다. 해당 기계의 다음 `control_sync`가 들어오면 즉시 닫힌다.
 4. **잠금과 `revision` 순서**: 기계 갱신과 무응답 정산은 `cockpit_machines`를 `id` 순으로 잠근다. `incidents.revision`을 채번하는 모든 쓰기와 `ax_incidents` 읽기는 트랜잭션 권고 잠금(`pg_advisory_xact_lock`)으로 직렬화해 동시 쓰기 중 더 작은 `revision`이 빠지지 않게 한다.
 5. **보내는 쪽의 약속과 `reason`/`message` 정제**: 기계 담당은 systemd 결과 낱말(`exit-code`, `timeout`, `oom-kill`과 종료 번호)로만 까닭을 만들고 로그 원문은 보내지 않는다. DB는 방어선으로 제어 문자(`U+0000`–`U+001F`, `U+007F`–`U+009F`, `U+2028`, `U+2029`)와 줄바꿈을 공백으로 바꾸고 연속 공백을 줄여 **160자**로 자른 뒤 끝 공백을 제거한다. 비면 `null`.
@@ -122,8 +124,10 @@
 
 1. 기계 A의 로그인(`session_user`)으로 `control_sync`를 부르면 기계 A만 갱신되고, 미등록 로그인은 `42501`이다.
 2. `control_sync`는 `programs`를 통째로 교체하며, 빠진 프로그램과 그 열린 고장을 닫는다. `actions`를 생략해도 빈 배열로 받아 기존 기계 담당과 호환된다.
-   - 처음부터 `unknown`이면 고장이 없어야 한다. `failed → unknown → unknown → ok`에서는 같은 고장이 마지막 보고에서만 닫혀야 한다.
-3. 같은 고장이 반복돼도 `incidents`는 한 줄이다. `control_sync`에서는 `since`가 바뀔 때만 `occurrences`와 `revision`이 오르고 `since`가 없거나 같으면 오르지 않는다. `failed -> ok`/`stopped`로 닫힌 뒤 다시 실패하면 새 줄이 열린다.
+   - 처음부터 `unknown`이면 고장이 없어야 한다. `failed → unknown → unknown → ok`에서는 같은 고장이 마지막 보고에서만 닫혀야 한다. 그 `ok`는 마지막 실패에서 10분이 지난 뒤의 것이다.
+3. 같은 고장이 반복돼도 `incidents`는 한 줄이다. `control_sync`에서는 `since`가 바뀌거나 앞 보고가 `ok`였을 때만 `occurrences`가 오른다. 닫힌 뒤 다시 실패하면 새 줄이 열린다.
+   - 5분마다 잠깐 실패하는 프로그램은 한 시간 동안 봇의 글 하나이고, 마지막 실패에서 10분 뒤에 한 번 닫힌다.
+   - 디스크가 81%와 82%를 오가면 아무 소식도 없고, 다른 자리가 95%가 되거나 100%가 되면 저마다 새 글이다. 89%와 91%를 오가도 글은 늘지 않는다.
 4. `seen_at`이 3분을 넘기면 `ax_incidents` 또는 `op_cockpit` 호출 시 `machine_silent` 고장이 한 줄 열리고, 다음 `control_sync`에서 닫힌다. 최초 보고 전(`seen_at is null`) 기계는 열리지 않는다.
 5. `op_cockpit`과 `op_control_request`는 `superadmin`만 통과하고 `admin`/`owner`/`member`/만료 세션은 모두 `42501`이다.
 6. `ax_incidents`는 `revision > p_after`인 고장을 `revision` 순으로 빠짐없이 주고, 동시 쓰기 중에도 더 작은 `revision`을 놓치지 않는다.
