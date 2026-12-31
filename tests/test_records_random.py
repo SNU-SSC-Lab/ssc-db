@@ -159,16 +159,20 @@ class RandomRecordsTest(RecordsTest):
     def on_the_site(self, reader: int) -> dict[str, dict]:
         listed = {}
         for generation in (1, 2):
-            pages = [self.ask("web_records", digest(str(reader)), generation, None, None, page) for page in (1, 2)]
-            rows = [row for page in pages for row in page["records"]]
-            self.assertEqual(pages[0]["total"], len(rows))                # so few that two pages are enough
-            listed |= {row["id"]: (row["title"], generation, row["files"]) for row in rows}
+            for kind in (None, "chat"):
+                pages = [self.ask("web_records", digest(str(reader)), generation, kind, None, page) for page in (1, 2)]
+                rows = [row for page in pages for row in page["records"]]
+                self.assertEqual(pages[0]["total"], len(rows))            # so few that two pages are enough
+                self.assertEqual({row["kind"] == "chat" for row in rows} - {kind == "chat"}, set())
+                listed |= {row["id"]: (row["title"], generation, row["files"]) for row in rows}
         looks = self.each("ssc.web_record(%s, id)", digest(str(reader)))
-        self.assertEqual({look["id"] for look in looks.values()}, set(listed))
+        is_listed = {look["id"] for look in looks.values() if look["kind"] != "chat" or reader in (OWNER, ADMIN)}
+        self.assertEqual(is_listed, set(listed))
         for look in looks.values():
             self.assertFalse({file["sha256"] for file in look["files"]} & self.rules.withdrawn)
             look["files"] = [file["name"] for file in look["files"]]
-            self.assertEqual(listed[look["id"]], (look["title"], look["generation"], len(look["files"])))
+            if look["id"] in is_listed:
+                self.assertEqual(listed[look["id"]], (look["title"], look["generation"], len(look["files"])))
         return self.known_to_the_rules(looks)
 
     def by_the_ai(self, reader: int, place: str) -> dict[str, dict]:

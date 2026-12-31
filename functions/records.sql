@@ -100,6 +100,16 @@ as $$
   select p_words is null or strpos(r.words, lower(btrim(p_words))) > 0
 $$;
 
+-- The kinds that the list of the site leaves out. An owner or above gets one by asking for it, to take a line out of it,
+-- and learns that it is there. Who may read such a record still finds it with the search of the AI tools, and web_record
+-- opens it.
+create or replace function ssc._kinds_left_out()
+returns text[]
+language sql immutable
+as $$
+  select array['chat']
+$$;
+
 create or replace function ssc._page(p_me ssc.members, p_generation int, p_kind text, p_words text, p_page int)
 returns jsonb
 language sql stable
@@ -109,11 +119,15 @@ as $$
            ssc._has_words(record, p_words) as has_words
       from ssc._readable_records(p_me) where generation = p_generation
   ), found as (
-    select * from season where has_words and kind = coalesce(p_kind, kind)
+    select * from season
+     where has_words and case when p_kind is null then kind <> all(ssc._kinds_left_out())
+                              else kind = p_kind and (p_me.role >= 'owner' or kind <> all(ssc._kinds_left_out())) end
   )
   select jsonb_build_object(
     'generation', p_generation,
-    'kinds', to_jsonb(array(select distinct kind from season order by kind)),
+    'kinds', to_jsonb(array(
+      select distinct kind from season where p_me.role >= 'owner' or kind <> all(ssc._kinds_left_out()) order by kind)),
+    'left_out', to_jsonb(ssc._kinds_left_out()),
     'total', (select count(*) from found),
     'records', to_jsonb(array(
       select jsonb_build_object('id', id, 'kind', kind, 'title', title, 'happened_on', happened_on,
@@ -123,7 +137,8 @@ as $$
        order by happened_on desc, id desc)))
 $$;
 
--- One page of the records of a generation, the newest first. Without p_generation it is the present one.
+-- One page of the records of a generation, the newest first. Without p_generation it is the present one, and without
+-- p_kind it has every kind but those in left_out.
 create or replace function ssc.web_records(p_token_hash bytea, p_generation int default null, p_kind text default null,
                                            p_words text default null, p_page int default 1)
 returns jsonb

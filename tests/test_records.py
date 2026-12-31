@@ -29,9 +29,9 @@ class ReadingTest(RecordsTest):
         page, chat = self.assert_saved("sessions", record("s")), self.assert_saved("chat", day("2026-11-20"))
         self.assertEqual([member for member in EVERYBODY if self.sees(member, page)], list(EVERYBODY))
         self.assertEqual([member for member in EVERYBODY if self.sees(member, chat)], [TEAMMATE, OWNER, ADMIN])
-        for member, kinds in ((MEMBER, ["session"]), (TEAMMATE, ["chat", "session"])):
+        for member in (MEMBER, TEAMMATE):
             answer = self.page(member)
-            self.assertEqual((answer["kinds"], answer["total"]), (kinds, len(kinds)), "a kind or a number tells it too")
+            self.assertEqual((answer["kinds"], answer["total"]), (["session"], 1), "a kind or a number tells it too")
         self.assertEqual(self.end_team(self.one("select ssc._today()")), {"result": "updated", "removed": 0})
         self.assertEqual([member for member in EVERYBODY if self.sees(member, chat)], list(EVERYBODY))
         self.assertEqual(self.end_team(None)["result"], "updated")
@@ -115,6 +115,44 @@ class ReadingTest(RecordsTest):
                              ({"p_words": "nothing"}, 0), ({"p_generation": 1}, 1), ({"p_generation": 7}, 0)):
             with self.subTest(asked=asked):
                 self.assertEqual(self.page(**asked)["total"], total)
+
+    def test_the_list_leaves_out_talks_and_an_owner_can_ask_for_them(self):                    # 48
+        self.open()
+        self.open("old-talks", "import")
+        for number in range(1, 32):
+            self.save("old-talks", day(f"2026-10-{number:02}", "old-talks", title=f"Talk {number}", body="hello Needle"))
+        self.save("sessions", record("s", body="a needle too", happened_on="2026-10-15"))
+        self.assertEqual(self.save("old-talks", day("2026-08-31", "old-talks"))["result"], "created")   # all of generation 1
+        for member in EVERYBODY:
+            is_owner = member in (OWNER, ADMIN)
+            with self.subTest(member=member):
+                for asked in ({}, {"p_words": "needle"}):
+                    page = self.page(member, **asked)
+                    self.assertEqual(([row["title"] for row in page["records"]], page["total"]), (["Title of s"], 1))
+                    self.assertEqual(page["kinds"], ["chat", "session"] if is_owner else ["session"])
+                self.assertEqual(self.page(member, p_page=2)["records"], [])
+                talks = [self.page(member, p_kind="chat", p_words="NEEDLE", p_page=page) for page in (1, 2)]
+                self.assertEqual([(len(page["records"]), page["total"]) for page in talks],
+                                 [(30, 31), (1, 31)] if is_owner else [(0, 0), (0, 0)])
+                before = self.page(member, p_generation=1)
+                self.assertEqual((before["generations"], before["total"], before["kinds"]), ([2, 1], 0, ["chat"] if is_owner else []))
+                self.assertEqual({tuple(self.page(member, **asked)["left_out"]) for asked in (
+                    {}, {"p_kind": "chat"}, {"p_kind": "session"}, {"p_generation": 7})}, {("chat",)})
+
+    def test_a_member_still_finds_a_talk_with_the_ai_and_opens_its_link(self):                 # 48
+        self.open("old-talks", "import")
+        self.open_chat()
+        old = self.assert_saved("old-talks", day("2026-10-01", "old-talks", body="hello Needle"))
+        running = self.assert_saved("chat", day("2026-11-20", body="hello Needle"))
+        for member, place, expected in ((MEMBER, "pc", [old]), (MEMBER, "slack", [old]), (TEAMMATE, "pc", [running, old]),
+                                        (TEAMMATE, "slack", [old])):
+            with self.subTest(member=member, place=place):
+                for asked in ({}, {"p_kind": "chat"}):
+                    self.assertEqual([row["id"] for row in self.find(member, "needle", place=place, **asked)["records"]], expected)
+                for found in expected:
+                    self.assertEqual(self.read(member, found, place=place)["body"], "hello Needle")
+                    self.assertEqual(self.look(member, found)["body"], "hello Needle")
+        self.assertEqual(self.look(MEMBER, running), {"result": "not_found"})
 
     def test_the_generation_is_that_of_the_team_then_the_source_then_the_date(self):           # 07
         for source, asked, generation in (

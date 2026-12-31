@@ -6,7 +6,7 @@
 
 ## 사용자 시나리오·범위·제외 범위
 
-- ax-server가 매일 밤 Notion과 고른 Slack 채널을 읽어 새것과 바뀐 것을 DB에 보낸다. 지난 대화와 문서는 admin이 한 번에 넣는다. 부원은 사이트에서 훑거나 자기 AI에게 물어 찾는다. owner 이상은 사본을 내리고, 팀의 대회가 끝난 날을 정한다.
+- ax-server가 매일 밤 Notion과 고른 Slack 채널을 읽어 새것과 바뀐 것을 DB에 보낸다. 지난 대화와 문서는 admin이 한 번에 넣는다. 부원은 사이트에서 훑거나 자기 AI에게 물어 찾는다. 대화는 사이트의 목록에 나오지 않는다. owner 이상은 사본을 내리고, 팀의 대회가 끝난 날을 정한다.
 - 범위: 표 열 개(`migrations/0006_records.sql`)와 함수 열두 개. 읽는 함수는 `functions/records.sql`, 출처를 열고 닫는 함수는 `functions/record_sources.sql`, 기록 하나를 저장하는 함수는 `functions/record_copies.sql`, owner의 함수는 `functions/record_changes.sql`에 있다. 파일을 디스크에 놓고 지우고 암호문을 만드는 `deploy/files.py`와, 서명한 주소로 파일을 주는 nginx도 이 문서의 범위다.
 - 제외: 암호문을 다른 기계로 가져가는 스크립트, Notion과 Slack을 읽는 프로그램, 사이트의 화면.
 
@@ -29,6 +29,7 @@
 8. **쓰는 함수는 한 번에 하나씩 돈다.** 모두 `_lock_records`를 먼저 부른다. 파일의 조각만 그 파일의 행을 잠근다.
 9. **기수는 팀에 적힌 값, 출처에 적힌 값, 날짜 순으로 정한다.** 볼 때 계산하므로 `generations`를 고치면 바로 맞는다. 1기는 시작한 날을 모르므로 `-infinity`다. 팀의 기수는 그 팀을 적은 출처가 기수를 말할 때마다 바뀐다.
 10. **찾기는 제목과 본문에 그 말이 들어 있는지 본다.** 영문은 대소문자를 가리지 않는다. 색인은 없다. 찾을 글을 소문자로 바꾼 칸 `words`를 기록의 행 안에 둔다. 이 칸이 없으면 5,000건을 찾는 데 100 ms를 넘는다 (측정, 2026-12-29).
+11. **대화는 사이트의 목록에서 뺀다 (2026-12-31).** 종류가 `chat`인 기록은 `web_records`의 목록, 수, 찾기에 owner에게도 나오지 않는다. owner 이상은 `p_kind = 'chat'`으로 대화만 볼 수 있다. 줄을 내리려면 봐야 하기 때문이다. 부원이 그렇게 물으면 빈 목록이다. **읽을 권한은 그대로다.** `ax_find_records`와 `ax_read_record`는 대화도 찾고, `web_record`는 읽을 수 있는 사람 모두에게 대화를 열어 준다. 그래서 AI가 준 주소가 열린다. 진행 중인 팀의 팀원도 자기 팀의 대화를 찾기와 주소로만 본다. 빼는 종류는 `_kinds_left_out` 한 곳에 있다.
 
 ## 데이터·권한 계약
 
@@ -155,7 +156,7 @@
 | `ax_drop_source` | `(p_source text, p_linux_account text)` | `dropped`(`records`, `files`), `not_import`, `forbidden`, `not_found` |
 | `ax_find_records` | `(p_asker text, p_place text, p_words text, p_kind text default null, p_generation int default null)` | `ok`(`records` 10건까지), `not_a_member`, `bad_request` |
 | `ax_read_record` | `(p_asker text, p_place text, p_record bigint)` | `ok`(`web_record`의 필드와 `cut`), `not_found`, `not_a_member` |
-| `web_records` | `(p_token_hash bytea, p_generation int default null, p_kind text default null, p_words text default null, p_page int default 1)` | `ok`(`generation`, `generations`, `kinds`, `total`, `records` 30건까지, `copied_at`, `teams`) |
+| `web_records` | `(p_token_hash bytea, p_generation int default null, p_kind text default null, p_words text default null, p_page int default 1)` | `ok`(`generation`, `generations`, `kinds`, `total`, `left_out`, `records` 30건까지, `copied_at`, `teams`) |
 | `web_record` | `(p_token_hash bytea, p_record bigint)` | `ok`(`id`, `kind`, `title`, `happened_on`, `generation`, `division`, `fields`, `body`, `files`, `related`, `url`, `gone`, `copied_at`), `not_found` |
 | `op_withdraw` | `(p_token_hash bytea, p_record bigint, p_sha256 text, p_line text, p_reason text)` | `withdrawn`, `already`, `reason_required`, `not_found` |
 | `op_end_team` | `(p_token_hash bytea, p_team text, p_ended_on date)` | `updated`(`removed`는 지운 하루치의 수), `unchanged`, `in_future`, `not_found` |
@@ -166,7 +167,7 @@
 - **`ax_save_file_part`.** 조각 번호는 1부터 센다. 조각은 8 MB까지다. 조각이 다 온 뒤에 다시 보내면 `not_wanted`다.
 - **`ax_close_source`.** `p_seen`은 이번에 본 모든 `source_id`이고 `p_problem`은 다 읽지 못한 이유다. 하나만 보낸다. `p_people`은 채널에 있는 사람의 Slack ID다. `slack` 출처만 보낼 수 있다. 비우면 팀을 그대로 둔다.
 - **`ax_find_records`와 `ax_read_record`.** `p_place`가 `pc`면 `p_asker`는 서버 계정이고 `slack`이면 Slack ID다. 찾은 기록에는 말의 앞뒤 300자가 `excerpt`로 온다. 읽은 본문은 2만 자까지이고 더 있으면 `cut`이 참이다. `files`는 이름만 온다.
-- **`web_records`.** `p_generation`을 비우면 지금 기수다. `kinds`는 그 기수에서 이 부원이 볼 수 있는 기록의 종류다. `copied_at`은 밤에 복사하는 출처를 마지막으로 끝까지 읽은 때다. `teams`는 owner 이상에게만 온다.
+- **`web_records`.** `p_generation`을 비우면 지금 기수다. `p_kind`를 비우면 `left_out`에 있는 종류를 뺀 모두다. `left_out`은 목록에서 빼는 종류이고 누구에게나, 무엇을 물어도 `["chat"]`이다. `generations`는 기수의 표를 그대로 읽으므로 대화만 있는 기수도 나오고, 그 기수의 목록은 비어 있다. `kinds`는 그 기수에서 이 부원이 `p_kind`로 물을 수 있는 기록의 종류다. `chat`은 owner 이상에게만, 대화가 있을 때만 나온다. `copied_at`은 밤에 복사하는 출처를 마지막으로 끝까지 읽은 때다. `teams`는 owner 이상에게만 온다.
 - **`web_record`의 `files`.** `name`, `caption`, `problem`, `sha256`, `bytes`, `media_type`, `can_open`이다. 사진이면 `sha256`, `bytes`, `media_type`이 줄인 사진의 것이다. 줄인 사진이 없는 그림은 원본의 해시가 나오지만 `can_open`이 거짓이다. 내릴 때 쓰라고 준다. 한 번 그림으로 온 파일은 나중에 다른 `media_type`으로 와도 그림이다. `can_open`이 참일 때만 [주소](#서명한-주소)를 만든다. `gone`이면 원본이 없다는 뜻이고 `url`이 빈다.
 - **`op_withdraw`.** 다섯 인자를 모두 보낸다. `p_sha256`은 `web_record`가 준 해시, `p_line`은 본문의 한 줄이다. 둘 다 비우면 기록 전체를 내린다. 둘 다 있거나 `p_line`이 빈칸뿐이면 `22023`이다. 되돌리는 함수는 없다.
 - **`op_end_team`.** 날짜를 비우면 다시 닫는다. 지운 하루치 가운데 Slack이 더는 보여 주지 않는 날은 다시 복사되지 않는다.
@@ -174,12 +175,12 @@
 
 ## 수락 기준
 
-증거는 `tests/test_records.py`, `tests/test_records_copying.py`, `tests/test_records_random.py`, `tests/test_records_performance.py`다. 번호가 테스트 옆에 있다. 28부터는 `tests/test_files.py`와 `tests/test_file_link.py`이고, 42부터는 설치한 컨테이너에서 도는 `deploy/test-files.py`다. 2026-12-29에 일회용 PostgreSQL 16과 PostgREST, Rocky 10 컨테이너에서 통과했다. 운영 DB에서 확인한 것은 아니다. 컨테이너에는 SELinux가 없으므로 nginx가 파일을 읽는지는 진짜 기계에서 `deploy/verify.py`로 확인한다.
+증거는 `tests/test_records.py`, `tests/test_records_copying.py`, `tests/test_records_random.py`, `tests/test_records_performance.py`다. 번호가 테스트 옆에 있다. 28부터는 `tests/test_files.py`와 `tests/test_file_link.py`이고, 42부터 47까지는 설치한 컨테이너에서 도는 `deploy/test-files.py`다. 48은 `tests/test_records.py`이고 2026-12-31에 통과했다. 2026-12-29에 일회용 PostgreSQL 16과 PostgREST, Rocky 10 컨테이너에서 통과했다. 운영 DB에서 확인한 것은 아니다. 컨테이너에는 SELinux가 없으므로 nginx가 파일을 읽는지는 진짜 기계에서 `deploy/verify.py`로 확인한다.
 
 | ID | Given / When | Then |
 | --- | --- | --- |
 | 01 | 기록을 저장하고 부원이 읽는다 | 보낸 값이 그대로 나온다. 이어진 기록은 있는 것만 나온다 |
-| 02 | 진행 중인 팀의 하루치를 부원, 팀원, owner, admin이 네 함수로 찾고 읽는다. 팀을 오늘로 끝낸다. 다시 닫는다 | 부원만 못 본다. 끝내는 순간 보이고 닫으면 다시 안 보인다. 네 함수가 같은 답을 한다 |
+| 02 | 진행 중인 팀의 하루치를 부원, 팀원, owner, admin이 네 함수로 찾고 읽는다. 팀을 오늘로 끝낸다. 다시 닫는다 | 부원만 못 본다. 끝내는 순간 보이고 닫으면 다시 안 보인다. 네 함수가 같은 답을 한다. 목록만 11의 규칙을 따른다 |
 | 03 | 팀원과 owner가 Slack에서 같은 것을 묻는다 | 진행 중인 팀의 기록은 나오지 않는다 |
 | 04 | 활동을 끝낸 부원, 세션이 없는 사람, 모르는 계정이 묻는다 | `42501`이나 `not_a_member`다 |
 | 05 | 사진, PDF, 줄인 사진이 없는 그림, 너무 큰 파일이 붙은 기록을 읽는다 | 사진은 줄인 사진의 해시로 나온다. 디스크에 놓이기 전과 줄인 사진이 없는 그림은 `can_open`이 거짓이다 |
@@ -225,3 +226,4 @@
 | 45 | 덤프 뒤에 사진을 내린다. `restore.sh` 직전에 기록을 내린다. 그 덤프로 돌아가고 `files.py restore`를 돌린다. `files.py`가 돌지 못하는 채로 돌아간다 | 전에 받은 주소가 404다. 돌아간 뒤에도 404다. 없어진 파일은 돌아온다. 내린 것을 적지 못하면 `restore.sh`가 DB를 바꾸지 않고 멈춘다. `--live-is-broken`을 주면 무엇이 돌아올 수 있는지 말하고 계속한다 |
 | 46 | 새 파일을 받아 암호문을 만들고, 모두 견준다 | 3 GB를 받는 데 10분, 20 GB를 견주는 데 3분 이하인 빠르기다. 시험에서는 268 MB로 잰다 |
 | 47 | 보존된 옛 DB를 백업한다. `files` 폴더가 없는 다른 폴더로 백업한다 | 덤프가 생기고 0으로 끝난다. 디스크의 파일과 암호문은 그대로다 |
+| 48 | 한 기수에 대화 31건과 세션 1건, 다른 기수에 대화만 1건이 있다. 네 사람이 목록을 종류 없이, `chat`으로, 말로 연다. 부원과 팀원이 AI로 찾고 주소를 연다 | 종류 없이 열면 모두에게 세션 1건이다. `chat`은 owner 이상에게 31건이고 부원에게는 빈 목록이다. 두 기수가 모두 나온다. 부원은 AI로 대화를 찾고 주소로 연다. 진행 중인 팀의 대화는 팀원만이다 |

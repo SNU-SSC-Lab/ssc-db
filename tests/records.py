@@ -91,15 +91,20 @@ class RecordsTest(DatabaseTest):
         return {"pc": "ssc", "slack": "U0M"}.get(place, "?") + f"{member:02}"
 
     def sees(self, member: int, record_id: int) -> bool:
-        """Whether a member gets the record from each of the four functions. They must agree."""
-        title = self.one("select title from ssc.records where id = %s", record_id)
+        """Whether a member gets the record from each of the four functions. They must agree, but the list of the site has a
+        talk only for an owner or above, who asks for talks."""
+        title, kind = self.owner.execute("select title, kind from ssc.records where id = %s", (record_id,)).fetchone()
         answers = {
             self.look(member, record_id)["result"] == "ok",
             self.read(member, record_id)["result"] == "ok",
-            record_id in [found["id"] for found in self.page(member, p_words=title)["records"]],
             record_id in [found["id"] for found in self.find(member, title)["records"]]}
-        self.assertEqual(len(answers), 1, "the four functions disagree")
-        return answers.pop()
+        self.assertEqual(len(answers), 1, "the functions disagree")
+        sees = answers.pop()
+        lists = {asked: record_id in [found["id"] for found in self.page(member, p_words=title, p_kind=asked)["records"]]
+                 for asked in (None, kind)}
+        self.assertEqual(lists, {None: False, kind: sees and member in (OWNER, ADMIN)} if kind == "chat"
+                         else {None: sees, kind: sees}, "the list of the site")
+        return sees
 
     # ---------------------------------------------------------------- what an owner does
 
