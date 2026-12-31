@@ -37,7 +37,7 @@
 | `web_session` | `ssc_web` | 세션 토큰의 해시로 부원을 찾는다. 없거나 만료면 빈 결과 |
 | `web_logout` | `ssc_web` | 세션을 지운다 |
 | `op_members` | `ssc_web` | 운영자의 세션이면 부원 목록 |
-| `op_update_member` | `ssc_web` | 운영자의 세션이면 단계, 서버 계정, 활성 여부, 분과, 기수를 바꾼다. 다섯 값을 모두 보내고, 빈 값은 그 칸을 비운다. 결과는 `updated`, `unchanged`, `not_found`, `account_taken`, `last_operator` |
+| `op_update_member` | `ssc_web` | 운영자의 세션이면 단계, 서버 계정, 활성 여부, 분과, 기수를 바꾼다. 다섯 값을 모두 보내고, 빈 값은 그 칸을 비운다. 마지막 인자 `p_updated_at`은 보내지 않아도 된다. 화면을 만들 때 `op_members`가 준 `updated_at`을 글자 그대로 보내면, 그 뒤에 바뀐 부원은 바꾸지 않고 `changed`라고 답한다. 결과는 `updated`, `unchanged`, `not_found`, `changed`, `account_taken`, `last_operator` |
 
 ### 부원의 단계
 
@@ -138,6 +138,8 @@ DB 구조.
 | 28 | `members.sh set`이 부원을 비활성으로 바꾸거나 서버 계정을 뺀다 | 그 부원의 예약이 끝난다 | `test_set_ends_the_reservations_and_the_sessions_of_a_member_who_leaves` |
 | 29 | 봇의 로그인만 가진 사람이 superadmin의 Slack ID를 누른 사람과 바꿀 사람 양쪽에 적고 자기 이메일을 넣은 뒤 로그인한다 | `42501`. 로그인은 `not_registered`이고 세션이 없다 | `test_the_login_of_the_bot_does_not_open_the_account_of_a_superadmin` |
 | 30 | 네 단계의 이름으로 봇이 네 단계의 사람의 이메일, 이름, 활성 여부를 바꾼다 | 운영자의 이름으로 `member`를 바꿀 때만 `updated`이고 나머지는 `42501`이다. 거절되면 그 부원의 행은 그대로다 | `test_the_bot_changes_plain_members_only_whoever_it_names` |
+| 31 | 화면을 연 뒤에 바뀐 부원을 그 화면의 `updated_at`으로 저장한다. 두 사람이 같은 화면을 동시에 저장한다 | `changed`이고 바뀌는 것이 없다. 동시에 저장하면 한 명만 `updated`다. `updated_at` 없이 보내면 전과 같다 | `test_an_old_page_does_not_undo_what_changed_since`, `test_one_of_two_who_fill_in_the_same_page_is_told` |
+| 32 | 앞 커밋의 함수가 남은 DB에 실행기를 돌린다. `op_update_member`를 옛 인자로도 새 인자로도 부른다 | 옛 함수가 없어지고 두 가지 모두 같은 함수에 닿는다 | `test_the_functions_of_earlier_commits_go_and_the_callers_of_then_still_work` |
 
 ## rollout·rollback·관측
 

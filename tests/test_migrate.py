@@ -278,7 +278,7 @@ class MigrateTest(unittest.TestCase):
             self.assertEqual((self.scalar("select ssc.a()"), self.scalar("select ssc.b()")), (2, 2))
         migrate(scratch_database(stack()), root, log=quiet)           # where b() never was
 
-    def test_the_functions_of_earlier_commits_go(self):
+    def test_the_functions_of_earlier_commits_go_and_the_callers_of_then_still_work(self):
         removed = re.sub(r"--[^\n]*", "", (ROOT / "functions" / "removed.sql").read_text(encoding="utf-8"))
         signatures = re.findall(r"ssc\.\w+\([^)]*\)", removed)
         migrate(self.url, log=quiet)
@@ -286,8 +286,13 @@ class MigrateTest(unittest.TestCase):
             for signature in signatures:
                 conn.execute(f"create function {signature} returns int language sql as 'select 1'")
         migrate(self.url, log=quiet)
-        with psycopg.connect(self.url) as conn:
+        with psycopg.connect(self.url, autocommit=True) as conn:
             self.assertEqual([s for s in signatures if conn.execute("select to_regprocedure(%s)", (s,)).fetchone()[0]], [])
+            # Two functions that fit would be 42725. This is the session, so one was found.
+            for more in ("", ", p_updated_at => now()"):
+                with self.subTest(more=more), self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                    conn.execute("select ssc.op_update_member(p_token_hash => '\\x00', p_member_id => 1, p_role => 'member', "
+                                 f"p_linux_account => null, p_active => true, p_division => null, p_generation => null{more})")
 
     def test_the_command_reports_a_refusal_in_one_line_and_exits_1(self):
         migrate(self.url, log=quiet)

@@ -198,6 +198,25 @@ class ChangesTest(MembersTest):
             self.assertIn(come_back(), ("reactivated", "updated"))
             self.assertEqual(self.member_row(member, "role::text, linux_account, active"), before)
 
+    def test_an_old_page_does_not_undo_what_changed_since(self):
+        page = {row["member_id"]: row for row in self.call("op_members", p_token_hash=digest("1"))}[2]
+        self.assertEqual(self.set_active(1, 2, False), "updated")
+        self.assertEqual(self.update(1, 2, active=True, division="Digital", updated_at=page["updated_at"]), "changed")
+        self.assertEqual(self.member_row(2, "active, division"), (False, None))
+        page = {row["member_id"]: row for row in self.call("op_members", p_token_hash=digest("1"))}[2]
+        self.assertEqual(self.update(1, 2, division="Digital", updated_at=page["updated_at"]), "updated")
+        self.assertEqual(self.member_row(2, "active, division"), (False, "Digital"))
+        self.assertEqual(self.update(1, 2, active=True), "updated")                  # a site that does not send it yet
+
+    def test_one_of_two_who_fill_in_the_same_page_is_told(self):
+        self.member(4, role="superadmin")
+        save = "select ssc.op_update_member(%s, 2, 'member', 'ssc02', true, %s, null, %s)"
+        for number in range(10):
+            (seen,) = self.member_row(2, "updated_at")
+            answers = race(self.stack.owner_url, [(save, (digest("1"), f"One {number}", seen)),
+                                                  (save, (digest("4"), f"Four {number}", seen))])
+            self.assertEqual(sorted(answers), ["changed", "updated"])
+
     def test_a_new_email_forgets_the_google_account_and_its_sessions(self):
         self.owner.execute("update ssc.members set google_sub = 'sub-' || id")
         self.assertEqual(self.register(1, 2, p_display_name="New name"), "updated")

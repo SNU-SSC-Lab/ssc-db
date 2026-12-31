@@ -9,5 +9,6 @@ drop function if exists ssc.ax_machines(text, timestamptz, timestamptz),
                         ssc.ax_take_over(text, uuid, uuid, timestamptz, jsonb),
                         ssc.ax_my_reservations(text);
 
--- It has one more argument now.
-drop function if exists ssc._change_members(bigint, text, jsonb);
+-- These two have one more argument now. Beside the old one, a call without it would fit both.
+drop function if exists ssc._change_members(bigint, text, jsonb),
+                        ssc.op_update_member(bytea, bigint, ssc.member_role, text, boolean, text, int);
