@@ -65,7 +65,9 @@ create or replace function ssc._write_member(m ssc.members, p_fields text[], p_a
 returns void
 language plpgsql volatile
 as $$
-declare v_id bigint;
+declare
+  v_id bigint;
+  v_old_role ssc.member_role := (select role from ssc.members where id = m.id);
 begin
   update ssc.members
      set email = m.email, display_name = m.display_name, role = m.role, linux_account = m.linux_account,
@@ -92,7 +94,8 @@ begin
                when 'active' <> all(p_fields) then 'updated'
                when m.active then 'activated'
                else 'deactivated' end,
-          jsonb_build_object('fields', p_fields, 'role', m.role, 'linux_account', m.linux_account, 'active', m.active));
+          jsonb_build_object('fields', p_fields, 'old_role', v_old_role, 'role', m.role,
+                             'linux_account', m.linux_account, 'active', m.active));
 end $$;
 
 -- Makes all of the changes, or none if one is refused. Answers one row for each, in their order.

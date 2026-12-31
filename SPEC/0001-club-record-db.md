@@ -7,7 +7,7 @@
 ## 사용자 시나리오·범위·제외 범위
 
 - 부원이 Slack에서 가입하면 ax-server가 부원을 등록한다. 부원은 사이트에 Google 계정으로 로그인한다. 운영자는 사이트에서 부원의 단계, 계정, 분과, 기수, 활성 여부를 바꾼다. 처음 등록하는 사람은 DB 기계에서 `deploy/members.sh`로 넣는다.
-- 범위: 스키마 `ssc`, 역할 `ssc_web`과 `ssc_ax`, `functions/members.sql`의 함수 여덟 개와 부원을 바꾸는 규칙(`functions/member_changes.sql`).
+- 범위: 스키마 `ssc`, 역할 `ssc_web`과 `ssc_ax`, `functions/members.sql`의 함수 여덟 개, 바뀐 일을 읽는 함수 두 개(`functions/history.sql`), 부원을 바꾸는 규칙(`functions/member_changes.sql`).
 - 제외: 예약과 서버 측정값은 [SPEC-0002](./0002-machine-reservations.md), 요청 기록은 [SPEC-0003](./0003-requests-and-limits.md), 활동 기록의 사본은 [SPEC-0004](./0004-records.md), FPGA 보드의 예약은 [SPEC-0005](./0005-equipment.md)에 있다. DB 서버의 설치와 백업도 이 문서의 범위가 아니다.
 
 ## 전제·미결정 사항
@@ -33,11 +33,13 @@
 | `ax_register_member` | `ssc_ax` | 부원을 등록하거나 `member`의 이메일과 이름을 고친다. 결과는 `created`, `updated`, `reactivated`, `unchanged`, `email_taken` |
 | `ax_set_active` | `ssc_ax` | `member`를 활성 또는 비활성으로 바꾼다. 결과는 `updated`, `unchanged`, `not_found` |
 | `ax_members` | `ssc_ax` | 부원 목록. 이메일은 없다 |
+| `ax_member_events` | `ssc_ax` | `owner` 이상의 권한이 바뀐 일. 아래의 [바뀐 일을 읽기](#바뀐-일을-읽기) |
 | `web_login` | `ssc_web` | 등록된 이메일이면 세션을 만든다 |
 | `web_session` | `ssc_web` | 세션 토큰의 해시로 부원을 찾는다. 없거나 만료면 빈 결과 |
 | `web_logout` | `ssc_web` | 세션을 지운다 |
 | `op_members` | `ssc_web` | 운영자의 세션이면 부원 목록 |
 | `op_update_member` | `ssc_web` | 운영자의 세션이면 단계, 서버 계정, 활성 여부, 분과, 기수를 바꾼다. 다섯 값을 모두 보내고, 빈 값은 그 칸을 비운다. 마지막 인자 `p_updated_at`은 보내지 않아도 된다. 화면을 만들 때 `op_members`가 준 `updated_at`을 글자 그대로 보내면, 그 뒤에 바뀐 부원은 바꾸지 않고 `changed`라고 답한다. 결과는 `updated`, `unchanged`, `not_found`, `changed`, `account_taken`, `last_operator` |
+| `op_history` | `ssc_web` | 운영자의 세션이면 최근에 바뀐 일. 아래의 [바뀐 일을 읽기](#바뀐-일을-읽기). `deploy/nginx-ssc-db.conf`가 아직 이 이름을 열지 않아서 사이트는 부를 수 없다 |
 
 ### 부원의 단계
 
@@ -63,7 +65,7 @@
 - 비활성이 되면 세션이 지워진다. 비활성이 되거나 서버 계정을 잃으면 예약도 끝난다. 비활성이 되면 아직 받지 않은 FPGA 보드의 예약도 취소된다. 이메일이 바뀌어도 세션이 지워지고, 다음 로그인에서 Google 계정을 다시 연결한다.
 - 변경은 한 번에 하나씩 된다. 모두 `machines`의 행을 먼저 잠근다. 바꾸는 사람의 단계는 잠근 뒤에 다시 읽는다.
 - 분과(`division`, 50자까지)와 기수(`generation`, 1부터 99)는 비어 있어도 된다.
-- 바뀔 때마다 `member_events`에 한 줄이 남는다. `action`은 `registered`, `updated`, `activated`, `deactivated`이고 `detail.fields`가 바뀐 열의 이름이다. 이메일과 이름의 값은 적지 않는다.
+- 바뀔 때마다 `member_events`에 한 줄이 남는다. `action`은 `registered`, `updated`, `activated`, `deactivated`이고 `detail.fields`가 바뀐 열의 이름이다. `detail.old_role`과 `detail.role`은 바뀌기 전과 뒤의 단계다. 새 부원이면 `old_role`이 `null`이고, 2026-12-31보다 오래된 줄에는 `old_role`이 없다. 이메일과 이름의 값은 적지 않는다. 첫 로그인은 `google_linked`로 남는다.
 
 ### 봇의 로그인을 가진 사람이 할 수 있는 일
 
@@ -77,6 +79,14 @@
 | `ax_open_source`, `ax_drop_source` | `p_linux_account` | admin의 계정을 적으면 `import` 묶음을 넣고 통째로 뺀다 |
 
 예약을 만들거나 바꾸는 `ax_` 함수는 없다.
+
+### 바뀐 일을 읽기
+
+- **`op_history(p_token_hash bytea, p_limit int default 100)`**: 답은 `jsonb`이고 `result`는 `ok`다. `members`와 `records`에 가장 새 줄부터 저마다 `p_limit`개까지 있다. `p_limit`은 1부터 500까지이고 밖이면 `22023`이다. 운영자의 세션이 아니면 `42501`이다.
+  - `members`의 한 줄은 `id`, `at`, `actor`, `actor_name`, `member_id`, `display_name`, `action`, `detail`이다. `actor`는 `web:<부원 번호>`, `ax:<Slack ID>`, `cli:<DB 기계의 계정>`, `web:login`이고, 앞의 둘만 `actor_name`이 있다.
+  - `records`의 한 줄은 `id`, `at`, `actor_name`, `action`, `target`, `detail`이다([SPEC-0004](./0004-records.md)).
+- **`ax_member_events(p_after bigint, p_limit int)`**: `ax_reservation_events`와 같은 모양이다. 답은 `ok`(`events`)이고 ID가 `p_after`보다 큰 것을 ID 순으로 `p_limit`개까지 준다. `p_limit`은 1부터 500까지다. 한 줄은 `id`, `at`, `slack_user_id`, `display_name`, `actor`, `actor_slack_user_id`, `action`, `detail`이다. 이메일과 Google ID는 없다.
+  - 바뀌기 전이나 뒤의 단계가 `owner` 이상이고, 새로 등록했거나 단계, 이메일, 활성 여부가 바뀐 줄만 준다. 분과나 서버 계정만 바뀐 줄과 `member`의 줄은 주지 않는다.
 
 DB 구조.
 
@@ -140,6 +150,8 @@ DB 구조.
 | 30 | 네 단계의 이름으로 봇이 네 단계의 사람의 이메일, 이름, 활성 여부를 바꾼다 | 운영자의 이름으로 `member`를 바꿀 때만 `updated`이고 나머지는 `42501`이다. 거절되면 그 부원의 행은 그대로다 | `test_the_bot_changes_plain_members_only_whoever_it_names` |
 | 31 | 화면을 연 뒤에 바뀐 부원을 그 화면의 `updated_at`으로 저장한다. 두 사람이 같은 화면을 동시에 저장한다 | `changed`이고 바뀌는 것이 없다. 동시에 저장하면 한 명만 `updated`다. `updated_at` 없이 보내면 전과 같다 | `test_an_old_page_does_not_undo_what_changed_since`, `test_one_of_two_who_fill_in_the_same_page_is_told` |
 | 32 | 앞 커밋의 함수가 남은 DB에 실행기를 돌린다. `op_update_member`를 옛 인자로도 새 인자로도 부른다 | 옛 함수가 없어지고 두 가지 모두 같은 함수에 닿는다 | `test_the_functions_of_earlier_commits_go_and_the_callers_of_then_still_work` |
+| 33 | 여러 단계의 사람이 바뀐 뒤 `ax_member_events`를 처음부터, 한 줄씩 읽는다. `operator`가 적힌 옛 줄도 있다 | 운영자의 권한에 닿은 일만 빠짐없이 온다 | `test_the_bot_hears_of_every_change_to_the_rights_of_an_owner_or_above`, `test_events_from_before_do_not_stop_the_feed` |
+| 34 | 운영자, 부원, 모르는 세션이 `op_history`를 부른다 | 운영자에게만 새 줄부터 온다. 나머지는 `42501` | `test_owners_and_above_read_the_last_changes_of_members_and_records` |
 
 ## rollout·rollback·관측
 

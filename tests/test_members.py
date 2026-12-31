@@ -1,4 +1,5 @@
 """Who may change whom, and what a change does (SPEC-0001). The commands of members.sh are in test_members_cli.py."""
+import json
 from itertools import product
 
 import psycopg
@@ -243,10 +244,87 @@ class ChangesTest(MembersTest):
         self.update(1, 4, role="admin")
         events = self.owner.execute("select actor, action, detail from ssc.member_events order by id").fetchall()
         self.assertEqual(events, [
-            (actor, action, {"fields": fields, "role": role, "linux_account": account, "active": active})
-            for actor, action, fields, role, account, active in (
-                ("ax:U0M01", "registered", [], "member", None, True),
-                ("web:1", "updated", ["linux_account"], "member", "ssc04", True),
-                ("ax:U0M01", "deactivated", ["active"], "member", "ssc04", False),
-                ("ax:U0M01", "activated", ["email", "active"], "member", "ssc04", True),
-                ("web:1", "updated", ["role"], "admin", "ssc04", True))])
+            (actor, action, {"fields": fields, "old_role": old_role, "role": role, "linux_account": account, "active": active})
+            for actor, action, fields, old_role, role, account, active in (
+                ("ax:U0M01", "registered", [], None, "member", None, True),
+                ("web:1", "updated", ["linux_account"], "member", "member", "ssc04", True),
+                ("ax:U0M01", "deactivated", ["active"], "member", "member", "ssc04", False),
+                ("ax:U0M01", "activated", ["email", "active"], "member", "member", "ssc04", True),
+                ("web:1", "updated", ["role"], "member", "admin", "ssc04", True))])
+
+
+class HistoryTest(MembersTest):
+    """Member 1 is a superadmin, member 2 an owner and member 3 a plain member."""
+
+    def setUp(self):
+        super().setUp()
+        for number, role in enumerate(("superadmin", "owner", "member"), start=1):
+            self.member(number, role=role)
+
+    def by_hand(self, member: int, **change) -> None:
+        """What an operator does with deploy/members.sh."""
+        self.owner.execute("select ssc._change_members(null, 'cli:tester', %s)",
+                           (Jsonb([{"slack_user_id": f"U0M{member:02}", **change}]),))
+
+    def test_the_bot_hears_of_every_change_to_the_rights_of_an_owner_or_above(self):
+        self.update(1, 2, division="Digital")                                                       # not told
+        self.update(1, 2, role="admin")
+        self.update(1, 2, role="member")
+        self.update(1, 3, linux_account=None)                                                       # not told
+        self.update(1, 3, role="owner")
+        self.by_hand(3, email="new@example.com")
+        self.update(1, 3, active=False)
+        self.update(1, 3, active=True)
+        self.set_active(1, 2, False)                                                                # not told
+        self.register(1, 2)                                                                         # not told
+        self.register(1, 2, p_email="other@example.com")                                            # not told
+        self.by_hand(4, email="m04@example.com", role="owner")
+        self.by_hand(5, email="m05@example.com")                                                    # not told
+        events = self.call("ax_member_events", p_after=0, p_limit=500)["events"]
+        self.assertEqual([(e["slack_user_id"], e["actor"], e["actor_slack_user_id"], e["action"], e["detail"]["fields"],
+                           e["detail"]["old_role"], e["detail"]["role"]) for e in events], [
+            ("U0M02", "web:1", "U0M01", "updated", ["role"], "owner", "admin"),
+            ("U0M02", "web:1", "U0M01", "updated", ["role"], "admin", "member"),
+            ("U0M03", "web:1", "U0M01", "updated", ["role"], "member", "owner"),
+            ("U0M03", "cli:tester", None, "updated", ["email"], "owner", "owner"),
+            ("U0M03", "web:1", "U0M01", "deactivated", ["active"], "owner", "owner"),
+            ("U0M03", "web:1", "U0M01", "activated", ["active"], "owner", "owner"),
+            ("U0M04", "cli:tester", None, "registered", [], None, "owner")])
+        self.assertEqual(set(events[0]), {"id", "at", "slack_user_id", "display_name", "actor", "actor_slack_user_id",
+                                          "action", "detail"})
+        self.assertNotIn("example.com", json.dumps(events))
+        first = self.call("ax_member_events", p_after=0, p_limit=1)["events"]
+        rest = self.call("ax_member_events", p_after=first[-1]["id"], p_limit=500)["events"]
+        self.assertEqual(first + rest, events)
+        for limit in (None, 0, 501):
+            self.assertEqual(self.call("ax_member_events", expect=400, p_after=0, p_limit=limit)["code"], "22023")
+
+    def test_events_from_before_do_not_stop_the_feed(self):
+        self.owner.execute(
+            "insert into ssc.member_events (member_id, actor, action, detail) values (1, 'web:login', 'google_linked', '{}'), "
+            "(2, 'web:1', 'updated', '{\"role\": \"operator\", \"active\": true}'), "
+            "(2, 'web:1', 'updated', '{\"fields\": [\"role\"], \"role\": \"owner\", \"active\": true}')")
+        events = self.call("ax_member_events", p_after=0, p_limit=500)["events"]
+        self.assertEqual([event["id"] for event in events], [3])
+        self.assertEqual(len(self.call("op_history", p_token_hash=digest("2"))["members"]), 3)
+
+    def test_owners_and_above_read_the_last_changes_of_members_and_records(self):
+        self.update(1, 3, division="Digital")
+        self.by_hand(3, display_name="New name")
+        for day in (1, 2):
+            self.owner.execute("insert into ssc.record_events (member_id, action, target, detail) "
+                               "values (2, 'record_withdrawn', %s, '{\"reason\": \"asked for\"}')", (f"page-{day}",))
+        history = self.call("op_history", p_token_hash=digest("2"))
+        self.assertEqual([(e["actor"], e["actor_name"], e["display_name"], e["detail"]["fields"]) for e in history["members"]],
+                         [("cli:tester", None, "New name", ["display_name"]), ("web:1", "Member 1", "New name", ["division"])])
+        self.assertEqual([(e["actor_name"], e["action"], e["target"], e["detail"]) for e in history["records"]],
+                         [("Member 2", "record_withdrawn", f"page-{day}", {"reason": "asked for"}) for day in (2, 1)])
+        self.assertEqual(set(history["members"][0]), {"id", "at", "actor", "actor_name", "member_id", "display_name",
+                                                      "action", "detail"})
+        self.assertEqual(set(history["records"][0]), {"id", "at", "actor_name", "action", "target", "detail"})
+        last = self.call("op_history", p_token_hash=digest("1"), p_limit=1)
+        self.assertEqual((last["members"], last["records"]), (history["members"][:1], history["records"][:1]))
+        self.assertEqual(self.call("op_history", expect=403, p_token_hash=digest("3"))["code"], "42501")
+        self.assertEqual(self.call("op_history", expect=403, p_token_hash=digest("nobody"))["code"], "42501")
+        for limit in (None, 0, 501):
+            self.assertEqual(self.call("op_history", expect=400, p_token_hash=digest("1"), p_limit=limit)["code"], "22023")

@@ -22,7 +22,7 @@ CONTRACT = {
         "op_equipment_update_item", "op_equipment_reserve", "op_equipment_resolve", "op_equipment_set_locker",
         "op_cockpit", "op_control_request", "op_apply_request"},
     "ssc_ax": {
-        "ax_register_member", "ax_set_active", "ax_members",
+        "ax_register_member", "ax_set_active", "ax_members", "ax_member_events",
         "ax_reservation_events", "ax_upcoming_reservations", "ax_begin_request", "ax_finish_request",
         "ax_open_source", "ax_save_record", "ax_save_file_part", "ax_close_source", "ax_drop_source",
         "ax_find_records", "ax_read_record", "ax_equipment_events",
@@ -33,6 +33,9 @@ CONTRACT = {
     "ssc_control": {
         "control_sync", "control_take", "control_finish", "control_apply_take"},
 }
+# Functions of the site that deploy/nginx-ssc-db.conf does not let through yet, so the site cannot reach them. A change
+# of deploy/ is installed by a command: it adds the name there and moves it from here to CONTRACT.
+CLOSED_TO_THE_SITE = {"op_history"}
 # Each function of schema ssc, its prefix, and every way a role other than a superuser holds it.
 # A role that can log in counts only for a direct grant: ax-server's login is a member of ssc_ax, and that is no fault.
 # Any other role counts as soon as it is a member of a grantee, because SET ROLE needs no inheritance.

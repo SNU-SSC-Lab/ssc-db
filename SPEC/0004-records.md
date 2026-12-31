@@ -36,7 +36,7 @@
 - `withdrawals`는 내린 기록과 내린 줄이다. 기록의 행이 지워져도 남는다. 내린 파일은 `files.withdrawn_at`에 적는다.
 - `files`의 행은 사본의 목록이다. 줄인 사진도 파일이라 자기 행이 있고, 원본의 `view_sha256`이 그것을 가리킨다. `stored_at`은 디스크에 놓인 때다. 이 문서의 함수는 `stored_at`을 바꾸지 않고, 쓰는 기록이 없어진 파일의 행도 지우지 않는다. `deploy/files.py`가 한다. **`withdrawn_at`이 있는 행은 `files.py`도 지우지 않는다.** 내린 파일을 막는 것이 이 행뿐이다.
 - `file_parts`는 디스크로 가는 길에 있는 조각이다. 조각의 크기를 더한 값이 `files.bytes`에 닿으면 다 온 것이다.
-- `record_events`에는 내린 것, 끝난 날, 통째로 뺀 출처를 한 줄씩 넣는다. 글의 내용은 적지 않는다.
+- `record_events`에는 내린 것, 끝난 날, 통째로 뺀 출처를 한 줄씩 넣는다. 글의 내용은 적지 않는다. 운영자는 `op_history`로 읽는다([SPEC-0001](./0001-club-record-db.md)). `action`은 `record_withdrawn`, `line_withdrawn`, `file_withdrawn`, `team_ended_on`, `source_dropped`다.
 
 ### 기록의 JSON
 
