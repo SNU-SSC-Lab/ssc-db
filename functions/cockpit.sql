@@ -107,6 +107,30 @@ begin
   perform ssc._cockpit_prune_incidents();
 end $$;
 
+-- What a new reason of an open fault means for the post of the bot, which has one post for each fault and edits it when
+-- the revision rises. An edit makes no sound, so what somebody has to hear is a fault of its own.
+--   'other'   a full disk that got worse: the next ten percent, one more place, or another place than the only one
+--   'same'    nothing to tell. The percent of a disk moves all the time, and p_told keeps the worst that was told
+--   'changed' any other new reason: the post says it
+-- A disk says disk-full:<percent>%[:<the fullest place>][(<places, if more than one>)], from ssc-control.
+create or replace function ssc._cockpit_compare_reasons(p_told text, p_new text)
+returns text
+language plpgsql immutable
+as $$
+declare
+  v_form text := '^disk-full:([0-9]{1,3})%(?::([^ ()]+))?(?:[(]([0-9]{1,3})[)])?$';
+  v_told text[] := regexp_match(p_told, v_form);
+  v_new text[] := regexp_match(p_new, v_form);
+begin
+  if v_told is null or v_new is null then
+    return case when p_told is not distinct from p_new then 'same' else 'changed' end;
+  end if;
+  return case
+    when (v_new[1]::int / 10, coalesce(v_new[3]::int, 1)) > (v_told[1]::int / 10, coalesce(v_told[3]::int, 1))
+      or v_told[3] is null and v_new[2] is distinct from v_told[2]
+    then 'other' else 'same' end;
+end $$;
+
 create or replace function ssc._cockpit_parse_commits(p_commits jsonb)
 returns jsonb
 language plpgsql immutable
@@ -525,6 +549,8 @@ declare
   v_since timestamptz;
   v_reason text;
   v_inc ssc.incidents;
+  v_news text;
+  v_again boolean;
 begin
   -- Before this report counts: a silence that ends with it, or one of another machine, is history
   -- also when nobody looked. It comes first, because it locks the machines in the order of their ids.
@@ -570,27 +596,40 @@ begin
        and subject = v_name and resolved_at is null;
 
     if v_status = 'failed' then
-      if not found then
+      v_news := case when found then ssc._cockpit_compare_reasons(v_inc.reason, v_reason) else 'other' end;
+      -- It failed once more if it did so at another time, or if the report before this one, which m still has, was good.
+      v_again := v_since is not null and v_since is distinct from v_inc.last_event_at
+                 or jsonb_path_exists(m.programs, '$[*] ? (@.name == $name && @.status == "ok")',
+                                      jsonb_build_object('name', v_name));
+      if v_news = 'other' then
         perform ssc._cockpit_lock_revisions();
+        update ssc.incidents
+           set resolved_at = now(), last_seen_at = now(), revision = nextval('ssc.incident_revision_seq'),
+               reason = left('새 고장으로 이어짐: ' || substr(reason, length('disk-full:') + 1), 160)
+         where id = v_inc.id;
         insert into ssc.incidents (revision, source, machine_id, kind, subject, label, reason,
                                    opened_at, last_seen_at, last_event_at)
         values (nextval('ssc.incident_revision_seq'), 'machine', m.id, 'program', v_name, v_label, v_reason,
                 now(), now(), v_since);
-      elsif v_since is not null and v_since is distinct from v_inc.last_event_at then
+      elsif v_again or v_news = 'changed' then
         perform ssc._cockpit_lock_revisions();
         update ssc.incidents
-           set occurrences = occurrences + 1, last_seen_at = now(), last_event_at = v_since,
-               label = v_label, reason = v_reason, revision = nextval('ssc.incident_revision_seq')
+           set occurrences = occurrences + v_again::int, last_seen_at = now(),
+               last_event_at = coalesce(v_since, last_event_at), label = v_label,
+               reason = case v_news when 'changed' then v_reason else reason end,
+               revision = nextval('ssc.incident_revision_seq')
          where id = v_inc.id;
       else
-        update ssc.incidents
-           set last_seen_at = now(), label = v_label, reason = v_reason
-         where id = v_inc.id;
+        update ssc.incidents set last_seen_at = now(), label = v_label where id = v_inc.id;
       end if;
-    elsif found then
+    -- A program often runs for some minutes though the cause is still there. So a fault is over ten minutes after its last
+    -- failure, and until then the next failure is the same fault and makes no new post. A program that somebody stopped
+    -- has no fault at once.
+    elsif found and (v_status = 'stopped' or v_inc.last_seen_at < now() - interval '10 minutes') then
       perform ssc._cockpit_lock_revisions();
       update ssc.incidents
-         set resolved_at = now(), last_seen_at = now(), revision = nextval('ssc.incident_revision_seq')
+         set resolved_at = case v_status when 'stopped' then now() else last_seen_at end,
+             revision = nextval('ssc.incident_revision_seq')
        where id = v_inc.id;
     end if;
   end loop;

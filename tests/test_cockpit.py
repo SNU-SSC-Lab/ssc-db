@@ -26,8 +26,8 @@ class CockpitTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.stack = stack()
-        cls.web = token("ssc_web", cls.stack.jwt_secret)
-        cls.ax = token("ssc_ax", cls.stack.jwt_secret)
+        cls.web = token("ssc_web", cls.stack.jwt_secret, ttl=3600)
+        cls.ax = token("ssc_ax", cls.stack.jwt_secret, ttl=3600)
         cls.roles = ("ssc_control_db", "ssc_control_pc", "ssc_control_laptop", "ssc_control_worker", "ssc_control_stranger")
         with psycopg.connect(cls.stack.owner_url, autocommit=True) as conn:
             assert_test_database(conn.execute("select current_database()").fetchone()[0])
@@ -171,7 +171,94 @@ class CockpitTest(unittest.TestCase):
         fault, = report("failed")
         self.assertEqual(report("unknown"), [fault])
         self.assertEqual(report("unknown"), [fault])
+        self.faults_age(11)
         self.assertEqual(report("ok"), [])
+
+    def faults_age(self, minutes: float) -> None:
+        """now() cannot be set, so the faults move back instead."""
+        with psycopg.connect(self.stack.owner_url, autocommit=True) as conn:
+            conn.execute("update ssc.incidents set opened_at = opened_at - %(span)s, last_seen_at = last_seen_at - %(span)s",
+                         {"span": timedelta(minutes=minutes)})
+
+    def told(self, status: str, reason: str | None = None, *, name: str = "agent", **more) -> list[tuple]:
+        """A minute passes and the PC reports a program. Returns what the bot does with the news: a post for a fault that it
+        has not seen, which people hear, and otherwise an edit of that post, which they do not."""
+        self.faults_age(1)
+        self.sync_as("ssc_control_pc", {"programs": [
+            {"name": name, "label": name, "kind": "service", "status": status, "reason": reason, **more}]})
+        _, feed = self.ax_incidents(getattr(self, "heard", 0))
+        posts, news = self.__dict__.setdefault("posts", set()), []
+        for fault in feed["incidents"]:
+            self.heard = fault["revision"]
+            is_over = fault["resolved_at"] is not None
+            what = "edit: over" if is_over else "edit" if fault["id"] in posts else "post"
+            if what != "edit: over" or fault["id"] in posts:                            # a fault that came and went
+                news.append((what, fault["reason"], fault["occurrences"]))
+            posts.add(fault["id"])
+        return news
+
+    def test_a_cause_that_stays_makes_one_post_though_the_program_runs_in_between(self):
+        """systemd starts the program again, and it works for five minutes before it hangs again."""
+        news = []
+        for minute in range(60):
+            if minute % 5:
+                news += self.told("ok")
+            elif minute % 10:                                        # it runs again, and only the count of systemd shows it
+                news += self.told("failed", "auto-restart")
+            else:
+                news += self.told("failed", "watchdog", since=f"2026-12-31T10:{minute:02}:00Z")
+        self.assertEqual(news[0], ("post", "watchdog", 1))
+        self.assertEqual({what for what, _, _ in news[1:]}, {"edit"})
+        self.assertEqual(news[-1], ("edit", "auto-restart", 12))
+        after = [self.told("ok") for _ in range(12)]
+        self.assertEqual([news for news in after if news], [[("edit: over", "auto-restart", 12)]])
+        self.assertEqual(self.told("failed", "watchdog", since="2026-12-31T12:00:00Z"), [("post", "watchdog", 1)])
+
+    def test_a_fault_ends_when_it_was_last_seen(self):
+        self.assertEqual(self.told("failed", "timeout"), [("post", "timeout", 1)])
+        self.assertEqual([self.told("ok") for _ in range(9)], [[]] * 9)
+        self.assertEqual(self.told("ok"), [("edit: over", "timeout", 1)])
+        _, feed = self.ax_incidents(0)
+        (fault,) = feed["incidents"]
+        self.assertEqual(fault["resolved_at"], fault["last_seen_at"])
+        self.assertGreater(datetime.now().astimezone() - datetime.fromisoformat(fault["last_seen_at"]), timedelta(minutes=9))
+
+    def test_a_disk_that_gets_worse_is_heard_and_one_that_wobbles_is_not(self):
+        since = "2026-12-31T10:00:00Z"
+        for reason, news in (
+            ("disk-full:81%:/usr/synopsys", [("post", "disk-full:81%:/usr/synopsys", 1)]),
+            ("disk-full:82%:/usr/synopsys", []),
+            ("disk-full:81%:/usr/synopsys", []),
+            ("disk-full:95%:/data/db(2)", [("edit: over", "새 고장으로 이어짐: 81%:/usr/synopsys", 1),
+                                           ("post", "disk-full:95%:/data/db(2)", 1)]),
+            ("disk-full:89%:/data/db", []),                                       # better, and it goes up and down
+            ("disk-full:91%:/usr/synopsys(2)", []),
+            ("disk-full:100%:/data/db(2)", [("edit: over", "새 고장으로 이어짐: 95%:/data/db(2)", 1),
+                                            ("post", "disk-full:100%:/data/db(2)", 1)]),
+            ("disk-full:100%:/data/db(3)", [("edit: over", "새 고장으로 이어짐: 100%:/data/db(2)", 1),
+                                            ("post", "disk-full:100%:/data/db(3)", 1)]),
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.told("failed", reason, name="disk", since=since), news)
+        self.assertEqual(self.told("ok", name="disk"), [])
+        self.assertEqual(self.told("failed", "disk-full:81%:/", name="disk", since="2026-12-31T11:00:00Z"),
+                         [("edit", "disk-full:100%:/data/db(3)", 2)])
+
+    def test_another_full_disk_is_another_fault_also_within_the_ten_minutes(self):
+        self.told("failed", "disk-full:81%:/usr/synopsys", name="disk")
+        self.told("ok", name="disk")
+        self.assertEqual(self.told("failed", "disk-full:81%:/data/db", name="disk"), [
+            ("edit: over", "새 고장으로 이어짐: 81%:/usr/synopsys", 1), ("post", "disk-full:81%:/data/db", 1)])
+
+    def test_a_disk_with_a_long_name_does_not_stop_the_report(self):
+        place = "/" + "x" * 130
+        self.told("failed", f"disk-full:81%:{place}", name="disk")
+        self.assertEqual([what for what, _, _ in self.told("failed", f"disk-full:91%:{place}", name="disk")], ["edit: over", "post"])
+
+    def test_another_reason_of_the_same_fault_edits_its_post(self):
+        self.assertEqual(self.told("failed", "exit-code:1", since="2026-12-31T10:00:00Z"), [("post", "exit-code:1", 1)])
+        self.assertEqual(self.told("failed", "not-found"), [("edit", "not-found", 1)])
+        self.assertEqual(self.told("failed", "not-found"), [])
 
     def test_invalid_payloads_raise_22023_and_store_nothing(self):
         bad_payloads = [
