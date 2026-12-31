@@ -6,11 +6,11 @@ SSC 동아리 기록 DB의 스키마와 계약이다. 이 저장소에는 일곱
 - `functions/`: 함수와 실행 권한. 실행기가 돌 때마다 모두 다시 넣는다
 - `ssc_db/migrate.py`: 두 폴더를 DB에 적용하는 실행기
 - `ssc_db/contract.py`: 역할마다 부를 수 있는 함수의 목록
-- `ssc_db/file_link.py`: 활동 기록의 파일을 여는 주소에 서명하는 법. 사이트가 같은 서명을 만든다
+- `ssc_db/file_link.py`: 활동 기록과 Paper의 파일을 여는 주소에 서명하는 법. 사이트가 같은 서명을 만든다
 - `tests/`: 계약을 지키는 테스트
 - `deploy/`: DB 기계에 설치하는 스크립트
 
-결정의 배경은 [ADR-0001](ADR/0001-sql-functions-are-the-contract.md), 수락 기준은 [SPEC-0001](SPEC/0001-club-record-db.md), [SPEC-0002](SPEC/0002-machine-reservations.md), [SPEC-0003](SPEC/0003-requests-and-limits.md), [SPEC-0004](SPEC/0004-records.md), [SPEC-0005](SPEC/0005-equipment.md), [SPEC-0006](SPEC/0006-cockpit.md)에 있다.
+결정의 배경은 [ADR-0001](ADR/0001-sql-functions-are-the-contract.md), 수락 기준은 [SPEC-0001](SPEC/0001-club-record-db.md), [SPEC-0002](SPEC/0002-machine-reservations.md), [SPEC-0003](SPEC/0003-requests-and-limits.md), [SPEC-0004](SPEC/0004-records.md), [SPEC-0005](SPEC/0005-equipment.md), [SPEC-0006](SPEC/0006-cockpit.md), [SPEC-0007](SPEC/0007-papers.md)에 있다.
 
 ## 계약
 

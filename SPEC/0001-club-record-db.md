@@ -8,7 +8,7 @@
 
 - 부원이 Slack에서 가입하면 ax-server가 부원을 등록한다. 부원은 사이트에 Google 계정으로 로그인한다. 운영자는 사이트에서 부원의 단계, 계정, 분과, 기수, 활성 여부를 바꾼다. 처음 등록하는 사람은 DB 기계에서 `deploy/members.sh`로 넣는다.
 - 범위: 스키마 `ssc`, 역할 `ssc_web`과 `ssc_ax`, `functions/members.sql`의 함수 여덟 개, 바뀐 일을 읽는 함수 두 개(`functions/history.sql`), 부원을 바꾸는 규칙(`functions/member_changes.sql`).
-- 제외: 예약과 서버 측정값은 [SPEC-0002](./0002-machine-reservations.md), 요청 기록은 [SPEC-0003](./0003-requests-and-limits.md), 활동 기록의 사본은 [SPEC-0004](./0004-records.md), FPGA 보드의 예약은 [SPEC-0005](./0005-equipment.md)에 있다. DB 서버의 설치와 백업도 이 문서의 범위가 아니다.
+- 제외: 예약과 서버 측정값은 [SPEC-0002](./0002-machine-reservations.md), 요청 기록은 [SPEC-0003](./0003-requests-and-limits.md), 활동 기록의 사본은 [SPEC-0004](./0004-records.md), FPGA 보드의 예약은 [SPEC-0005](./0005-equipment.md), 논문과 포스터는 [SPEC-0007](./0007-papers.md)에 있다. DB 서버의 설치와 백업도 이 문서의 범위가 아니다.
 
 ## 전제·미결정 사항
 
@@ -35,7 +35,7 @@
 | `ax_members` | `ssc_ax` | 부원 목록. 이메일은 없다 |
 | `ax_member_events` | `ssc_ax` | `owner` 이상의 권한이 바뀐 일. 아래의 [바뀐 일을 읽기](#바뀐-일을-읽기) |
 | `web_login` | `ssc_web` | 등록된 이메일이면 세션을 만든다 |
-| `web_session` | `ssc_web` | 세션 토큰의 해시로 부원을 찾는다. 없거나 만료면 빈 결과 |
+| `web_session` | `ssc_web` | 세션 토큰의 해시로 부원을 찾는다. 답은 `member_id`, `display_name`, `email`, `role`, `linux_account`, `division`, `generation`이고 자기 것만 온다. 없거나 만료면 빈 결과 |
 | `web_logout` | `ssc_web` | 세션을 지운다 |
 | `op_members` | `ssc_web` | 운영자의 세션이면 부원 목록 |
 | `op_update_member` | `ssc_web` | 운영자의 세션이면 단계, 서버 계정, 활성 여부, 분과, 기수를 바꾼다. 다섯 값을 모두 보내고, 빈 값은 그 칸을 비운다. 마지막 인자 `p_updated_at`은 보내지 않아도 된다. 화면을 만들 때 `op_members`가 준 `updated_at`을 글자 그대로 보내면, 그 뒤에 바뀐 부원은 바꾸지 않고 `changed`라고 답한다. 결과는 `updated`, `unchanged`, `not_found`, `changed`, `account_taken`, `last_operator` |
@@ -82,9 +82,10 @@
 
 ### 바뀐 일을 읽기
 
-- **`op_history(p_token_hash bytea, p_limit int default 100)`**: 답은 `jsonb`이고 `result`는 `ok`다. `members`와 `records`에 가장 새 줄부터 저마다 `p_limit`개까지 있다. `p_limit`은 1부터 500까지이고 밖이면 `22023`이다. 운영자의 세션이 아니면 `42501`이다.
+- **`op_history(p_token_hash bytea, p_limit int default 100)`**: 답은 `jsonb`이고 `result`는 `ok`다. `members`, `records`, `papers`에 가장 새 줄부터 저마다 `p_limit`개까지 있다. `p_limit`은 1부터 500까지이고 밖이면 `22023`이다. 운영자의 세션이 아니면 `42501`이다.
   - `members`의 한 줄은 `id`, `at`, `actor`, `actor_name`, `member_id`, `display_name`, `action`, `detail`이다. `actor`는 `web:<부원 번호>`, `ax:<Slack ID>`, `cli:<DB 기계의 계정>`, `web:login`이고, 앞의 둘만 `actor_name`이 있다.
   - `records`의 한 줄은 `id`, `at`, `actor_name`, `action`, `target`, `detail`이다([SPEC-0004](./0004-records.md)).
+  - `papers`의 한 줄은 `id`, `at`, `actor`, `actor_name`, `action`, `paper_id`, `detail`이다([SPEC-0007](./0007-papers.md)).
 - **`ax_member_events(p_after bigint, p_limit int)`**: `ax_reservation_events`와 같은 모양이다. 답은 `ok`(`events`)이고 ID가 `p_after`보다 큰 것을 ID 순으로 `p_limit`개까지 준다. `p_limit`은 1부터 500까지다. 한 줄은 `id`, `at`, `slack_user_id`, `display_name`, `actor`, `actor_slack_user_id`, `action`, `detail`이다. 이메일과 Google ID는 없다.
   - 바뀌기 전이나 뒤의 단계가 `owner` 이상이고, 새로 등록했거나 단계, 이메일, 활성 여부가 바뀐 줄만 준다. 분과나 서버 계정만 바뀐 줄과 `member`의 줄은 주지 않는다.
 
@@ -98,8 +99,9 @@ DB 구조.
 | **장비** | FPGA 보드, 사물함, 예약, 일어난 일 | 부원, 보드 순서의 행 잠금으로 순서를 지킨다. 사물함의 값은 표 하나에만 둔다 |
 | **시계열** | 서버 측정값, 요청 기록 | 넣기만 한다. 묶음마다 보관 기간 |
 | **감사** | 변경 기록 | 넣기만 한다. 지우지 않는다 |
+| **Paper** | 논문, 포스터, 보고서, 댓글, 사이트의 사진 | 올린 부원만 고친다. 확인하지 않은 파일은 저장소에 들어가지 않는다 |
 | **활동 기록** | Notion과 Slack에서 온 글의 사본, 대회 팀과 끝난 날 | 지난 판은 두지 않는다. 이메일과 전화번호는 저장하지 않는다. 내린 것은 다시 들어오지 않는다 |
-| **파일 목록** | 내용의 해시, 크기, 형식, 붙은 기록 | 파일은 DB 기계의 디스크에 둔다. 같은 파일은 한 번만 둔다 |
+| **파일 목록** | 내용의 해시, 크기, 형식, 붙은 기록과 Paper | 파일은 DB 기계의 디스크에 둔다. 같은 파일은 한 번만 둔다 |
 
 ## 정상 흐름·장애·충돌·복구
 
@@ -152,6 +154,7 @@ DB 구조.
 | 32 | 앞 커밋의 함수가 남은 DB에 실행기를 돌린다. `op_update_member`를 옛 인자로도 새 인자로도 부른다 | 옛 함수가 없어지고 두 가지 모두 같은 함수에 닿는다 | `test_the_functions_of_earlier_commits_go_and_the_callers_of_then_still_work` |
 | 33 | 여러 단계의 사람이 바뀐 뒤 `ax_member_events`를 처음부터, 한 줄씩 읽는다. `operator`가 적힌 옛 줄도 있다 | 운영자의 권한에 닿은 일만 빠짐없이 온다 | `test_the_bot_hears_of_every_change_to_the_rights_of_an_owner_or_above`, `test_events_from_before_do_not_stop_the_feed` |
 | 34 | 운영자, 부원, 모르는 세션이 `op_history`를 부른다 | 운영자에게만 새 줄부터 온다. 나머지는 `42501` | `test_owners_and_above_read_the_last_changes_of_members_and_records` |
+| 35 | 분과와 기수가 있는 부원과 없는 부원이 `web_session`을 부른다 | 전의 다섯 열이 같은 순서로 오고 `division`과 `generation`이 뒤에 온다. 비면 `null`이다 | `test_a_session_tells_the_division_and_the_generation` |
 
 ## rollout·rollback·관측
 

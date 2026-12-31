@@ -24,8 +24,8 @@ MIGRATION_NAME_RE = re.compile(r"^\d{4}_.+\.sql$")
 REQUIRED_ROLES = ("ssc_web", "ssc_ax", "ssc_tcad", "ssc_control", "web_anon", "ssc_rest")
 PRIVILEGE_EXIT_CODE = 20
 MAX_FUTURE_SKEW_SECONDS = 300
-# Files on their way to the disk. A dump leaves its rows out, and after a restoration those files are wanted again.
-PARTS_TABLE = "ssc.file_parts"
+# Files on their way to the disk. A dump leaves their rows out, and after a restoration those files are wanted again.
+PARTS_TABLES = ("ssc.file_parts", "ssc.paper_upload_parts")
 
 TABLE_GRANTS_SQL = """
     select c.relname, coalesce(nullif(a.grantee, 0)::regrole::text, 'public'), a.privilege_type
@@ -380,7 +380,7 @@ def snapshot_and_dump(
     lock_wait_timeout: str = "10s",
     on_snapshot: Callable[[str], None] | None = None,
 ) -> tuple[list[str], dict[str, int]]:
-    """Export one REPEATABLE READ snapshot, record counts + migrations, and pg_dump it without PARTS_TABLE."""
+    """Export one REPEATABLE READ snapshot, record counts + migrations, and pg_dump it without PARTS_TABLES."""
     import psycopg
 
     conninfo = f"postgresql:///{database}?host={socket_dir}"
@@ -389,8 +389,7 @@ def snapshot_and_dump(
         snap = conn.execute("select pg_export_snapshot()").fetchone()[0]
         migrations = query_migrations(conn)
         counts = query_table_counts(conn)
-        if PARTS_TABLE in counts:
-            counts[PARTS_TABLE] = 0
+        counts.update(dict.fromkeys(counts.keys() & set(PARTS_TABLES), 0))
         if on_snapshot is not None:
             on_snapshot(snap)
         subprocess.run(
@@ -399,7 +398,7 @@ def snapshot_and_dump(
                 "--format=custom",
                 f"--lock-wait-timeout={lock_wait_timeout}",
                 f"--snapshot={snap}",
-                f"--exclude-table-data={PARTS_TABLE}",
+                *(f"--exclude-table-data={table}" for table in PARTS_TABLES),
                 f"--file={dump_path}",
                 f"--host={socket_dir}",
                 database,

@@ -325,11 +325,14 @@ hdr = {"X-SSC-Site-Key": site_key}
 tok_seed = secrets.token_hex(32)
 arg = {"p_token_hash": "\\x" + tok_seed}
 
-# Every web_*/op_* RPC path of the contract reaches PostgREST (empty args -> JSON PGRST202 from PostgREST);
-# ax_*/tcad_*/_* paths are rejected by nginx itself (404 HTML, never JSON from PostgREST).
+# Every web_*/op_* RPC path of the contract reaches PostgREST (empty args -> JSON PGRST202 from PostgREST, or the answer
+# of a function that needs none); ax_*/tcad_*/_* paths are rejected by nginx itself (404 HTML, never JSON from PostgREST).
 for fn in CONTRACT["ssc_web"]:
     st, body = rpc(front, fn, web, {}, headers=hdr)
-    assert isinstance(body, dict) and body.get("code") == "PGRST202", f"allowlisted RPC {fn} did not reach PostgREST: {(st, body)}"
+    reached = "ok" if fn in ("web_papers", "web_site_pictures") else None
+    assert isinstance(body, dict) and (body.get("code") == "PGRST202" or reached and body.get("result") == reached), \
+        f"allowlisted RPC {fn} did not reach PostgREST: {(st, body)}"
+    time.sleep(0.05)                       # as fast as the bucket of nginx fills: the contract is longer than its burst
 for blocked in ("ax_members", "ax_reserve", "ax_equipment_events", "tcad_sync", "tcad_machines", "_session_member"):
     st, body = rpc(front, blocked, web, {}, headers=hdr)
     assert st == 404 and not isinstance(body, dict), f"non-allowlisted RPC {blocked} was not blocked by nginx: {(st, body)}"
@@ -1756,6 +1759,89 @@ PY
 if in_box bash -c 'grep -rqs synthetic-locker-code /var/log/nginx /var/lib/pgsql/data/log || journalctl --no-pager | grep -q synthetic-locker-code'; then
   fail "the code of the locker is in a log"
 fi
+
+# A paper goes in parts through nginx to the disk, and its address opens. So does what deploy/papers.sh brings (SPEC-0007).
+docker exec -i "$BOX" "$SRC/.venv/bin/python" - <<'PY' || fail "a paper did not come through"
+import base64, hashlib, http.client, json, os, re, subprocess, sys, time, uuid
+from pathlib import Path
+
+sys.path[:0] = ["/opt/ssc-db", "/opt/ssc-db/deploy", "/opt/ssc-db/tests"]
+import jwt_lib, verify
+from papers import FIELDS, PART, pdf, webp
+from ssc_db.file_link import signed_path
+from ssc_db.rest import token
+
+kid, secret = jwt_lib.primary_signing_key(jwt_lib.parse_jwks_text(Path("/etc/ssc-db/jwt.jwks").read_text(encoding="utf-8")))
+headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token('ssc_web', secret, kid=kid)}",
+           "X-SSC-Site-Key": jwt_lib.parse_site_keys(Path("/etc/ssc-db/nginx-site-key.map").read_text(encoding="utf-8"))[0]}
+member = "\\x" + hashlib.sha256(b"mem-one-session-1").hexdigest()
+
+
+def ask(method, path, body=None, headers={}):
+    front = http.client.HTTPConnection("127.0.0.1", 8080, timeout=40)
+    front.request(method, path, body=body, headers=headers)
+    answer = front.getresponse()
+    return answer.status, answer.read()
+
+
+def call(name, who=member, **arguments):
+    status, body = ask("POST", f"/rpc/{name}", json.dumps({"p_token_hash": who, **arguments}), headers)
+    assert status == 200, (name, status, body[:200])
+    return json.loads(body)
+
+
+def opened(content, who=None):
+    """The file as a browser gets it from the address that the site signs."""
+    given = call("web_file", who, p_sha256=hashlib.sha256(content).hexdigest())
+    assert given["result"] == "ok", given
+    status, body = ask("GET", signed_path(verify.load_files_key(), hashlib.sha256(content).hexdigest(), name=given["name"],
+                                          media_type=given["media_type"], expires=int(time.time()) + 60))
+    return status == 200 and body == content and given["public"]
+
+
+# Before the size is looked at, nobody without the key of the site gets in. More than a part does not either.
+part, size = "/rpc/web_paper_upload_part", 3 * 1024 * 1024
+assert ask("POST", part, b"{}", {**headers, "X-SSC-Site-Key": "0" * 64})[0] == 401
+assert ask("GET", part, None, headers)[0] == 405
+assert ask("POST", part, b" " * (size + 1), headers)[0] == 413
+assert ask("POST", "/rpc/web_paper_upload", b" " * 20000, headers)[0] == 413
+
+paper = call("web_paper_create", p_request=str(uuid.uuid4()), p_fields=FIELDS)["id"]
+largest = b"%PDF-" + os.urandom(20 * 1024 * 1024 - 5)
+for slot, content in (("pdf", largest), ("page", webp())):
+    sha256 = hashlib.sha256(content).hexdigest()
+    begun = call("web_paper_upload", p_paper=paper, p_slot=slot, p_name=f"{slot} 1", p_sha256=sha256, p_bytes=len(content))
+    for number in range(1, begun["parts"] + 1):
+        began = time.monotonic()
+        last = call("web_paper_upload_part", p_paper=paper, p_slot=slot, p_sha256=sha256, p_part=number,
+                    p_content=base64.b64encode(content[PART * (number - 1):PART * number]).decode())
+    assert last["result"] == "saved", last
+    print(f"{slot}: {begun['parts']} parts, the last one in {time.monotonic() - began:.1f} s")
+assert call("web_paper_set_state", p_paper=paper, p_state="public")["result"] == "updated"
+subprocess.run(["systemctl", "start", "ssc-db-files.service"], check=True)
+assert opened(largest) and opened(webp())
+
+folder = Path("/root/papers")
+folder.mkdir(mode=0o700)
+for name, content in (("a.pdf", pdf("by command")), ("a.webp", webp("by command")), ("paper.json", json.dumps(FIELDS).encode())):
+    (folder / name).write_bytes(content)
+    (folder / name).chmod(0o600)
+
+
+def command(*arguments):
+    done = subprocess.run(["bash", "/opt/ssc-db/deploy/papers.sh", *arguments], cwd=folder, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return set(re.findall(r": (\w+)$", done.stdout, re.M))
+
+
+add = ("add", "first", "--owner", "U0MEM01", "--fields", "paper.json", "--pdf", "a.pdf", "--page", "a.webp", "--state", "public")
+picture = ("picture", "program-study", "a.webp", "--alt-ko", "글", "--alt-en", "text")
+for given in (add, picture):
+    planned = command(*given, "--plan")
+    assert command(*given) == planned, planned
+    assert command(*given) == {"unchanged"}
+assert opened(pdf("by command")) and opened(webp("by command"))
+PY
 
 # Deactivating U0MEM01 via members.sh set must delete their active session and clear account cleanly with --account none.
 in_box env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" set U0MEM01 --active no --account none >/dev/null \

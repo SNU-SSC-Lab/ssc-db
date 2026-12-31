@@ -1,4 +1,4 @@
--- Who changed what: reading member_events and record_events (SPEC-0001, SPEC-0004).
+-- Who changed what: reading member_events, record_events and paper_events (SPEC-0001, SPEC-0004, SPEC-0007).
 --
 -- The detail of a member's event has old_role since this file is there. In an older one it is missing, and a role may be
 -- 'operator', from when there were two tiers.
@@ -12,7 +12,8 @@ as $$
   select * from ssc.members where p_actor in ('web:' || id, 'ax:' || slack_user_id)
 $$;
 
--- The last p_limit changes of members and of the copies of the records, the newest first, for an owner or above.
+-- The last p_limit changes of members, of the copies of the records and of the papers, the newest first, for an owner or
+-- above.
 create or replace function ssc.op_history(p_token_hash bytea, p_limit int default 100)
 returns jsonb
 language plpgsql stable security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
@@ -34,7 +35,12 @@ begin
                'id', e.id, 'at', e.at, 'actor_name', m.display_name, 'action', e.action, 'target', e.target,
                'detail', e.detail)
         from ssc.record_events e join ssc.members m on m.id = e.member_id
-       order by e.id desc limit p_limit))));
+       order by e.id desc limit p_limit)),
+    'papers', to_jsonb(array(
+      select jsonb_build_object(
+               'id', e.id, 'at', e.at, 'actor', e.actor, 'actor_name', (ssc._event_actor(e.actor)).display_name,
+               'action', e.action, 'paper_id', e.paper_id, 'detail', e.detail)
+        from ssc.paper_events e order by e.id desc limit p_limit))));
 end $$;
 
 -- The events after p_after that touch the rights of an owner or above, for the notices that AX sends: such a member
