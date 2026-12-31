@@ -4,6 +4,7 @@ from itertools import product
 import psycopg
 from psycopg.types.json import Jsonb
 
+from ssc_db.rest import rpc
 from stack import TcadTest, digest, race
 
 TIERS = ("member", "owner", "admin", "superadmin")
@@ -57,12 +58,32 @@ class TiersTest(MembersTest):
     def test_anything_else_changes_only_from_a_tier_above(self):
         below = {"member": (), "owner": ("member",), "admin": ("member", "owner"), "superadmin": TIERS}
         for asker, target in product(TIERS, repeat=2):
-            for ask, change in ((self.update, {"division": "Analog"}), (self.update, {"linux_account": None}),
-                                (self.update, {"active": False}), (self.set_active, {"active": False}),
-                                (self.register, {"p_display_name": "New name"})):
-                with self.subTest(asker=asker, target=target, ask=ask.__name__, change=change):
+            for change in ({"division": "Analog"}, {"linux_account": None}, {"active": False}):
+                with self.subTest(asker=asker, target=target, change=change):
                     self.tiers(asker, target)
-                    self.check(target in below[asker], ask, 1, 2, **change)
+                    self.check(target in below[asker], self.update, 1, 2, **change)
+
+    def test_the_bot_changes_plain_members_only_whoever_it_names(self):
+        for asker, target in product(TIERS, repeat=2):
+            self.tiers(asker, target)
+            for ask, change in ((self.register, {"p_display_name": "New name"}), (self.register, {"p_email": "new@example.com"}),
+                                (self.set_active, {"active": False})):
+                with self.subTest(asker=asker, target=target, ask=ask.__name__, change=change):
+                    before = self.member_row(2, "to_jsonb(members)")
+                    allowed = target == "member" and asker != "member"
+                    self.check(allowed, ask, 1, 2, **change)
+                    self.assertEqual(self.member_row(2, "to_jsonb(members)") == before, not allowed)
+
+    def test_the_login_of_the_bot_does_not_open_the_account_of_a_superadmin(self):
+        """Somebody has the login of the bot and nothing else, except a Google account of their own."""
+        self.tiers()
+        (victim,) = [row["slack_user_id"] for row in self.call("ax_members") if row["role"] == "superadmin"]
+        status, _ = rpc(self.stack, "ax_register_member", self.tokens["ssc_ax"], {
+            "p_slack_user_id": victim, "p_email": "thief@example.com", "p_display_name": "Member 9", "p_actor": victim})
+        login = self.call("web_login", p_email="thief@example.com", p_google_sub="thief", p_token_hash=digest("thief"),
+                          p_ttl="1 day")
+        opened = [row["role"] for row in self.call("web_session", p_token_hash=digest("thief"))]
+        self.assertEqual((status, login, opened), (403, "not_registered", []))
 
     def test_nobody_raises_themselves(self):
         for role, wanted in product(TIERS[:3], TIERS):
@@ -126,7 +147,6 @@ class ChangesTest(MembersTest):
         self.member(4, role="superadmin", active=False)
         self.assertEqual(self.update(1, 1, role="admin"), "last_operator")
         self.assertEqual(self.update(1, 1, active=False), "last_operator")
-        self.assertEqual(self.set_active(1, 1, False), "last_operator")
         self.assertEqual(self.member_row(1, "role::text, active"), ("superadmin", True))
         self.assertEqual(self.update(1, 4, active=True), "updated")
         self.assertEqual(self.update(1, 1, active=False), "updated")
@@ -170,10 +190,13 @@ class ChangesTest(MembersTest):
 
     def test_who_comes_back_has_the_same_tier_and_account(self):
         self.member(4, role="owner")
-        self.assertEqual(self.set_active(1, 4, False), "updated")
-        self.assertEqual(self.one("select count(*) from ssc.sessions where member_id = 4"), 0)
-        self.assertEqual(self.register(1, 4), "reactivated")
-        self.assertEqual(self.member_row(4, "role::text, linux_account, active"), ("owner", "ssc04", True))
+        for member, leave, come_back in ((2, lambda: self.set_active(1, 2, False), lambda: self.register(1, 2)),
+                                         (4, lambda: self.update(1, 4, active=False), lambda: self.update(1, 4, active=True))):
+            before = self.member_row(member, "role::text, linux_account, active")
+            self.assertEqual(leave(), "updated")
+            self.assertEqual(self.one("select count(*) from ssc.sessions where member_id = %s", member), 0)
+            self.assertIn(come_back(), ("reactivated", "updated"))
+            self.assertEqual(self.member_row(member, "role::text, linux_account, active"), before)
 
     def test_a_new_email_forgets_the_google_account_and_its_sessions(self):
         self.owner.execute("update ssc.members set google_sub = 'sub-' || id")
@@ -195,14 +218,16 @@ class ChangesTest(MembersTest):
 
     def test_an_event_says_who_changed_what(self):
         self.register(1, 4)
-        self.update(1, 4, role="admin", linux_account="ssc04")
+        self.update(1, 4, linux_account="ssc04")
         self.set_active(1, 4, False)
         self.register(1, 4, p_email="new@example.com")
+        self.update(1, 4, role="admin")
         events = self.owner.execute("select actor, action, detail from ssc.member_events order by id").fetchall()
         self.assertEqual(events, [
             (actor, action, {"fields": fields, "role": role, "linux_account": account, "active": active})
             for actor, action, fields, role, account, active in (
                 ("ax:U0M01", "registered", [], "member", None, True),
-                ("web:1", "updated", ["role", "linux_account"], "admin", "ssc04", True),
-                ("ax:U0M01", "deactivated", ["active"], "admin", "ssc04", False),
-                ("ax:U0M01", "activated", ["email", "active"], "admin", "ssc04", True))])
+                ("web:1", "updated", ["linux_account"], "member", "ssc04", True),
+                ("ax:U0M01", "deactivated", ["active"], "member", "ssc04", False),
+                ("ax:U0M01", "activated", ["email", "active"], "member", "ssc04", True),
+                ("web:1", "updated", ["role"], "admin", "ssc04", True))])

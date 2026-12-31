@@ -8,3 +8,6 @@ drop function if exists ssc.ax_machines(text, timestamptz, timestamptz),
                         ssc.ax_cancel(text, uuid),
                         ssc.ax_take_over(text, uuid, uuid, timestamptz, jsonb),
                         ssc.ax_my_reservations(text);
+
+-- It has one more argument now.
+drop function if exists ssc._change_members(bigint, text, jsonb);

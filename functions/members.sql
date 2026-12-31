@@ -121,6 +121,9 @@ end $$;
 
 -- ---------------------------------------------------------------- AX: Slack join / leave buttons, cache
 
+-- p_actor is only what the bot says, so whoever has its login can name a superadmin. In these two nobody counts for more
+-- than an owner. So they change plain members, and an owner or above is changed on the site or with deploy/members.sh.
+
 -- p_actor pressed [등록] on a Slack join notice. Result: 'created' | 'updated' | 'reactivated' | 'unchanged' |
 -- 'email_taken'. An existing member keeps their role and server account; email and name follow Slack.
 create or replace function ssc.ax_register_member(p_slack_user_id text, p_email text, p_display_name text,
@@ -133,12 +136,12 @@ declare
   v_change record;
 begin
   select * into v_change from ssc._change_members(me.id, 'ax:' || p_actor, jsonb_build_array(jsonb_build_object(
-    'slack_user_id', p_slack_user_id, 'email', p_email, 'display_name', p_display_name, 'active', true)));
+    'slack_user_id', p_slack_user_id, 'email', p_email, 'display_name', p_display_name, 'active', true)), 'owner');
   return case when 'active' = any(v_change.fields) then 'reactivated' else v_change.result end;
 end $$;
 
 -- p_actor pressed [비활성] after Slack deactivated someone (or made them a guest).
--- Result: 'updated' | 'unchanged' | 'not_found' | 'last_operator'.
+-- Result: 'updated' | 'unchanged' | 'not_found'.
 create or replace function ssc.ax_set_active(p_slack_user_id text, p_active boolean, p_actor text)
 returns text
 language plpgsql volatile security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
@@ -149,7 +152,7 @@ begin
     return 'not_found';
   end if;
   return (select result from ssc._change_members(me.id, 'ax:' || p_actor, jsonb_build_array(jsonb_build_object(
-    'slack_user_id', p_slack_user_id, 'active', p_active))));
+    'slack_user_id', p_slack_user_id, 'active', p_active)), 'owner'));
 end $$;
 
 -- What AX caches for A14/A15/`/server`: no emails, no Google IDs.

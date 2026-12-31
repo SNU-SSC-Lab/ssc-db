@@ -97,10 +97,12 @@ end $$;
 
 -- Makes all of the changes, or none if one is refused. Answers one row for each, in their order.
 -- p_by is the member who asks, or null for deploy/members.sh: it runs as root and may do what a superadmin may.
+-- p_at_most is the highest tier that counts of p_by: what cannot prove who asks gives less than the member has.
 -- p_actor is how the events name who asked.
 -- Results: 'created' | 'updated' with the columns in fields | 'unchanged', refused 'email_taken' | 'account_taken' |
 -- 'last_operator'. A change that the tiers do not allow is an error.
-create or replace function ssc._change_members(p_by bigint, p_actor text, p_changes jsonb)
+create or replace function ssc._change_members(p_by bigint, p_actor text, p_changes jsonb,
+                                               p_at_most ssc.member_role default 'superadmin')
 returns table (member ssc.members, result text, fields text[])
 language plpgsql volatile set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$
@@ -114,7 +116,8 @@ begin
   end if;
   perform ssc._lock_machines();
   if p_by is not null then
-    select role into v_tier from ssc.members where id = p_by and active;       -- as it is now that nobody changes it
+    -- As it is now that nobody changes it. Null, and so no right at all, if there is no such row.
+    select least(role, p_at_most) into v_tier from ssc.members where id = p_by and active;
   end if;
   set constraints ssc.members_email_key, ssc.members_linux_account_key deferred;
   for c in select *, bool_or(j.result not in ('created', 'updated', 'unchanged')) over () as one_is_refused
