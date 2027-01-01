@@ -3,7 +3,8 @@
 # hostssl /32 pg_hba.conf, and net.ipv4.ip_nonlocal_bind = 1 so PostgreSQL boots cleanly even if
 # a secondary/VPN interface comes up late. Pass every active caller's flags on each run;
 # pg_hba.conf and ssc-pg-access.conf are rendered declaratively. Idempotent when re-run with
-# the same flags (keeps passwords and PostgreSQL PID unless listen/ssl changed).
+# the same flags (keeps passwords and PostgreSQL PID unless listen changed). A run that was cut off is made up for by the
+# next one with the same flags.
 #   sudo bash /opt/ssc-db/deploy/set-pg-access.sh \
 #     --ax-listen-ip <ip> --ax-client-ip <ip> [--rotate-ax-password] [--ax-password-out <file>] \
 #     [--tcad-listen-ip <ip> --tcad-client-ip <ip> [--rotate-tcad-password] [--tcad-password-out <file>]] \
@@ -201,33 +202,29 @@ fi
 [ "$(cat /proc/sys/net/ipv4/ip_nonlocal_bind 2>/dev/null || echo 0)" = 1 ] \
   || { rollback_pg_config; die "failed to enable net.ipv4.ip_nonlocal_bind = 1"; }
 
-pg_need_restart=0
-pg_need_reload=0
-
 install -d -m 0700 -o postgres -g postgres "$PGCONFD"
 if ! grep -Eq "^[[:space:]]*include_dir[[:space:]]*=[[:space:]]*'conf\.d'" "$PGCONF"; then
   printf "\ninclude_dir = 'conf.d'\n" >> "$PGCONF"
-  pg_need_restart=1
 fi
-if ! same_content "$work/ssc-pg-access.conf" "$PGACCESS_CONF"; then
-  install -m 0600 -o postgres -g postgres "$work/ssc-pg-access.conf" "$PGACCESS_CONF"
-  pg_need_restart=1
-fi
-if ! same_content "$work/pg_hba.conf" "$PGHBA"; then
-  install -m 0600 -o postgres -g postgres "$work/pg_hba.conf" "$PGHBA"
-  pg_need_reload=1
-fi
+same_content "$work/ssc-pg-access.conf" "$PGACCESS_CONF" \
+  || install -m 0600 -o postgres -g postgres "$work/ssc-pg-access.conf" "$PGACCESS_CONF"
+same_content "$work/pg_hba.conf" "$PGHBA" || install -m 0600 -o postgres -g postgres "$work/pg_hba.conf" "$PGHBA"
 
-if [ "$pg_need_restart" = 1 ]; then
-  if ! systemctl restart postgresql; then
-    rollback_pg_config
-    die "systemctl restart postgresql failed (reverted config)"
-  fi
-elif [ "$pg_need_reload" = 1 ]; then
-  if ! systemctl reload postgresql; then
-    rollback_pg_config
-    die "systemctl reload postgresql failed (reverted config)"
-  fi
+# PostgreSQL reads the files on every run, also when they are as they should be: a run that was cut off here has left
+# files that the server never saw. That ends no connection. The server itself says what has to wait for a restart.
+ask() { as_postgres psql -X -q -At -d ssc -c "$1" </dev/null; }
+read_before=$(ask "select pg_conf_load_time()")
+systemctl reload postgresql || { rollback_pg_config; die "systemctl reload postgresql failed (reverted config)"; }
+restart="" # until the new configuration is read
+for _ in $(seq 1 50); do
+  restart=$(ask "select exists (select from pg_settings where pending_restart) where pg_conf_load_time() > '$read_before'") || true
+  [ -z "$restart" ] || break
+  sleep 0.2
+done
+[ -n "$restart" ] || { rollback_pg_config; die "postgresql did not take the new configuration (reverted config)"; }
+if [ "$restart" = t ] && ! systemctl restart postgresql; then
+  rollback_pg_config
+  die "systemctl restart postgresql failed (reverted config)"
 fi
 
 ready=0
@@ -265,4 +262,4 @@ for ip in $unique_listen_ips; do
   fi
 done
 
-printf 'configured PostgreSQL TLS 1.3 access (restart=%s reload=%s)\n' "$pg_need_restart" "$pg_need_reload"
+printf 'configured PostgreSQL TLS 1.3 access (restarted=%s)\n' "$restart"

@@ -1549,6 +1549,30 @@ in_box bash "$SRC/deploy/set-pg-access.sh" \
   || fail "idempotent second set-pg-access.sh failed"
 [ "$(in_box systemctl show -p MainPID --value postgresql)" = "$pg_pid_before" ] \
   || fail "second set-pg-access.sh restarted PostgreSQL"
+
+# A run that dies before PostgreSQL has read the new files is made up for by the next one (issue #32).
+control_pc_comes_in() {
+  in_box cat /root/ssc-db-access/control-pc | docker exec -i "$CLIENT" bash -c '
+    read -r PGPASSWORD; export PGPASSWORD
+    psql "host=db-test.example.invalid hostaddr=$1 dbname=ssc user=ssc_control_pc sslmode=verify-full sslrootcert=/tmp/ca.crt" -XAtq -c "select 1"
+  ' _ "$address" >/dev/null 2>&1
+}
+docker exec -i "$BOX" bash -c 'mkdir /tmp/cut && cat > /tmp/cut/systemctl && chmod +x /tmp/cut/systemctl' <<'EOF'
+#!/bin/sh
+case "$*" in "reload postgresql" | "restart postgresql") kill -KILL "$PPID"; exit 1 ;; esac
+exec /usr/bin/systemctl "$@"
+EOF
+cut_path=/tmp/cut:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+without_the_pc=(bash "$SRC/deploy/set-pg-access.sh" --ax-listen-ip "$address" --ax-client-ip "$client_ip"
+  --control-listen-ip "$address" --control-pc-ip 192.0.2.34 --control-laptop-ip 192.0.2.33
+  --tcad-listen-ip "$address" --tcad-client-ip "$client_ip")
+control_pc_comes_in || fail "the login of the PC does not work"
+! in_box env PATH="$cut_path" "${without_the_pc[@]}" >/dev/null 2>&1 || fail "the run was not cut off"
+control_pc_comes_in || fail "PostgreSQL has read the files, so this test shows nothing"
+in_box "${without_the_pc[@]}" >/dev/null || fail "set-pg-access.sh failed after a run that was cut off"
+! control_pc_comes_in || fail "a run after one that was cut off left the old rules in force"
+[ "$(in_box systemctl show -p MainPID --value postgresql)" = "$pg_pid_before" ] || fail "new rules restarted PostgreSQL"
+
 # The bot's login gets its time limit when it is made, and install.sh gives it to one from before.
 ax_limit() {
   docker exec -e PGPASSWORD="$ax_pw" "$CLIENT" psql -X -q -At \
@@ -1910,12 +1934,15 @@ late_ip="${address%.*}.250"
 [ "$late_ip" != "$address" ] && [ "$late_ip" != "$client_ip" ] || late_ip="${address%.*}.249"
 
 in_box ip addr add "${late_ip}/${box_prefix}" dev "$box_iface"
-in_box bash "$SRC/deploy/set-pg-access.sh" \
-  --ax-listen-ip "$address" --ax-client-ip "$client_ip" \
-  --control-listen-ip "$address" --control-pc-ip 192.0.2.33 \
-  --control-listen-ip "$late_ip" --control-laptop-ip "$client_ip" \
-  --tcad-listen-ip "$late_ip" --tcad-client-ip "$client_ip" >/dev/null \
-  || fail "set-pg-access.sh with secondary listen IP failed"
+with_late_ip=(bash "$SRC/deploy/set-pg-access.sh"
+  --ax-listen-ip "$address" --ax-client-ip "$client_ip"
+  --control-listen-ip "$address" --control-pc-ip 192.0.2.33
+  --control-listen-ip "$late_ip" --control-laptop-ip "$client_ip"
+  --tcad-listen-ip "$late_ip" --tcad-client-ip "$client_ip")
+# Here a run dies again. The new address needs a restart, which the next run has to make up for.
+! in_box env PATH="$cut_path" "${with_late_ip[@]}" >/dev/null 2>&1 || fail "the run was not cut off"
+in_box "${with_late_ip[@]}" >/dev/null || fail "set-pg-access.sh with secondary listen IP failed"
+in_box rm -r /tmp/cut
 in_box cat /root/ssc-db-access/control-laptop | docker exec -i "$CLIENT" bash -c '
   read -r PGPASSWORD; export PGPASSWORD
   psql "host=db-test.example.invalid hostaddr=$1 dbname=ssc user=ssc_control_laptop sslmode=verify-full sslrootcert=/tmp/ca.crt" \

@@ -102,7 +102,7 @@ sudo bash /opt/ssc-db/deploy/members.sh set U0MEM01 --account ssc02 --role membe
 - 처음 넣는 명단에는 `superadmin`이 한 명 이상 있어야 한다. 단계가 둘이던 DB를 올리면 `operator`는 `owner`가 되고 superadmin이 없다. 그때는 `members.sh set <Slack_ID> --role superadmin`을 먼저 한다.
 - `members.sh`는 사이트와 Slack의 단추가 부르는 것과 같은 함수를 부른다. 규칙은 [SPEC-0001](../SPEC/0001-club-record-db.md)에 있다. `member_events`에는 `cli:<실행한 Linux 계정>`으로 남는다.
 - `set-pg-access.sh`는 `conf.d/ssc-pg-access.conf` (`ssl = on`, `ssl_min_protocol_version = 'TLSv1.3'`, `password_encryption = 'scram-sha-256'`), 역할별 `/32` `hostssl`만 허용하고 나머지 TCP를 전부 `reject`하는 `pg_hba.conf`, `/etc/sysctl.d/60-ssc-db-nonlocal-bind.conf` (`net.ipv4.ip_nonlocal_bind = 1`)을 선언적으로 관리한다. 부팅 시 사설망 주소가 아직 없어도 PostgreSQL이 정상 기동하고, 주소가 붙는 순간 재시작 없이 원격 TLS 연결을 받는다.
-- 같은 플래그로 다시 실행하면 비밀번호를 바꾸지 않고 PostgreSQL도 재시작하지 않는다. 재시작·리로드·TLS 1.3 핸드셰이크에 실패하면 이전 설정으로 자동 되돌린다.
+- 같은 플래그로 다시 실행하면 비밀번호를 바꾸지 않고 PostgreSQL도 재시작하지 않는다. 설정은 언제나 다시 읽게 하므로, 중간에 끊긴 실행은 같은 명령을 다시 돌리면 끝난다. 듣는 주소가 바뀌었을 때만 재시작한다. 재시작·리로드·TLS 1.3 핸드셰이크에 실패하면 이전 설정으로 자동 되돌린다.
 - `ssc_ax_app`과 `ssc_tcad_app`은 각각 `ssc_ax`와 `ssc_tcad`의 `LOGIN INHERIT` 멤버이며 직접 표·함수 권한을 가지지 않는다. `deploy/backup_lib.py`의 권한 불변식과 `tests/test_contract.py`가 `ssc_db/contract.py`로 이를 유지한다.
 
 ## 새 기수를 넣는다
