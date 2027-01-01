@@ -270,10 +270,6 @@ as_postgres "$PYTHON" "$ROOT/deploy/backup_lib.py" verify-privileges \
 # never be served with old sessions even if interrupted right after the rename.
 pg_sql "$STAGE_DB" "truncate table ssc.sessions"
 
-# The bot has read further than the dump, and the machines have reported since.
-as_postgres psql -X -q -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -d "$STAGE_DB" \
-  -f "$ROOT/deploy/after-restoration.sql" </dev/null >/dev/null
-
 # What owners withdrew since the last run of files.py is in the live database only, and the swap would forget it. Unused
 # files stay, because the dump may use them.
 write_down_withdrawals() {
@@ -284,6 +280,12 @@ write_down_withdrawals() {
   [ "$LIVE_IS_BROKEN" = 1 ] || die "files.py failed (rc=$files_rc), so what owners withdrew since its last run may be forgotten; repair it, or pass --live-is-broken if the live database is beyond repair"
   printf 'restore: WARNING: files.py failed (rc=%s). Files that owners withdrew since its last run may come back; withdraw them again on the site.\n' \
     "$files_rc" >&2
+}
+# The bot has read further than the dump, and the machines have reported since. Last of all before the swap: what comes
+# before it may wait for minutes, and machines that are silent for so long are a fault.
+go_on_from_now() {
+  as_postgres psql -X -q -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -d "$STAGE_DB" \
+    -f "$ROOT/deploy/after-restoration.sql" </dev/null >/dev/null
 }
 target_exists=$(pg_query "select 1 from pg_database where datname = '${DATABASE}'")
 # Once while the site still answers: files.py may have to wait for a run that takes minutes.
@@ -301,6 +303,7 @@ target_exists=$(pg_query "select 1 from pg_database where datname = '${DATABASE}
 if [ "$target_exists" = 1 ]; then
   [ "$REPLACE" = 1 ] || die "database ${DATABASE} appeared during restore; re-run with --replace"
   [ "$LIVE_SERVICE" = 0 ] || write_down_withdrawals # again: PostgREST has stopped, so nobody withdraws more
+  go_on_from_now
   pg_sql postgres "alter database \"${DATABASE}\" with allow_connections false"
   pg_sql postgres "select pg_terminate_backend(pid, 5000) from pg_stat_activity where datname = '${DATABASE}' and pid <> pg_backend_pid()"
   as_postgres psql -X -q -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -d postgres <<SQL
@@ -313,6 +316,7 @@ SQL
   pg_sql postgres "alter database \"${OLD_DB}\" with allow_connections true"
   printf 'restore: swapped %s -> %s and %s -> %s\n' "$DATABASE" "$OLD_DB" "$STAGE_DB" "$DATABASE"
 else
+  go_on_from_now
   pg_sql postgres "alter database \"${STAGE_DB}\" rename to \"${DATABASE}\""
   swap_done=1
   printf 'restore: installed %s as %s\n' "$STAGE_DB" "$DATABASE"
