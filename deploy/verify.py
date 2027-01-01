@@ -3,6 +3,8 @@ It only reads, and exits 0 when every check holds.
 
 Run as root on the DB machine:
     /opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy/verify.py
+ssc-db-verify.timer runs it every morning, and the control module reports when that fails. It asks from inside the
+machine and with the keys of the machine, so it does not see the way in from outside or a wrong key on the site.
 """
 import argparse
 import os
@@ -73,11 +75,18 @@ def _raw_get(url: str, method: str = "GET") -> tuple[int, bytes]:
         return err.code, err.read()
 
 
+def health() -> tuple[int, int]:
+    """The status and the length of the answer of nginx to /healthz. Anybody outside may ask that, and all share one
+    limit: whoever is told 429 has an answer too. ADMIN says by itself whether PostgREST is ready."""
+    status, body = _raw_get(f"{NGINX}/healthz")
+    return (200, 0) if status == 429 else (status, len(body))
+
+
 def wait_until_ready() -> None:
     deadline = time.monotonic() + READY_WITHIN_SECONDS
     while True:
         try:
-            if _raw_get(f"{ADMIN}/ready")[0] == 200 and _raw_get(f"{NGINX}/healthz")[0] == 200:
+            if _raw_get(f"{ADMIN}/ready")[0] == 200 and health()[0] == 200:
                 return
         except OSError:
             pass
@@ -131,8 +140,7 @@ def checks(rest: Rest, front: Rest, *, kid: str | None, site_key: str):
     yield "ssc_web can ask about a session", rpc(rest, "web_session", web, unknown_session), (200, [])
 
     # nginx reverse proxy (127.0.0.1:8080) boundary checks.
-    health_status, health_body = _raw_get(f"{NGINX}/healthz")
-    yield "nginx /healthz returns 200 with empty body", (health_status, len(health_body)), (200, 0)
+    yield "nginx /healthz answers, and with an empty body", health(), (200, 0)
     yield "nginx hides root /", get(front, "/", web, headers=site_headers)[0], 404
     yield "nginx hides table /members", get(front, "/members", web, headers=site_headers)[0], 404
     yield "nginx hides /rpc/ax_members", rpc(front, "ax_members", web, {}, headers=site_headers)[0], 404
@@ -208,6 +216,12 @@ def updates_install_themselves() -> bool:
     )
 
 
+def time_limits_hold() -> bool:
+    return subprocess.run(
+        ["runuser", "-u", "postgres", "--", sys.executable, DEPLOY_DIR / "entrance_lib.py", "time-limits", "--check"],
+        cwd=DEPLOY_DIR, check=False).returncode == 0
+
+
 def failed_services() -> list[str]:
     """Those whose last run failed. The backup also fails when a file is missing or damaged."""
     services = ("ssc-db-files.service", "ssc-db-backup.service")
@@ -228,6 +242,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="warn instead of failing when the last backup is old or failed (used by deploy/install.sh)",
     )
+    backup_mode.add_argument(
+        "--daily",
+        action="store_true",
+        help="as ssc-db-verify.timer runs it: warn instead of failing when the last run of another service failed, "
+             "because the control module reports that by itself",
+    )
     args = parser.parse_args(argv)
 
     kid, secret_bytes = load_signing_key()
@@ -247,15 +267,22 @@ def main(argv: list[str] | None = None) -> int:
     else:
         failed += 1
         print("FAIL  security updates do not install themselves; run deploy/install.sh")
-    if timer_is_on("ssc-db-files.timer"):
-        print("ok    the files of the records move by themselves")
+    for timer, what in (("ssc-db-files.timer", "the files of the records move by themselves"),
+                        ("ssc-db-verify.timer", "this check runs every morning")):
+        if timer_is_on(timer):
+            print(f"ok    {what}")
+        else:
+            failed += 1
+            print(f"FAIL  {timer} is off; run deploy/install.sh")
+    if time_limits_hold():
+        print("ok    a caller that hangs loses its locks")
     else:
         failed += 1
-        print("FAIL  ssc-db-files.timer is off; run deploy/install.sh")
+        print("FAIL  a time limit is missing; run deploy/install.sh")
+    only_warn = args.warn_stale_backup or args.daily
     for service in failed_services():
-        failed += not args.warn_stale_backup
-        print(f"{'WARN' if args.warn_stale_backup else 'FAIL'}  the last run of {service} failed; "
-              f"see journalctl -u {service}")
+        failed += not only_warn
+        print(f"{'WARN' if only_warn else 'FAIL'}  the last run of {service} failed; see journalctl -u {service}")
     fresh, msg = backup_lib.check_backup_freshness(
         BACKUP_LOCAL_DIR,
         max_age_hours=BACKUP_MAX_AGE_HOURS,

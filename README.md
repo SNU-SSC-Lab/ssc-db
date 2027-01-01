@@ -47,25 +47,25 @@ DB에 적용할 때는 소유자 연결을 `DATABASE_URL`로 준다. 값을 화�
 
 ```bash
 uv run --frozen python -m ssc_db.migrate --plan   # 적용할 파일만 본다. DB를 바꾸지 않는다
-uv run --frozen python -m ssc_db.migrate          # 새 migration은 파일마다, functions/는 모두 한 트랜잭션으로 적용한다
+uv run --frozen python -m ssc_db.migrate          # 새 migration과 functions/를 한 트랜잭션으로 적용한다. 하나라도 실패하면 아무것도 바뀌지 않는다
 ```
 
 ## DB 기계에 설치
 
-`deploy/install.sh`가 PostgreSQL 16과 PostgREST를 설치하고 실행기를 돌린다. 순서와 설치 뒤의 상태는 [deploy/README.md](deploy/README.md)에 있다.
+동아리의 DB 기계에는 `ssc-infra`의 `machines/db-vm/deploy.sh`로 설치한다. 이 저장소의 `deploy/push.sh`는 시험 기계에만 쓴다. 두 가지 모두 `deploy/install.sh`를 돌린다. 이것이 PostgreSQL 16, PostgREST, nginx를 설치하고 실행기를 돌린다. 순서와 설치 뒤의 상태는 [deploy/README.md](deploy/README.md)에 있다.
 
 ## migration 규칙
 
 - 새 migration은 다음 번호의 새 파일이다. 이름은 `migrations/NNNN_이름.sql`이고 번호는 빈틈 없이 이어진다. 함수는 넣지 않는다.
 - 적용한 파일은 고치지 않는다. `migrations.lock`이 파일마다 sha256을 적고 테스트가 비교한다.
-- 파일 안에 `begin`, `commit`, `rollback`을 쓰지 않는다. 실행기가 파일마다 트랜잭션을 열고 닫는다. 최상위에 있으면 실행기가 적용 전에 멈춘다.
+- 파일 안에 `begin`, `commit`, `rollback`을 쓰지 않는다. 실행기가 실행 전체를 한 트랜잭션으로 묶는다. 최상위에 있으면 실행기가 적용 전에 멈춘다.
 - 파일을 더하면 잠금 파일에 한 줄을 더한다.
 
 ```bash
 (cd migrations && sha256sum NNNN_이름.sql | sed 's/ \*/  /') >> migrations.lock
 ```
 
-- `0001_members.sql`은 사이트 저장소(`ssc_website`)에서 그대로 가져온 파일이다. 사이트 저장소의 사본은 동결이고, 사이트가 이 DB로 옮겨 올 때 지운다. 이 파일에는 함수도 들어 있다. 지금 쓰는 것은 `functions/members.sql`이다.
+- `0001_members.sql`은 사이트 저장소(`ssc-website`)에서 그대로 가져온 파일이다. 사이트 저장소의 사본은 지웠다. 이 파일에는 함수도 들어 있다. 지금 쓰는 것은 `functions/members.sql`이다.
 
 ## 함수 규칙
 

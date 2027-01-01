@@ -10,6 +10,7 @@ import email.message
 import grp
 import hashlib
 import http.client
+import json
 import os
 import pwd
 import secrets
@@ -117,7 +118,7 @@ def look_like(path: Path, wanted: str) -> None:
 
 # ---------------------------------------------------------------- a browser
 
-def ask(path: str, method: str = "GET", *, conn: http.client.HTTPConnection | None = None, body: str | None = None,
+def ask(path: str, method: str = "GET", *, conn: http.client.HTTPConnection | None = None, body: bytes | None = None,
         **headers: str) -> tuple[int, http.client.HTTPMessage, bytes]:
     conn = conn or http.client.HTTPConnection("127.0.0.1", 8080, timeout=10)
     conn.request(method, path, body=body, headers={name.replace("_", "-"): value for name, value in headers.items()})
@@ -243,13 +244,30 @@ def check_what_a_browser_does() -> None:                                        
     check("the original", status(address(PHOTO, name="party.jpg", media_type="image/jpeg")), 403)
 
 
+def ask_as_the_site(function: str, **arguments) -> tuple[int, http.client.HTTPMessage, bytes]:
+    kid, secret = jwt_lib.primary_signing_key(jwt_lib.parse_jwks_text(verify.JWKS_FILE.read_text()))
+    return ask(f"/rpc/{function}", "POST", body=json.dumps(arguments, ensure_ascii=False).encode(),
+               Content_Type="application/json", Authorization=f"Bearer {token('ssc_web', secret, kid=kid)}",
+               X_SSC_Site_Key=verify.load_site_key())
+
+
+def check_a_long_line() -> None:
+    step("an owner takes a line of 80,000 letters out of a record, and no file has it on the way")
+    line = "가" * 80_000
+    call("select ssc.ax_save_record('sessions', %s)", Jsonb(record("long", body=f"one\n{line}\ntwo")))
+    given = {"p_token_hash": "\\x" + SESSION.hex(), "p_record": call("select id from ssc.records where source_id = 'long'"),
+             "p_sha256": None, "p_reason": "asked for"}
+    code, _, answer = ask_as_the_site("op_withdraw", p_line=line, **given)
+    check("the answer", (code, json.loads(answer) if code == 200 else answer), (200, {"result": "withdrawn"}))
+    check("what is left", call("select body from ssc.records where source_id = 'long'"), "one\ntwo")
+    check("a file of nginx", "buffered to a temporary file" in Path("/var/log/nginx/error.log").read_text(), False)
+    check("more than 256 KB", ask_as_the_site("op_withdraw", p_line="가" * 90_000, **given)[0], 413)
+    check("more than 16 KB elsewhere", status("/healthz", body=b"x" * 17_000), 413)
+
+
 def check_the_limits() -> None:                                                             # 43
     step("neither wrong nor right addresses use up the limit of the functions")
-    kid, secret = jwt_lib.primary_signing_key(jwt_lib.parse_jwks_text(verify.JWKS_FILE.read_text()))
-    headers = {"Content_Type": "application/json", "Authorization": f"Bearer {token('ssc_web', secret, kid=kid)}",
-               "X_SSC_Site_Key": verify.load_site_key()}
-    body = '{"p_token_hash": "\\\\x' + "00" * 32 + '"}'
-    ask_function = partial(status, "/rpc/web_session", "POST", body=body, **headers)
+    ask_function = partial(ask_as_the_site, "web_session", p_token_hash="\\x" + "00" * 32)
     with ThreadPoolExecutor(28) as browser:
         photos = list(browser.map(lambda _: status(address(VIEW, media_type="image/webp")), range(112)))
     check("four pages with 28 photos at once", set(photos), {200})
@@ -268,7 +286,7 @@ def check_the_limits() -> None:                                                 
             thread.start()
         functions = []
         for _ in range(40):
-            functions.append(ask_function())
+            functions.append(ask_function()[0])
             time.sleep(0.06)
         stop.set()
         for thread in threads:
@@ -464,6 +482,7 @@ def main() -> None:
         check_the_addresses()
         check_a_lost_key()
         check_what_a_browser_does()
+        check_a_long_line()
         check_the_limits()
         check_the_backup(key, certificate, plain)
         dump = check_a_backup_with_a_damaged_file()

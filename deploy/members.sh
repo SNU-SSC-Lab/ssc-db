@@ -4,7 +4,8 @@
 #
 #   sudo bash /opt/ssc-db/deploy/members.sh list [--full]
 #   sudo bash /opt/ssc-db/deploy/members.sh import [--plan] < roster.tsv
-#   sudo bash /opt/ssc-db/deploy/members.sh set <Slack_ID> [--account sscNN|none] [--role member|owner|admin|superadmin] [--active yes|no]
+#   sudo bash /opt/ssc-db/deploy/members.sh set <Slack_ID> [--account sscNN|none] [--role member|owner|admin|superadmin] [--active yes|no] \
+#     [--unlink-google]
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PYTHON="$ROOT/.venv/bin/python"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Restore a PostgreSQL custom-format dump into a staging database, verify migrations, counts, and
-# security invariants, truncate ssc.sessions on staging, then atomically swap it into place while
-# preserving the previous database as ssc_old_<ts>.
+# security invariants, truncate ssc.sessions and run after-restoration.sql on staging, then atomically swap it into
+# place while preserving the previous database as ssc_old_<ts>.
 # Run deploy/install.sh first on a fresh machine (this script does not define database roles).
 #   sudo bash /opt/ssc-db/deploy/restore.sh /var/backups/ssc-db/local/ssc-db-YYYYMMDDTHHMMSSZ.dump --replace
 # Before the swap files.py writes down what owners withdrew from the live database. --live-is-broken goes on without it.
@@ -269,6 +269,10 @@ as_postgres "$PYTHON" "$ROOT/deploy/backup_lib.py" verify-privileges \
 # Invalidate pre-restore sessions (up to 30d TTL) on staging BEFORE the swap so restored ssc can
 # never be served with old sessions even if interrupted right after the rename.
 pg_sql "$STAGE_DB" "truncate table ssc.sessions"
+
+# The bot has read further than the dump, and the machines have reported since.
+as_postgres psql -X -q -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -d "$STAGE_DB" \
+  -f "$ROOT/deploy/after-restoration.sql" </dev/null >/dev/null
 
 # What owners withdrew since the last run of files.py is in the live database only, and the swap would forget it. Unused
 # files stay, because the dump may use them.

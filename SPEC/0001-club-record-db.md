@@ -14,7 +14,7 @@
 
 - 전제: PostgreSQL 16. HTTP 전송은 PostgREST 16.8.
 - 미결정: DB 인터페이스의 형태(ADR-0001)는 승인 전이다.
-- 미결정: 사이트가 DB에 닿는 길, 사이트를 옮기는 시점.
+- 사이트는 이 DB로 운영한다. 요청은 Tailscale Funnel, nginx(`deploy/nginx-ssc-db.conf`), PostgREST를 차례로 지난다.
 
 ## API·데이터·권한 계약
 
@@ -22,7 +22,7 @@
 - 함수와 실행 권한은 `functions/`에 있다. 실행기가 migration 뒤에 한 트랜잭션에서 매번 다시 넣는다.
 - 어떤 역할도 표 권한을 받지 않는다. 부원 자료가 든 표 세 개(`members`, `sessions`, `member_events`)에 RLS가 켜져 있고 정책은 없다. 실행기의 기록 표 `schema_migrations`에는 RLS가 없고, 권한을 주지 않는 것으로 막는다. 읽기와 쓰기는 `SECURITY DEFINER` 함수뿐이다.
 - 스키마 `ssc`의 함수는 `PUBLIC`에 실행 권한이 없다. migration을 적용하는 역할이 새로 만드는 함수도 처음에는 `PUBLIC`, `ssc_web`, `ssc_ax`가 부를 수 없다. 부를 역할에는 `functions/`의 파일이 `grant execute`로 권한을 준다. 이 기본값은 그 역할이 이 DB의 어느 스키마에 만드는 함수에나 닿고, 나중에 설치하는 확장의 함수도 같다. 다른 역할이 만드는 함수에는 닿지 않는다.
-- 함수 이름의 접두사가 부르는 쪽을 말한다: `web_`(사이트), `op_`(사이트의 운영자 화면), `ax_`(ax-server), `tcad_`(TCAD 에이전트, [SPEC-0002](0002-machine-reservations.md)).
+- 함수 이름의 접두사가 부르는 쪽을 말한다: `web_`(사이트), `op_`(사이트의 운영자 화면), `ax_`(ax-server), `tcad_`(TCAD 에이전트, [SPEC-0002](0002-machine-reservations.md)), `control_`(컨트롤 모듈의 기계 담당, [SPEC-0006](0006-cockpit.md)).
 - 로그인 역할과 비밀번호는 Git 밖에서 만든다.
 - 세션 토큰은 DB에 SHA-256만 저장한다. 수명은 최대 30일이다.
 
@@ -39,7 +39,7 @@
 | `web_logout` | `ssc_web` | 세션을 지운다 |
 | `op_members` | `ssc_web` | 운영자의 세션이면 부원 목록 |
 | `op_update_member` | `ssc_web` | 운영자의 세션이면 단계, 서버 계정, 활성 여부, 분과, 기수를 바꾼다. 다섯 값을 모두 보내고, 빈 값은 그 칸을 비운다. 마지막 인자 `p_updated_at`은 보내지 않아도 된다. 화면을 만들 때 `op_members`가 준 `updated_at`을 글자 그대로 보내면, 그 뒤에 바뀐 부원은 바꾸지 않고 `changed`라고 답한다. 결과는 `updated`, `unchanged`, `not_found`, `changed`, `account_taken`, `last_operator` |
-| `op_history` | `ssc_web` | 운영자의 세션이면 최근에 바뀐 일. 아래의 [바뀐 일을 읽기](#바뀐-일을-읽기). `deploy/nginx-ssc-db.conf`가 아직 이 이름을 열지 않아서 사이트는 부를 수 없다 |
+| `op_history` | `ssc_web` | 운영자의 세션이면 최근에 바뀐 일. 아래의 [바뀐 일을 읽기](#바뀐-일을-읽기) |
 
 ### 부원의 단계
 
@@ -62,7 +62,7 @@
 - **`ax_register_member`와 `ax_set_active`의 `p_actor`는 단추를 누른 사람의 Slack ID다.** 활성인 운영자가 아니면 `42501`이다. DB는 봇이 적은 ID가 맞는지 모른다. 그래서 **누구의 ID든 `owner`의 권한까지만 쳐 준다.** 봇은 `member`만 바꾼다. `owner` 이상은 사이트나 `deploy/members.sh`로 바꾸고, 그 이메일은 `deploy/members.sh`로만 바뀐다.
 - `deploy/members.sh`는 DB 기계의 root가 돌린다. superadmin이 할 수 있는 일을 모두 할 수 있고, 활성인 superadmin이 남아야 하는 것도 같다. 그래서 빈 DB에 처음 넣는 명단에는 superadmin이 있어야 한다.
 - 이메일과 서버 계정은 한 사람의 것이다. 한 명단 안에서 두 사람이 서로 맞바꾸는 것은 된다. 한 명단에 같은 사람은 한 번만 나온다.
-- 비활성이 되면 세션이 지워진다. 비활성이 되거나 서버 계정을 잃으면 예약도 끝난다. 비활성이 되면 아직 받지 않은 FPGA 보드의 예약도 취소된다. 이메일이 바뀌어도 세션이 지워지고, 다음 로그인에서 Google 계정을 다시 연결한다.
+- 비활성이 되면 세션이 지워진다. 비활성이 되거나 서버 계정을 잃으면 예약도 끝난다. 비활성이 되면 아직 받지 않은 FPGA 보드의 예약도 취소된다. 이메일이 바뀌어도 세션이 지워지고, 다음 로그인에서 Google 계정을 다시 연결한다. 이메일은 그대로인데 Google 계정만 새로 만든 부원에게는 `deploy/members.sh set <Slack_ID> --unlink-google`이 같은 일을 한다. 사이트와 봇은 이 연결을 풀 수 없다.
 - 변경은 한 번에 하나씩 된다. 모두 `machines`의 행을 먼저 잠근다. 바꾸는 사람의 단계는 잠근 뒤에 다시 읽는다.
 - 분과(`division`, 50자까지)와 기수(`generation`, 1부터 99)는 비어 있어도 된다.
 - 바뀔 때마다 `member_events`에 한 줄이 남는다. `action`은 `registered`, `updated`, `activated`, `deactivated`이고 `detail.fields`가 바뀐 열의 이름이다. `detail.old_role`과 `detail.role`은 바뀌기 전과 뒤의 단계다. 새 부원이면 `old_role`이 `null`이고, 2026-12-31보다 오래된 줄에는 `old_role`이 없다. 이메일과 이름의 값은 적지 않는다. 첫 로그인은 `google_linked`로 남는다.
@@ -94,8 +94,8 @@ DB 구조.
 | 묶음 | 담는 것 | 규칙 |
 | --- | --- | --- |
 | **사람** | 부원, 단계, 서버 계정, 분과, 기수, 변경 이력 | 종류마다 쓰기 경로 하나. 변경 이력은 같은 트랜잭션 |
-| **만료 데이터** | 로그인 세션, 예약 임시 점유 | `expires_at`과 정리 작업 |
-| **예약** | 서버, 점검 시간, 예약, 이어받기 | 서버 행 잠금으로 순서를 지킨다 |
+| **만료 데이터** | 로그인 세션 | `expires_at`과 정리 작업 |
+| **예약** | 서버, 예약, 이어받기 | 서버 행 잠금으로 순서를 지킨다 |
 | **장비** | FPGA 보드, 사물함, 예약, 일어난 일 | 부원, 보드 순서의 행 잠금으로 순서를 지킨다. 사물함의 값은 표 하나에만 둔다 |
 | **시계열** | 서버 측정값, 요청 기록 | 넣기만 한다. 묶음마다 보관 기간 |
 | **감사** | 변경 기록 | 넣기만 한다. 지우지 않는다 |
@@ -116,7 +116,7 @@ DB 구조.
 
 ## 수락 기준
 
-01~16은 HTTP(PostgREST)로 확인한다. 증거는 `tests/test_contract.py`의 테스트 이름이다. 2026-12-25에 일회용 PostgreSQL 16에서 통과했다. 17~20은 소유자의 SQL 연결로 확인한다. 2026-12-26에 같은 환경에서 통과했다. 15, 16과 21~28은 `tests/test_members.py`와 `tests/test_members_cli.py`에도 있고 2026-12-29에 통과했다. 29부터는 2026-12-31에 통과했다. 운영 DB에서 확인한 것은 아니다.
+01~16은 HTTP(PostgREST)로 확인한다. 증거는 `tests/test_contract.py`의 테스트 이름이다. 2026-12-25에 일회용 PostgreSQL 16에서 통과했다. 17~20은 소유자의 SQL 연결로 확인한다. 2026-12-26에 같은 환경에서 통과했다. 15, 16과 21~28은 `tests/test_members.py`와 `tests/test_members_cli.py`에도 있고 2026-12-29에 통과했다. 29~34는 2026-12-31에, 35는 2027-01-01에 통과했다. 운영 DB에서 확인한 것은 아니다.
 
 | ID | Given / When | Then | 검증 증거 |
 | --- | --- | --- | --- |
@@ -138,7 +138,7 @@ DB 구조.
 | 16 | 하나뿐인 superadmin을 비활성으로 바꾸거나 단계를 낮춘다 | 200, `"last_operator"` | 15의 테스트, `test_the_last_active_superadmin_stays` |
 | 17 | 모든 migration을 적용한 뒤 스키마 `ssc`의 함수를 모두 본다 | `PUBLIC`이 실행할 수 있는 함수가 없다 | `test_public_can_execute_no_function` |
 | 18 | migration을 적용한 역할이 스키마 `ssc`에 함수를 새로 만든다 | `PUBLIC`에도, 슈퍼유저가 아닌 어느 역할에도 실행 권한이 없다. 역할은 19와 같은 방식으로 센다 | `test_a_new_function_starts_with_no_caller` |
-| 19 | 모든 migration을 적용한 뒤 스키마 `ssc`의 함수마다 실행할 수 있는 역할을 모두 본다. 슈퍼유저는 뺀다. 로그인할 수 있는 역할은 직접 받은 권한만 센다. 로그인할 수 없는 역할은 권한을 받은 역할의 멤버이기만 해도 센다. 상속이 꺼져 있어도 `SET ROLE`로 닿기 때문이다 | 접두사가 말하는 역할과 정확히 같다. `web_`과 `op_`는 `ssc_web`, `ax_`는 `ssc_ax`, `tcad_`는 `ssc_tcad`, `_`는 없음. 다른 접두사는 실패다. 다시 줄 수 있게 받은 권한(`WITH GRANT OPTION`)이 없다. 함수의 소유자는 스키마의 소유자다 | `test_each_function_is_executable_by_its_prefix_role_only` |
+| 19 | 모든 migration을 적용한 뒤 스키마 `ssc`의 함수마다 실행할 수 있는 역할을 모두 본다. 슈퍼유저는 뺀다. 로그인할 수 있는 역할은 직접 받은 권한만 센다. 로그인할 수 없는 역할은 권한을 받은 역할의 멤버이기만 해도 센다. 상속이 꺼져 있어도 `SET ROLE`로 닿기 때문이다 | 접두사가 말하는 역할과 정확히 같다. `web_`과 `op_`는 `ssc_web`, `ax_`는 `ssc_ax`, `tcad_`는 `ssc_tcad`, `control_`은 `ssc_control`, `_`는 없음. 다른 접두사는 실패다. 다시 줄 수 있게 받은 권한(`WITH GRANT OPTION`)이 없다. 함수의 소유자는 스키마의 소유자다 | `test_each_function_is_executable_by_its_prefix_role_only` |
 | 20 | 모든 migration을 적용한 뒤 `ssc` 밖의 스키마를 본다. DB를 만든 뒤에 생긴 함수만 보고, 확장이 만든 함수는 뺀다 | 함수가 없다 | `test_no_function_is_outside_the_schema` |
 | 21 | 네 단계가 저마다 네 단계의 사람을 다른 단계로 바꾼다. 자기 자신도 바꿔 본다 | 위 표대로 `updated`이거나 `42501` | `test_a_role_changes_only_below_an_admin_or_by_a_superadmin`, `test_nobody_raises_themselves` |
 | 22 | 네 단계가 저마다 사이트에서 네 단계의 사람의 분과, 계정, 활성 여부를 바꾼다 | 위 표대로 `updated`이거나 `42501` | `test_anything_else_changes_only_from_a_tier_above` |
@@ -154,7 +154,8 @@ DB 구조.
 | 32 | 앞 커밋의 함수가 남은 DB에 실행기를 돌린다. `op_update_member`를 옛 인자로도 새 인자로도 부른다 | 옛 함수가 없어지고 두 가지 모두 같은 함수에 닿는다 | `test_the_functions_of_earlier_commits_go_and_the_callers_of_then_still_work` |
 | 33 | 여러 단계의 사람이 바뀐 뒤 `ax_member_events`를 처음부터, 한 줄씩 읽는다. `operator`가 적힌 옛 줄도 있다 | 운영자의 권한에 닿은 일만 빠짐없이 온다 | `test_the_bot_hears_of_every_change_to_the_rights_of_an_owner_or_above`, `test_events_from_before_do_not_stop_the_feed` |
 | 34 | 운영자, 부원, 모르는 세션이 `op_history`를 부른다 | 운영자에게만 새 줄부터 온다. 나머지는 `42501` | `test_owners_and_above_read_the_last_changes_of_members_and_records` |
-| 35 | 분과와 기수가 있는 부원과 없는 부원이 `web_session`을 부른다 | 전의 다섯 열이 같은 순서로 오고 `division`과 `generation`이 뒤에 온다. 비면 `null`이다 | `test_a_session_tells_the_division_and_the_generation` |
+| 35 | 다른 Google 계정으로 로그인하면 `account_mismatch`인 부원에게 `members.sh set --unlink-google`을 돌린다 | 전 세션이 끝난다. 새 계정의 로그인은 `ok`이고 그 뒤로 전 계정이 `account_mismatch`다. 예약은 남는다 | `test_a_member_with_a_new_google_account_comes_in_again` |
+| 36 | 분과와 기수가 있는 부원과 없는 부원이 `web_session`을 부른다 | 전의 다섯 열이 같은 순서로 오고 `division`과 `generation`이 뒤에 온다. 비면 `null`이다 | `test_a_session_tells_the_division_and_the_generation` |
 
 ## rollout·rollback·관측
 

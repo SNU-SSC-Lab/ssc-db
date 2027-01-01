@@ -1,8 +1,10 @@
 # DB 기계에 설치하기
 
+**동아리의 DB 기계에는 이 폴더의 스크립트로 설치하지 않는다.** 설치는 `ssc-infra`의 `machines/db-vm/deploy.sh`, 접속을 여닫는 것은 `machines/db-vm/access.sh`다. `deploy.sh`는 적어 둔 커밋만 보내고, 다른 설치가 도는 동안에는 멈춘다. `push.sh`와 `set-pg-access.sh`를 직접 쓰는 것은 시험 기계에서뿐이다.
+
 `deploy/install.sh`는 DB 기계 한 대에 PostgreSQL 16, 강화된 PostgREST, `nginx` 리버스 프록시(`127.0.0.1:8080`)를 설치하고, 이 체크아웃의 migration과 함수를 적용한다. 활동 기록의 파일을 디스크에 두고 서명한 주소로 준다. Rocky Linux 9와 10에서 시험한다.
 
-## 설치한다
+## 시험 기계에 설치한다
 
 이 저장소의 클론에서 실행한다. `<ssh host>`는 DB 기계에 들어가는 SSH 이름이고, 그 계정은 암호 없이 sudo를 쓸 수 있어야 한다.
 
@@ -22,7 +24,7 @@ bash deploy/push.sh <ssh host> <commit>   # 다른 커밋을 보낸다
 ## 확인한다
 
 ```bash
-# 설치된 PostgREST와 nginx에 읽기 요청을 보내고 백업 신선도(48시간), sshd의 설정, 파일의 주소와 타이머를 확인한다
+# 설치된 PostgREST와 nginx에 읽기 요청을 보내고 백업 신선도(48시간), 시간 제한, sshd의 설정, 파일의 주소와 타이머를 확인한다
 # 파일이 하나라도 있으면 nginx가 그 파일을 읽는지도 본다. SELinux가 막으면 여기서 드러난다
 sudo /opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy/verify.py
 
@@ -31,6 +33,10 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 ```
 
 `selftest.sh`는 임시 DB `ssc_test`와 포트 3999의 두 번째 PostgREST를 쓰고, 끝나면 지운다. 동아리 DB는 읽거나 쓰지 않는다.
+
+`verify.py`는 읽기만 하고 세션을 만들지 않는다. `ssc-db-verify.timer`가 매일 아침 8시(KST)에 한 번 돌린다. 설치나 복구가 도는 중일 수 있으므로 10분 뒤와 30분 뒤에 다시 보고, 그때도 틀리면 `ssc-db-verify.service`가 실패로 끝난다. 컨트롤 모듈은 이 실패를 고장으로 알린다. 백업과 파일 정리의 실패는 컨트롤 모듈이 따로 알리므로 여기서는 적기만 한다. 까닭은 `journalctl -u ssc-db-verify`에 있다. 고친 뒤 `systemctl start ssc-db-verify.service`로 다시 돌리면 고장이 닫힌다.
+
+이 확인은 기계 안에서 기계의 열쇠로 묻는다. 밖에서 들어오는 길이 막힌 것과 사이트에 적힌 열쇠가 틀린 것은 보지 못한다.
 
 ## 설치 뒤의 상태
 
@@ -41,20 +47,22 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 | PostgREST | `/usr/local/bin/postgrest`, 서비스 `ssc-postgrest`, `127.0.0.1:3000` (`PGRST_OPENAPI_MODE=disabled`, 관리 포트 `127.0.0.1:3001/ready`, `MAX_ROWS=500`) |
 | 로그인 역할 `ssc_rest` | 같은 이름의 시스템 사용자가 Unix 소켓으로 접속한다. `ssc_web`과 `web_anon`만 될 수 있다 (`ssc_ax`, `ssc_tcad`, `ssc_control` 불가) |
 | JWT 대칭 JWKS | `/etc/ssc-db/jwt.jwks` (`0640 root:ssc_rest`), `/etc/ssc-db/postgrest.env` (`0600 root:root`, `PGRST_JWT_SECRET=@/etc/ssc-db/jwt.jwks`). 기존 평문 비밀키가 있으면 `k1`으로 무손실 변환한다. `deploy/rotate-jwt.sh`로 `SIGUSR2` 무중단 교체한다 |
-| `nginx` 리버스 프록시 | `/etc/nginx/nginx.conf`(기본 80번 포트 블록 없음, `worker_processes 2`), `/etc/nginx/conf.d/ssc-db.conf`(`127.0.0.1:8080`). `ssc_db/contract.py`에 있는 `ssc_web`의 함수만 허용(`POST` 전용), `limit_req` 앞의 `X-SSC-Site-Key` 선검사(`/etc/ssc-db/nginx-site-key.map` `0640 root:nginx`), `Bearer` 형식 검사, 16 KiB 상한(파일의 조각을 받는 `web_paper_upload_part`만 3 MiB), RPC·`/healthz` 분리 `limit_req`, 비밀 미기록 접근 로그 |
+| `nginx` 리버스 프록시 | `/etc/nginx/nginx.conf`(기본 80번 포트 블록 없음, `worker_processes 2`), `/etc/nginx/conf.d/ssc-db.conf`(`127.0.0.1:8080`). `ssc_db/contract.py`에 있는 `ssc_web`의 함수만 허용(`POST` 전용), `limit_req` 앞의 `X-SSC-Site-Key` 선검사(`/etc/ssc-db/nginx-site-key.map` `0640 root:nginx`), `Bearer` 형식 검사, 요청의 크기는 함수를 부를 때 256 KiB까지(파일의 조각을 받는 `web_paper_upload_part`만 3 MiB)이고 나머지는 16 KiB까지, RPC·`/healthz` 분리 `limit_req`, 비밀 미기록 접근 로그 |
 | uv | `/usr/local/bin/uv`. 가상환경 `.venv`는 체크아웃 안에 생긴다 |
 | 활동 기록과 Paper의 파일 | `/srv/ssc/files` (`2750 postgres:nginx`). 부원에게 여는 파일은 `0640`, 사진의 원본은 `0600`이라 nginx도 읽지 못한다. `ssc-db-files.timer`가 1분마다 `deploy/files.py run`을 돌린다 |
 | 파일 주소의 서명 열쇠 | `/etc/ssc-db/nginx-files-key.map` (`0640 root:nginx`). 사이트가 같은 열쇠를 갖는다 |
 | 자동 보안 업데이트 | `/etc/dnf/automatic.conf`와 `dnf-automatic.timer`. 매일 아침 6시와 7시 사이에 보안 업데이트를 넣는다. PostgreSQL도 포함한다. 기계를 재부팅하지는 않는다 |
+| 매일 하는 확인 | `ssc-db-verify.timer`. 매일 아침 8시(KST)에 `deploy/verify.py --daily`를 돌린다 |
+| 시간 제한 | 사이트의 함수 하나는 8초까지(`ssc_web`의 `statement_timeout`), 봇이 함수의 답을 받고 확정하지 않은 채로는 30초까지(`ssc_ax_app`의 `idle_in_transaction_session_timeout`). 값은 `deploy/entrance_lib.py`의 `TIME_LIMITS`에 있다. 멈춘 프로그램이 쥔 잠금을 다른 사람이 끝없이 기다리지 않게 한다. nginx는 10초에 포기하므로 그보다 먼저 끝난다. 시험 모음 전체에서 사이트의 함수 가운데 가장 오래 걸린 것은 4.2초였다 (2027-01-01, 디스크가 여러 번 멈춘 바쁜 컴퓨터에서 잼) |
 | 로컬 백업 | `/var/backups/ssc-db/local` (`0700 postgres:postgres`). 매일 03:00 KST(`ssc-db-backup.timer`)에 덤프·행 수·권한 복구 대조 후 최근 14개 유지 |
 | 암호화 반출 | `/var/backups/ssc-db/export` (`2750 postgres:ssc-backup` setgid, 파일 `0640`). `/etc/ssc-db/backup-recipient.crt`가 있으면 인증 암호문(`.dump.cms`)과 `.sha256`을 14개 유지. 활동 기록의 파일은 `export/files/`에 암호문 하나씩(`<해시>.cms`, `<해시>.cms.sha256`)과 나간 파일의 목록 `removed` |
 | 반출 전용 계정 | 시스템 사용자 `ssc-backup` (`/sbin/nologin`)과 `/etc/ssh/sshd_config.d/50-ssc-backup.conf` (`ChrootDirectory /var/backups/ssc-db`, `ForceCommand internal-sftp -R`, 공개키 `/etc/ssh/authorized_keys/ssc-backup`) |
 
 PostgREST와 uv의 버전과 체크섬은 `install.sh` 맨 위에 있다. `tests/test_deploy_pins.py`가 개발 스택(`dev/run.sh`)과 같은 버전인지 확인한다.
 
-- DB 비밀번호가 없다. 접속은 모두 Unix 소켓의 peer 인증이다.
-- 80, 3000, 3001, 5432, 8080 모두 기계 밖에서 닿지 않는다.
-- PostgREST는 `ssc_ax`, `ssc_tcad`, `ssc_control`이 될 수 없다. ax-server, TCAD 에이전트, 조종석 기계 담당은 PostgreSQL 연결로 자기 함수를 부른다 ([ADR-0001](../ADR/0001-sql-functions-are-the-contract.md)).
+- 처음 설치한 직후에는 DB 비밀번호가 없다. 접속은 모두 Unix 소켓의 peer 인증이다. 80, 3000, 3001, 5432, 8080 모두 기계 밖에서 닿지 않는다.
+- `set-pg-access.sh`를 돌리면 정해 준 기계에만 5432가 열리고, 그 로그인에는 비밀번호가 생긴다. 나머지 포트는 그대로 닫혀 있다.
+- PostgREST는 `ssc_ax`, `ssc_tcad`, `ssc_control`이 될 수 없다. ax-server, TCAD 에이전트, 컨트롤 모듈의 기계 담당은 PostgreSQL 연결로 자기 함수를 부른다 ([ADR-0001](../ADR/0001-sql-functions-are-the-contract.md)).
 
 ## JWT 비밀키 무중단 교체 (`deploy/rotate-jwt.sh`)
 
@@ -90,13 +98,15 @@ sudo bash /opt/ssc-db/deploy/members.sh import < roster.tsv
 sudo bash /opt/ssc-db/deploy/members.sh list              # 이름·단계·서버 계정·분과·기수·활성·Google 연결
 sudo bash /opt/ssc-db/deploy/members.sh list --full       # 이메일·Slack ID 포함
 sudo bash /opt/ssc-db/deploy/members.sh set U0MEM01 --account ssc02 --role member --active yes
+sudo bash /opt/ssc-db/deploy/members.sh set U0MEM01 --unlink-google   # Google 계정을 새로 만든 부원
 ```
 
 - `members.sh import`는 한 트랜잭션이다. 한 줄이라도 틀리면 아무것도 바꾸지 않고 줄 번호와 이유만 출력한다(줄 내용·이메일·이름 미출력). `--plan`은 실제로 쓰고 되돌리므로 등록할 때와 같은 줄을 보여 준다. 빈 칸은 지금 값을 그대로 둔다. 같은 파일을 두 번 넣으면 두 번째는 모두 `unchanged`다. 파일에 없는 부원은 건드리지 않고, 비활성인 부원(`active=no`)을 다시 활성으로 만들지 않는다.
 - 처음 넣는 명단에는 `superadmin`이 한 명 이상 있어야 한다. 단계가 둘이던 DB를 올리면 `operator`는 `owner`가 되고 superadmin이 없다. 그때는 `members.sh set <Slack_ID> --role superadmin`을 먼저 한다.
+- `--unlink-google`은 "이미 다른 Google 계정에 연결된 이메일"이라고 나오는 부원에게 쓴다. 세션이 끝나고, **다음에 그 이메일로 로그인하는 Google 계정이 연결된다.** 본인이 새 계정을 만든 것이 맞는지 먼저 묻는다.
 - `members.sh`는 사이트와 Slack의 단추가 부르는 것과 같은 함수를 부른다. 규칙은 [SPEC-0001](../SPEC/0001-club-record-db.md)에 있다. `member_events`에는 `cli:<실행한 Linux 계정>`으로 남는다.
 - `set-pg-access.sh`는 `conf.d/ssc-pg-access.conf` (`ssl = on`, `ssl_min_protocol_version = 'TLSv1.3'`, `password_encryption = 'scram-sha-256'`), 역할별 `/32` `hostssl`만 허용하고 나머지 TCP를 전부 `reject`하는 `pg_hba.conf`, `/etc/sysctl.d/60-ssc-db-nonlocal-bind.conf` (`net.ipv4.ip_nonlocal_bind = 1`)을 선언적으로 관리한다. 부팅 시 사설망 주소가 아직 없어도 PostgreSQL이 정상 기동하고, 주소가 붙는 순간 재시작 없이 원격 TLS 연결을 받는다.
-- 같은 플래그로 다시 실행하면 비밀번호를 바꾸지 않고 PostgreSQL도 재시작하지 않는다. 재시작·리로드·TLS 1.3 핸드셰이크에 실패하면 이전 설정으로 자동 되돌린다.
+- 같은 플래그로 다시 실행하면 비밀번호를 바꾸지 않고 PostgreSQL도 재시작하지 않는다. 설정은 언제나 다시 읽게 하므로, 중간에 끊긴 실행은 같은 명령을 다시 돌리면 끝난다. 듣는 주소가 바뀌었을 때만 재시작한다. 재시작·리로드·TLS 1.3 핸드셰이크에 실패하면 이전 설정으로 자동 되돌린다.
 - `ssc_ax_app`과 `ssc_tcad_app`은 각각 `ssc_ax`와 `ssc_tcad`의 `LOGIN INHERIT` 멤버이며 직접 표·함수 권한을 가지지 않는다. `deploy/backup_lib.py`의 권한 불변식과 `tests/test_contract.py`가 `ssc_db/contract.py`로 이를 유지한다.
 
 ## 새 기수를 넣는다
@@ -178,7 +188,7 @@ sudo -u postgres bash /opt/ssc-db/deploy/restore-check.sh /var/backups/ssc-db/lo
 새 기계에서는 먼저 `deploy/install.sh`로 PostgreSQL, PostgREST, 역할(`ssc_web`, `ssc_ax`, `ssc_tcad`, `ssc_control`, `web_anon`, `ssc_rest`)을 세운 뒤 `deploy/restore.sh`를 실행한다(`restore.sh`는 역할을 새로 정의하지 않고 없으면 `install.sh`를 먼저 실행하라고 알린 뒤 멈춘다).
 
 1. 운영 DB `ssc`를 먼저 지우지 않는다. 새 스테이징 DB `ssc_restore_<시각>_<pid>` (`UTF8`, `C.UTF-8`, `template0`)에 `pg_restore --exit-on-error --single-transaction`으로 복구한다. 덤프 손상이나 오류 시 운영 `ssc`와 `ssc-postgrest`는 그대로 남고 임시 스테이징 DB만 삭제된다.
-2. 스테이징 DB에서 체크아웃의 `migrations/`와 스키마 버전을 대조한다. 체크아웃에 없는 **더 새 migration**이 든 덤프는 교체 전에 거절한다. 형제 `.sha256`과 `.counts`가 있으면 덤프 파일의 해시·행 수·migration·`DEPLOYED_COMMIT`을 확인한다(체크아웃과 `DEPLOYED_COMMIT`이 다르더라도 migration이 호환되면 안내만 출력하고 진행한다. 형제 파일이 없으면 생략 사실을 출력한다). 더 오래된 덤프면 스테이징 DB에 밀린 migration을 먼저 적용한다. 함수는 덤프의 것을 쓰지 않고 체크아웃의 `functions/`를 언제나 다시 넣는다. 체크아웃에 없는 함수가 덤프에 있으면 교체 전에 멈춘다. 그다음 전체 권한 불변식을 검사한 뒤 **교체 전에 스테이징 DB에서 `TRUNCATE TABLE ssc.sessions`**로 과거 세션을 비운다.
+2. 스테이징 DB에서 체크아웃의 `migrations/`와 스키마 버전을 대조한다. 체크아웃에 없는 **더 새 migration**이 든 덤프는 교체 전에 거절한다. 형제 `.sha256`과 `.counts`가 있으면 덤프 파일의 해시·행 수·migration·`DEPLOYED_COMMIT`을 확인한다(체크아웃과 `DEPLOYED_COMMIT`이 다르더라도 migration이 호환되면 안내만 출력하고 진행한다. 형제 파일이 없으면 생략 사실을 출력한다). 더 오래된 덤프면 스테이징 DB에 밀린 migration을 먼저 적용한다. 함수는 덤프의 것을 쓰지 않고 체크아웃의 `functions/`를 언제나 다시 넣는다. 체크아웃에 없는 함수가 덤프에 있으면 교체 전에 멈춘다. 그다음 전체 권한 불변식을 검사한 뒤 **교체 전에 스테이징 DB에서 `TRUNCATE TABLE ssc.sessions`**로 과거 세션을 비운다. 이어서 `after-restoration.sql`이 고장, 예약, 보드, 부원의 일의 번호를 지금 시각의 초로 올린다. 봇은 자기가 마지막으로 읽은 번호보다 큰 것만 알리므로, 덤프의 번호로 이어 가면 새 일이 조용히 지나간다. 기계의 마지막 보고 시각도 지금으로 옮겨서, 살아 있는 기계를 '응답 없음'으로 알리지 않는다.
 3. 검증을 통과한 뒤에만 `ssc-postgrest`를 멈춘다. 그다음 지금의 `ssc`로 `files.py run --only-withdrawn`을 돌려, owner가 방금 내린 파일까지 디스크에서 지우고 `removed`에 적는다. 지금의 `ssc`가 쓰지 않는 파일은 덤프가 쓸 수 있으므로 남긴다. 적지 못하면 DB를 바꾸지 않고 멈춘다. 지금의 `ssc`가 고칠 수 없게 망가졌으면 `--live-is-broken`을 준다. 이때는 마지막으로 `files.py`가 돈 뒤에 내린 파일이 돌아올 수 있으므로 사이트에서 다시 내린다. 그다음 단일 트랜잭션으로 기존 `ssc`를 `ssc_old_<시각>`으로 보존하면서 스테이징 DB를 `ssc`로 교체한다(`--replace` 없이 기존 `ssc`가 있으면 거절, 동시 실행은 `flock -n`으로 즉시 거절). 교체 직후 옛 DB 이름과 끝날 때 남아 있는 모든 `ssc_old_*` 목록을 출력하고 `deploy/install.sh`로 PostgREST 재시작과 `deploy/verify.py`를 마무리한다.
 4. 덤프에는 JWT 비밀키(`/etc/ssc-db/jwt.jwks`)와 사이트의 키(`/etc/ssc-db/nginx-site-key.map`)가 들어 있지 않으므로 새 기계에서 `install.sh`가 새로 만든 비밀키를 시크릿 저장소와 사이트에 맞춘다. 덤프 시점 이후의 부원 비활성화·역할 변경은 운영진이 다시 적용하고, 확인이 끝나면 보존된 `ssc_old_<시각>`을 수동으로 `DROP DATABASE`한다.
 
@@ -196,8 +206,9 @@ openssl cms -decrypt -binary -inform DER -recip backup-recipient.crt -inkey back
   && ssh <ssh host> "sudo bash /opt/ssc-db/deploy/restore.sh - --sha256 $sha --replace" < plain.dump
 rm -f plain.dump
 
-# 교체 뒤 보존된 ssc_old_<시각>으로 되돌리기 (예: ssc_old_20261227t030000z)
+# 교체 뒤 보존된 ssc_old_<시각>으로 되돌리기 (예: ssc_old_20261227t030000z). 두 번째 줄이 없으면 봇이 새 일을 알리지 않는다
 sudo systemctl stop ssc-postgrest
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d ssc_old_20261227t030000z -f /opt/ssc-db/deploy/after-restoration.sql
 sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d postgres <<'SQL'
 alter database ssc with allow_connections false;
 select pg_terminate_backend(pid, 5000) from pg_stat_activity where datname = 'ssc' and pid <> pg_backend_pid();
@@ -253,7 +264,7 @@ bash deploy/test.sh                                    # Rocky 10
 bash deploy/test.sh rockylinux/rockylinux:9-ubi-init   # Rocky 9
 ```
 
-systemd가 도는 컨테이너에서 설치, 두 번째 실행, `selftest.sh`, 재시작 전에 끊긴 설치, `push.sh`(설치 스크립트가 없는 커밋, 끊긴 전송, 정상 전송), 재부팅, 다른 기계에서의 포트 확인을 차례로 한다. 활동 기록의 파일은 `deploy/test-files.py`가 컨테이너 안에서 시험한다. 컨테이너 안에서는 SELinux가 꺼져 있다. 그래서 실제 기계에서는 위의 두 확인을 따로 돌린다.
+systemd가 도는 컨테이너에서 설치, 두 번째 실행, `selftest.sh`, 재시작 전에 끊긴 설치, `push.sh`(설치 스크립트가 없는 커밋, 끊긴 전송, 정상 전송), 재부팅, 다른 기계에서의 포트 확인을 차례로 한다. 활동 기록의 파일은 `deploy/test-files.py`가, 복구한 뒤의 봇의 알림은 `deploy/test-restoration.py`가 컨테이너 안에서 시험한다. 컨테이너 안에서는 SELinux가 꺼져 있다. 그래서 실제 기계에서는 위의 두 확인을 따로 돌린다.
 
 ### 컨트롤 모듈 전용 접속
 

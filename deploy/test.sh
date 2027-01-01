@@ -57,13 +57,14 @@ verify() { in_box "$SRC/.venv/bin/python" "$SRC/deploy/verify.py"; }
 fingerprint() {
   in_box bash -c "
     systemctl show -p ActiveEnterTimestampMonotonic postgresql ssc-postgrest nginx ssc-db-backup.timer \
-      ssc-db-files.timer dnf-automatic.timer
+      ssc-db-files.timer ssc-db-verify.timer dnf-automatic.timer
     sha256sum /etc/ssc-db/postgrest.env /etc/ssc-db/jwt.jwks /etc/ssc-db/nginx-site-key.map \
       /etc/ssc-db/nginx-files-key.map \
       /etc/systemd/system/ssc-postgrest.service \
       /etc/nginx/nginx.conf /etc/nginx/conf.d/ssc-db.conf \
       /etc/systemd/system/ssc-db-backup.service /etc/systemd/system/ssc-db-backup.timer \
       /etc/systemd/system/ssc-db-files.service /etc/systemd/system/ssc-db-files.timer \
+      /etc/systemd/system/ssc-db-verify.service /etc/systemd/system/ssc-db-verify.timer \
       /etc/ssh/sshd_config.d/50-ssc-backup.conf \
       /etc/dnf/automatic.conf \
       /usr/local/bin/postgrest /usr/local/bin/uv
@@ -113,10 +114,10 @@ step "first install"
 in_box bash "$SRC/deploy/install.sh"
 
 step "all services and timers run now and are enabled for the next boot"
-units="postgresql ssc-postgrest nginx ssc-db-backup.timer ssc-db-files.timer"
+units="postgresql ssc-postgrest nginx ssc-db-backup.timer ssc-db-files.timer ssc-db-verify.timer"
 [ "$(in_box systemctl is-active $units | sort -u)" = active ] || fail "a service or timer is not active"
 [ "$(in_box systemctl is-enabled $units | sort -u)" = enabled ] || fail "a service or timer is not enabled"
-verify_out=$(in_box bash -c 'systemd-analyze verify /etc/systemd/system/ssc-db-{backup,files}.{service,timer}' 2>&1) || fail "systemd-analyze verify failed: $verify_out"
+verify_out=$(in_box bash -c 'systemd-analyze verify /etc/systemd/system/ssc-db-{backup,files,verify}.{service,timer}' 2>&1) || fail "systemd-analyze verify failed: $verify_out"
 [ -z "$verify_out" ] || fail "systemd-analyze verify warned: $verify_out"
 
 step "security updates install themselves, and nothing reboots the machine"
@@ -143,6 +144,38 @@ in_box bash -c '
   systemctl start ssc-db-files.timer
 '
 verify >/dev/null || fail "verify.py failed with ssc-db-files.timer on"
+
+step "the daily check gives a disturbance time to pass, fails when it stays, and leaves nothing behind"
+in_box bash -c 'sed -i "s/in 10m 20m 0;/in 3 3 0;/" /etc/systemd/system/ssc-db-verify.service && systemctl daemon-reload'
+in_box grep -q 'in 3 3 0;' /etc/systemd/system/ssc-db-verify.service || fail "the pauses of the daily check were not shortened"
+# The folders that systemd makes in /tmp for other services come and go by themselves.
+traces() { in_box bash -c "find /etc/ssc-db /run/ssc-db /tmp -not -path '/tmp/systemd-private-*' 2>/dev/null; runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.sessions'"; }
+before=$(traces)
+in_box systemctl start ssc-db-verify.service || fail "the daily check failed on a machine that is well: $(in_box journalctl -u ssc-db-verify -n 60 --no-pager)"
+after=$(traces)
+[ "$before" = "$after" ] || fail "the daily check left something behind: $(diff <(echo "$before") <(echo "$after") || true)"
+in_box systemctl stop ssc-db-files.timer
+in_box systemctl start --no-block ssc-db-verify.service
+wait_for 30 in_box bash -c 'journalctl -u ssc-db-verify | grep -q "FAIL  ssc-db-files.timer is off"'
+in_box systemctl start ssc-db-files.timer
+wait_for 30 in_box bash -c '[ "$(systemctl show -P ActiveState ssc-db-verify)" = inactive ]' || fail "the daily check does not end"
+[ "$(in_box systemctl show -P Result ssc-db-verify)" = success ] || fail "a disturbance that passed made the daily check fail"
+in_box systemctl stop ssc-db-files.timer
+! in_box systemctl start ssc-db-verify.service 2>/dev/null || fail "the daily check passed although a fault stayed"
+in_box systemctl is-failed -q ssc-db-verify || fail "the control module would not see that the daily check failed"
+in_box systemctl start ssc-db-files.timer
+# The control module reports a failed backup by itself.
+in_box bash -c '
+  mkdir /etc/systemd/system/ssc-db-backup.service.d
+  printf "[Service]\nExecStart=\nExecStart=/bin/false\n" > /etc/systemd/system/ssc-db-backup.service.d/test.conf
+  systemctl daemon-reload
+  ! systemctl start ssc-db-backup.service 2>/dev/null
+'
+! verify >/dev/null || fail "verify.py passed although the last backup failed"
+in_box systemctl start ssc-db-verify.service || fail "the daily check reports the failed backup a second time"
+in_box bash -c 'rm -r /etc/systemd/system/ssc-db-backup.service.d && systemctl daemon-reload && systemctl reset-failed ssc-db-backup'
+in_box bash "$SRC/deploy/install.sh" >/dev/null
+in_box grep -q 'in 10m 20m 0;' /etc/systemd/system/ssc-db-verify.service || fail "install.sh kept a changed daily check"
 
 step "the database is UTF8 although this image sets no locale"
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'show server_encoding')" = UTF8 ] || fail "the database is not UTF8"
@@ -300,7 +333,7 @@ fi
 in_box mv /tmp/good-nginx-ssc-db.conf "$SRC/deploy/nginx-ssc-db.conf"
 in_box nginx -t >/dev/null || fail "nginx -t failed after rollback"
 
-# 3. nginx boundary checks: allowlisted RPCs reachable, 32 KiB 413, valid burst 429,
+# 3. nginx boundary checks: allowlisted RPCs reachable, 300 KiB 413, valid burst 429,
 #    400 r/s invalid-site-key fake-token flood does NOT starve 30 valid site requests,
 #    /healthz 502 when PostgREST stopped, access log leaks 0 secrets, and 200-call perf + RSS.
 # Confirm nginx strips X-SSC-Site-Key before proxying to PostgREST.
@@ -344,29 +377,29 @@ r_hm = conn.getresponse()
 r_hm.read()
 assert r_hm.status == 405, f"POST /healthz returned {r_hm.status}"
 
-# 32 KiB body -> 413.
-big_body = json.dumps({"p_token_hash": "\\x" + tok_seed, "pad": "A" * 32768}).encode()
+# 300 KiB body -> 413.
+big_body = json.dumps({"p_token_hash": "\\x" + tok_seed, "pad": "A" * 300 * 1024}).encode()
 conn.request("POST", "/rpc/web_session", body=big_body, headers={
     "Content-Type": "application/json", "Authorization": f"Bearer {web}", "X-SSC-Site-Key": site_key,
 })
 r_big = conn.getresponse()
 r_big.read()
-assert r_big.status == 413, f"32 KiB body expected 413, got {r_big.status}"
+assert r_big.status == 413, f"300 KiB body expected 413, got {r_big.status}"
 conn.close()
 
-# Valid site-key 80-POST burst -> triggers 429 (some 200, some 429).
+# Valid site-key 200-POST burst -> triggers 429 (some 200, some 429).
 time.sleep(2.5)
 burst_codes = []
 c_burst = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
 payload = json.dumps(arg).encode()
 req_hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {web}", "X-SSC-Site-Key": site_key}
-for _ in range(80):
+for _ in range(200):
     c_burst.request("POST", "/rpc/web_session", body=payload, headers=req_hdrs)
     resp = c_burst.getresponse()
     resp.read()
     burst_codes.append(resp.status)
 c_burst.close()
-assert burst_codes.count(200) >= 20 and burst_codes.count(429) >= 10, f"unexpected burst distribution: 200={burst_codes.count(200)} 429={burst_codes.count(429)}"
+assert burst_codes.count(200) >= 120 and burst_codes.count(429) >= 10, f"unexpected burst distribution: 200={burst_codes.count(200)} 429={burst_codes.count(429)}"
 
 # The site asks about thirty files at once, and about many on the next page. That takes nothing from the other functions.
 time.sleep(2.5)
@@ -492,6 +525,14 @@ in_box systemctl stop ssc-postgrest
 in_box systemctl start ssc-postgrest
 wait_for 30 verify
 
+step "somebody who asks for /healthz all the time does not make a check or an installation fail"
+docker exec -d "$BOX" curl -s -o /dev/null 'http://127.0.0.1:8080/healthz?[1-100000000]'
+sleep 1
+[ "$(in_box curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/healthz)" = 429 ] || fail "the flood does not use up the limit of /healthz"
+verify >/dev/null || fail "verify.py failed because somebody asks for /healthz all the time"
+in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "install.sh failed because somebody asks for /healthz all the time"
+in_box pkill curl
+
 run_backup_service() {
   if ! in_box systemctl start ssc-db-backup.service; then
     in_box journalctl -u ssc-db-backup.service --no-pager -n 30 >&2 || true
@@ -516,6 +557,48 @@ done
 in_box grep -q '^commit	deadbeef$' "${latest_stem}.counts" || fail "DEPLOYED_COMMIT not recorded in .counts"
 in_box "$SRC/.venv/bin/python" "$SRC/deploy/verify.py" --require-backup >/dev/null || fail "verify.py --require-backup failed"
 in_box rm -f "$SRC/DEPLOYED_COMMIT"
+
+step "calls of the site that wait for a frozen program end before nginx gives them up, and the site goes on"
+# A machine from before the time limits: the check notices, and install.sh repairs it without a restart of PostgREST.
+in_box runuser -u postgres -- psql -X -q -d ssc -c 'alter role ssc_web reset all'
+in_box systemctl restart ssc-postgrest
+wait_for 30 in_box curl -sf http://127.0.0.1:8080/healthz
+! verify >/dev/null 2>&1 || fail "verify.py passed although the site has no time limit"
+pid_before=$(in_box systemctl show -p MainPID --value ssc-postgrest.service)
+in_box bash "$SRC/deploy/install.sh" >/dev/null
+[ "$pid_before" = "$(in_box systemctl show -p MainPID --value ssc-postgrest.service)" ] || fail "a new time limit restarted PostgREST"
+docker exec -d "$BOX" runuser -u postgres -- psql -X -d ssc \
+  -c "begin; select from ssc.members where slack_user_id = 'U0SYNTH01' for update; select pg_sleep(60)"
+docker exec -i "$BOX" "$SRC/.venv/bin/python" - <<'PY'
+import collections, concurrent.futures, sys, time
+sys.path[:0] = ["/opt/ssc-db", "/opt/ssc-db/deploy"]
+import verify
+from ssc_db.rest import Rest, rpc, token
+
+kid, secret = verify.load_signing_key()
+front, web = Rest(verify.NGINX, secret), token("ssc_web", secret, kid=kid)
+site = {"X-SSC-Site-Key": verify.load_site_key()}
+login = {"p_email": "one@example.com", "p_google_sub": "sub-1", "p_token_hash": "\\x" + "33" * 32, "p_ttl": "7 days"}
+
+
+def call(function, arguments):
+    began = time.monotonic()
+    status, body = rpc(front, function, web, arguments, headers=site)
+    return status, body, time.monotonic() - began
+
+
+time.sleep(1)
+with concurrent.futures.ThreadPoolExecutor(12) as pool:           # more than the ten connections of PostgREST
+    answers = list(pool.map(lambda _: call("web_login", login), range(12)))
+codes = collections.Counter(body.get("code") if isinstance(body, dict) else body for _, body, _ in answers)
+assert codes["57014"] == 10 and codes["PGRST003"] == 2, answers    # the time limit, and no free connection
+longest = max(seconds for *_, seconds in answers)
+assert longest < 9.5, f"nginx gives up after 10 s, and this took {longest:.1f} s"
+status, body, seconds = call("web_session", {"p_token_hash": "\\x" + "11" * 32})
+assert status == 200 and len(body) == 1 and seconds < 1, (status, seconds)
+print(f"12 logins behind a frozen program: {dict(codes)}, the longest {longest:.1f} s, a session right after them {seconds * 1000:.0f} ms")
+PY
+in_box runuser -u postgres -- psql -X -q -At -d ssc -c "select pg_terminate_backend(pid) from pg_stat_activity where query like '%pg_sleep(60)%' and pid <> pg_backend_pid()" >/dev/null
 
 step "restore-check ignores checkout migration drift (compares against .counts only)"
 in_box bash -c "printf 'select 1;\n' > $SRC/migrations/9999_unapplied_test.sql"
@@ -881,12 +964,12 @@ in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc \
 # after the swap causes this test to fail deterministically.
 docker exec -i "$BOX" bash -c 'mkdir -p /tmp/fail-swap && cat > /tmp/fail-swap/runuser && chmod 0755 /tmp/fail-swap/runuser' <<'EOF'
 #!/bin/sh
-# Intercept the stdin-driven rename transaction (psql call with no -c flag); pass all other calls through.
+# Intercept the stdin-driven rename transaction (psql call with no -c or -f flag); pass all other calls through.
 is_psql=0
 has_c=0
 for arg in "$@"; do
   [ "$arg" = "psql" ] && is_psql=1
-  [ "$arg" = "-c" ] && has_c=1
+  [ "$arg" = "-c" ] || [ "$arg" = "-f" ] && has_c=1
 done
 if [ "$is_psql" = 1 ] && [ "$has_c" = 0 ]; then
   stage_db=$(/usr/sbin/runuser -u postgres -- /usr/bin/psql -X -q -At -d postgres \
@@ -1229,6 +1312,7 @@ fi
 in_box rm -f /etc/ssh/sshd_config.d/00-shadow-test.conf
 in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "install.sh failed after restoring sshd Include"
 verify >/dev/null || fail "verify.py failed after restoring sshd Include"
+in_box timeout 60 systemctl start ssc-db-verify.service || fail "the daily check failed where sshd runs"
 
 # Live sshd SFTP chroot test (positive /export get + 8 negative checks using explicit if-then-exit assertions).
 docker exec -i "$BOX" bash -s -- "$(basename "$latest_cms")" "$(basename "$latest_local")" <<'EOF'
@@ -1349,6 +1433,9 @@ verify >/dev/null || fail "verify.py failed after streaming restore"
 step "files of the records: the disk, the signed addresses, the backup and a restoration (deploy/test-files.py)"
 in_box "$SRC/.venv/bin/python" "$SRC/deploy/test-files.py" /tmp/cms-keys/backup.key /tmp/cms-keys/backup.crt \
   || fail "deploy/test-files.py failed"
+
+step "a restoration does not silence the bot (deploy/test-restoration.py)"
+in_box "$SRC/.venv/bin/python" "$SRC/deploy/test-restoration.py" || fail "deploy/test-restoration.py failed"
 
 # Clean up test keys, sshd, and ssc_old_* before push.sh/reboot steps.
 in_box bash -c '
@@ -1483,6 +1570,41 @@ in_box bash "$SRC/deploy/set-pg-access.sh" \
   || fail "idempotent second set-pg-access.sh failed"
 [ "$(in_box systemctl show -p MainPID --value postgresql)" = "$pg_pid_before" ] \
   || fail "second set-pg-access.sh restarted PostgreSQL"
+
+# A run that dies before PostgreSQL has read the new files is made up for by the next one (issue #32).
+control_pc_comes_in() {
+  in_box cat /root/ssc-db-access/control-pc | docker exec -i "$CLIENT" bash -c '
+    read -r PGPASSWORD; export PGPASSWORD
+    psql "host=db-test.example.invalid hostaddr=$1 dbname=ssc user=ssc_control_pc sslmode=verify-full sslrootcert=/tmp/ca.crt" -XAtq -c "select 1"
+  ' _ "$address" >/dev/null 2>&1
+}
+docker exec -i "$BOX" bash -c 'mkdir /tmp/cut && cat > /tmp/cut/systemctl && chmod +x /tmp/cut/systemctl' <<'EOF'
+#!/bin/sh
+case "$*" in "reload postgresql" | "restart postgresql") kill -KILL "$PPID"; exit 1 ;; esac
+exec /usr/bin/systemctl "$@"
+EOF
+cut_path=/tmp/cut:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+without_the_pc=(bash "$SRC/deploy/set-pg-access.sh" --ax-listen-ip "$address" --ax-client-ip "$client_ip"
+  --control-listen-ip "$address" --control-pc-ip 192.0.2.34 --control-laptop-ip 192.0.2.33
+  --tcad-listen-ip "$address" --tcad-client-ip "$client_ip")
+control_pc_comes_in || fail "the login of the PC does not work"
+! in_box env PATH="$cut_path" "${without_the_pc[@]}" >/dev/null 2>&1 || fail "the run was not cut off"
+control_pc_comes_in || fail "PostgreSQL has read the files, so this test shows nothing"
+in_box "${without_the_pc[@]}" >/dev/null || fail "set-pg-access.sh failed after a run that was cut off"
+! control_pc_comes_in || fail "a run after one that was cut off left the old rules in force"
+[ "$(in_box systemctl show -p MainPID --value postgresql)" = "$pg_pid_before" ] || fail "new rules restarted PostgreSQL"
+
+# The bot's login gets its time limit when it is made, and install.sh gives it to one from before.
+ax_limit() {
+  docker exec -e PGPASSWORD="$ax_pw" "$CLIENT" psql -X -q -At \
+    "host=db-test.example.invalid hostaddr=$address dbname=ssc user=ssc_ax_app sslmode=verify-full sslrootcert=/tmp/ca.crt" \
+    -c "show idle_in_transaction_session_timeout"
+}
+[ "$(ax_limit)" = 30s ] || fail "set-pg-access.sh gave the bot no time limit"
+in_box runuser -u postgres -- psql -X -q -d ssc -c 'alter role ssc_ax_app reset all'
+! verify >/dev/null 2>&1 || fail "verify.py passed although the bot has no time limit"
+in_box bash "$SRC/deploy/install.sh" >/dev/null
+[ "$(ax_limit)" = 30s ] || fail "install.sh gave the bot no time limit"
 
 # Password rotation updates ssc_ax_app without restarting PostgreSQL or rotating ssc_tcad_app.
 old_ax_pw=$ax_pw
@@ -1820,7 +1942,7 @@ part, size = "/rpc/web_paper_upload_part", 3 * 1024 * 1024
 assert ask("POST", part, b"{}", {**headers, "X-SSC-Site-Key": "0" * 64})[0] == 401
 assert ask("GET", part, None, headers)[0] == 405
 assert ask("POST", part, b" " * (size + 1), headers)[0] == 413
-assert ask("POST", "/rpc/web_paper_upload", b" " * 20000, headers)[0] == 413
+assert ask("POST", "/rpc/web_paper_upload", b" " * (300 * 1024), headers)[0] == 413
 
 paper = call("web_paper_create", p_request=str(uuid.uuid4()), p_fields=FIELDS)["id"]
 largest = b"%PDF-" + os.urandom(20 * 1024 * 1024 - 5)
@@ -1931,12 +2053,15 @@ late_ip="${address%.*}.250"
 [ "$late_ip" != "$address" ] && [ "$late_ip" != "$client_ip" ] || late_ip="${address%.*}.249"
 
 in_box ip addr add "${late_ip}/${box_prefix}" dev "$box_iface"
-in_box bash "$SRC/deploy/set-pg-access.sh" \
-  --ax-listen-ip "$address" --ax-client-ip "$client_ip" \
-  --control-listen-ip "$address" --control-pc-ip 192.0.2.33 \
-  --control-listen-ip "$late_ip" --control-laptop-ip "$client_ip" \
-  --tcad-listen-ip "$late_ip" --tcad-client-ip "$client_ip" >/dev/null \
-  || fail "set-pg-access.sh with secondary listen IP failed"
+with_late_ip=(bash "$SRC/deploy/set-pg-access.sh"
+  --ax-listen-ip "$address" --ax-client-ip "$client_ip"
+  --control-listen-ip "$address" --control-pc-ip 192.0.2.33
+  --control-listen-ip "$late_ip" --control-laptop-ip "$client_ip"
+  --tcad-listen-ip "$late_ip" --tcad-client-ip "$client_ip")
+# Here a run dies again. The new address needs a restart, which the next run has to make up for.
+! in_box env PATH="$cut_path" "${with_late_ip[@]}" >/dev/null 2>&1 || fail "the run was not cut off"
+in_box "${with_late_ip[@]}" >/dev/null || fail "set-pg-access.sh with secondary listen IP failed"
+in_box rm -r /tmp/cut
 in_box cat /root/ssc-db-access/control-laptop | docker exec -i "$CLIENT" bash -c '
   read -r PGPASSWORD; export PGPASSWORD
   psql "host=db-test.example.invalid hostaddr=$1 dbname=ssc user=ssc_control_laptop sslmode=verify-full sslrootcert=/tmp/ca.crt" \
