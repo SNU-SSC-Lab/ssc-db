@@ -67,9 +67,10 @@ def back_by_hand() -> None:
     kept = call("select datname from pg_database where datname like 'ssc_old_%%' order by datname desc limit 1")
     guide = (DEPLOY / "README.md").read_text(encoding="utf-8")
     (commands,) = re.findall(r"\n(sudo systemctl stop ssc-postgrest\n.+?systemctl start ssc-postgrest)\n", guide, re.S)
-    commands = re.sub(r"ssc_old_\d+t\d+z", kept, commands)
+    failed = kept.replace("old", "failed")
+    commands = re.sub(r"ssc_failed_\d+t\d+z", failed, re.sub(r"ssc_old_\d+t\d+z", kept, commands))
     shell("bash", "-e", "-c", commands.replace("sudo -u postgres", "runuser -u postgres --").replace("sudo ", ""), cwd="/")
-    shell("runuser", "-u", "postgres", "--", "dropdb", "ssc_failed_restore", cwd="/")
+    shell("runuser", "-u", "postgres", "--", "dropdb", failed, cwd="/")
 
 
 def main() -> None:

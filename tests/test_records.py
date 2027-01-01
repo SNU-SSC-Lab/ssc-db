@@ -48,12 +48,27 @@ class ReadingTest(RecordsTest):
 
     def test_the_bot_in_slack_reads_only_what_everybody_may(self):                              # 03
         self.open()
-        self.open_chat()
-        page, chat = self.assert_saved("sessions", record("s")), self.assert_saved("chat", day("2026-11-20"))
+        self.open("papers", team={"name": "B"})
+        page, running = self.assert_saved("sessions", record("s")), self.assert_saved("papers", record("p"))
+        self.owner.execute("insert into ssc.team_members (team, member_id) values ('B', %s)", (TEAMMATE,))
         for member in (TEAMMATE, OWNER):
-            self.assertEqual(self.read(member, chat)["result"], "ok")
-            self.assertEqual(self.read(member, chat, place="slack"), {"result": "not_found"})
+            self.assertEqual(self.read(member, running)["result"], "ok")
+            self.assertEqual(self.read(member, running, place="slack"), {"result": "not_found"})
             self.assertEqual([found["id"] for found in self.find(member, "title of", place="slack")["records"]], [page])
+
+    def test_the_bot_in_slack_gets_no_talk_at_all(self):                                       # 49
+        self.open()
+        self.open("old-talks", "import")
+        talk = self.assert_saved("old-talks", day("2026-10-01", "old-talks", body="hello Needle"))
+        page = self.assert_saved("sessions", record("s", body="a Needle", related=["old-talks:2026-10-01"]))
+        for member in (MEMBER, OWNER):
+            self.assertEqual([found["id"] for found in self.find(member, "needle")["records"]], [page, talk])
+            for asked, expected in (({}, [page]), ({"p_kind": "chat"}, []), ({"p_kind": "session"}, [page])):
+                found = self.find(member, "needle", place="slack", **asked)
+                self.assertEqual([row["id"] for row in found["records"]], expected)
+            self.assertEqual(self.read(member, talk, place="slack"), {"result": "not_found"})
+            self.assertEqual(self.read(member, page)["related"][0]["id"], talk)
+            self.assertEqual(self.read(member, page, place="slack")["related"], [])
 
     def test_nobody_else_reads_anything(self):                                                  # 04
         self.open()
@@ -144,13 +159,12 @@ class ReadingTest(RecordsTest):
         self.open_chat()
         old = self.assert_saved("old-talks", day("2026-10-01", "old-talks", body="hello Needle"))
         running = self.assert_saved("chat", day("2026-11-20", body="hello Needle"))
-        for member, place, expected in ((MEMBER, "pc", [old]), (MEMBER, "slack", [old]), (TEAMMATE, "pc", [running, old]),
-                                        (TEAMMATE, "slack", [old])):
-            with self.subTest(member=member, place=place):
+        for member, expected in ((MEMBER, [old]), (TEAMMATE, [running, old])):
+            with self.subTest(member=member):
                 for asked in ({}, {"p_kind": "chat"}):
-                    self.assertEqual([row["id"] for row in self.find(member, "needle", place=place, **asked)["records"]], expected)
+                    self.assertEqual([row["id"] for row in self.find(member, "needle", **asked)["records"]], expected)
                 for found in expected:
-                    self.assertEqual(self.read(member, found, place=place)["body"], "hello Needle")
+                    self.assertEqual(self.read(member, found)["body"], "hello Needle")
                     self.assertEqual(self.look(member, found)["body"], "hello Needle")
         self.assertEqual(self.look(MEMBER, running), {"result": "not_found"})
 

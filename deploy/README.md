@@ -34,7 +34,7 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 
 `selftest.sh`는 임시 DB `ssc_test`와 포트 3999의 두 번째 PostgREST를 쓰고, 끝나면 지운다. 동아리 DB는 읽거나 쓰지 않는다.
 
-`verify.py`는 읽기만 하고 세션을 만들지 않는다. `ssc-db-verify.timer`가 매일 아침 8시(KST)에 한 번 돌린다. 설치나 복구가 도는 중일 수 있으므로 10분 뒤와 30분 뒤에 다시 보고, 그때도 틀리면 `ssc-db-verify.service`가 실패로 끝난다. 컨트롤 모듈은 이 실패를 고장으로 알린다. 백업과 파일 정리의 실패는 컨트롤 모듈이 따로 알리므로 여기서는 적기만 한다. 까닭은 `journalctl -u ssc-db-verify`에 있다. 고친 뒤 `systemctl start ssc-db-verify.service`로 다시 돌리면 고장이 닫힌다.
+`verify.py`는 읽기만 하고 세션을 만들지 않는다. `ssc-db-verify.timer`가 매일 아침 8시(KST)에 한 번 돌린다. 설치나 복구가 도는 중일 수 있으므로 10분 뒤와 30분 뒤에 다시 보고, 그때도 틀리면 `ssc-db-verify.service`가 실패로 끝난다. `ssc-infra`의 `machines/db-vm/programs.conf`에 이 타이머가 있으면 컨트롤 모듈이 그 실패를 고장으로 알린다. 백업과 파일 정리의 마지막 실행이 실패한 것은 컨트롤 모듈이 따로 알리므로 여기서는 적기만 한다. 백업이 48시간 넘게 없으면 이 확인도 실패한다. 이 확인이 없던 커밋(`d1f44b1`과 그 앞)으로 돌아갈 때는 먼저 `systemctl disable --now ssc-db-verify.timer`를 돌린다. 그대로 두면 매일 아침 실패한다. 까닭은 `journalctl -u ssc-db-verify`에 있다. 고친 뒤 `systemctl start ssc-db-verify.service`로 다시 돌리면 고장이 닫힌다.
 
 이 확인은 기계 안에서 기계의 열쇠로 묻는다. 밖에서 들어오는 길이 막힌 것과 사이트에 적힌 열쇠가 틀린 것은 보지 못한다.
 
@@ -53,7 +53,7 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 | 파일 주소의 서명 열쇠 | `/etc/ssc-db/nginx-files-key.map` (`0640 root:nginx`). 사이트가 같은 열쇠를 갖는다 |
 | 자동 보안 업데이트 | `/etc/dnf/automatic.conf`와 `dnf-automatic.timer`. 매일 아침 6시와 7시 사이에 보안 업데이트를 넣는다. PostgreSQL도 포함한다. 기계를 재부팅하지는 않는다 |
 | 매일 하는 확인 | `ssc-db-verify.timer`. 매일 아침 8시(KST)에 `deploy/verify.py --daily`를 돌린다 |
-| 시간 제한 | 사이트의 함수 하나는 8초까지(`ssc_web`의 `statement_timeout`), 봇이 함수의 답을 받고 확정하지 않은 채로는 30초까지(`ssc_ax_app`의 `idle_in_transaction_session_timeout`). 값은 `deploy/entrance_lib.py`의 `TIME_LIMITS`에 있다. 멈춘 프로그램이 쥔 잠금을 다른 사람이 끝없이 기다리지 않게 한다. nginx는 10초에 포기하므로 그보다 먼저 끝난다. 시험 모음 전체에서 사이트의 함수 가운데 가장 오래 걸린 것은 4.2초였다 (2027-01-01, 디스크가 여러 번 멈춘 바쁜 컴퓨터에서 잼) |
+| 시간 제한 | 사이트의 함수 하나는 8초까지(`ssc_web`의 `statement_timeout`), 봇이 함수의 답을 받고 확정하지 않은 채로는 30초까지(`ssc_ax_app`의 `idle_in_transaction_session_timeout`). 값은 `deploy/entrance_lib.py`의 `TIME_LIMITS`에 있다. 멈춘 프로그램이 쥔 잠금을 다른 사람이 끝없이 기다리지 않게 한다. nginx는 10초에 포기한다. 8초는 함수가 시작한 뒤부터 센다. 그 앞에 연결을 5초까지 기다릴 수 있어서, 아주 바쁘면 nginx가 포기한 뒤에 저장될 수 있다. 사이트는 5초에 포기하므로 "실패"라고 본 예약이 저장되어 있을 수 있다. 목록을 다시 열면 보인다. 시험 모음 전체에서 사이트의 함수 가운데 가장 오래 걸린 것은 4.2초였다 (2027-01-01, 디스크가 여러 번 멈춘 바쁜 컴퓨터에서 잼) |
 | 로컬 백업 | `/var/backups/ssc-db/local` (`0700 postgres:postgres`). 매일 03:00 KST(`ssc-db-backup.timer`)에 덤프·행 수·권한 복구 대조 후 최근 14개 유지 |
 | 암호화 반출 | `/var/backups/ssc-db/export` (`2750 postgres:ssc-backup` setgid, 파일 `0640`). `/etc/ssc-db/backup-recipient.crt`가 있으면 인증 암호문(`.dump.cms`)과 `.sha256`을 14개 유지. 활동 기록의 파일은 `export/files/`에 암호문 하나씩(`<해시>.cms`, `<해시>.cms.sha256`)과 나간 파일의 목록 `removed` |
 | 반출 전용 계정 | 시스템 사용자 `ssc-backup` (`/sbin/nologin`)과 `/etc/ssh/sshd_config.d/50-ssc-backup.conf` (`ChrootDirectory /var/backups/ssc-db`, `ForceCommand internal-sftp -R`, 공개키 `/etc/ssh/authorized_keys/ssc-backup`) |
@@ -206,14 +206,15 @@ openssl cms -decrypt -binary -inform DER -recip backup-recipient.crt -inkey back
   && ssh <ssh host> "sudo bash /opt/ssc-db/deploy/restore.sh - --sha256 $sha --replace" < plain.dump
 rm -f plain.dump
 
-# 교체 뒤 보존된 ssc_old_<시각>으로 되돌리기 (예: ssc_old_20261227t030000z). 두 번째 줄이 없으면 봇이 새 일을 알리지 않는다
+# 교체 뒤 보존된 ssc_old_<시각>으로 되돌리기 (예: ssc_old_20261227t030000z). 아래 세 줄의 시각을 모두 바꾼다.
+# 두 번째 줄이 없으면 봇이 새 일을 알리지 않는다. ssc_failed_<시각>이 이미 있으면 ssc가 닫힌 채로 멈춘다
 sudo systemctl stop ssc-postgrest
 sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d ssc_old_20261227t030000z -f /opt/ssc-db/deploy/after-restoration.sql
 sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d postgres <<'SQL'
 alter database ssc with allow_connections false;
 select pg_terminate_backend(pid, 5000) from pg_stat_activity where datname = 'ssc' and pid <> pg_backend_pid();
 begin;
-alter database ssc rename to ssc_failed_restore;
+alter database ssc rename to ssc_failed_20261227t030000z;
 alter database ssc_old_20261227t030000z rename to ssc;
 commit;
 SQL

@@ -20,8 +20,9 @@ ALLOWED_LOGIN_ROLES: dict[str, str] = {
 
 # How long a caller may keep the others waiting. A machine that freezes keeps its connection, and with it every lock.
 # The bot commits after the answer of a function has reached it: that pause is limited. The site gets one limit for each
-# function, below the 10 seconds after which nginx gives a call up and the function would go on alone. PostgREST gives
-# every call of the site the settings of ssc_web. deploy/README.md has what the longest call took.
+# function, below the 10 seconds after which nginx gives a call up and the function would go on alone. It counts from the
+# start of the function, and before that a call may wait 5 seconds for a connection. PostgREST gives every call of the
+# site the settings of ssc_web. deploy/README.md has what the longest call took.
 TIME_LIMITS = {
     "ssc_ax_app": ("idle_in_transaction_session_timeout", "30s"),
     "ssc_web": ("statement_timeout", "8s"),
