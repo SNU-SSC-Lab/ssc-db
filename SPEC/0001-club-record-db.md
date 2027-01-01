@@ -75,7 +75,7 @@
 | --- | --- | --- |
 | `ax_register_member`, `ax_set_active` | `p_actor` | 새 부원을 등록하고 `member`의 이메일, 이름, 활성 여부를 바꾼다 |
 | `ax_begin_request` | `p_slack_user_id`, `p_linux_account` | 그 부원의 하루 한도를 쓴다 |
-| `ax_find_records`, `ax_read_record` | `p_asker` | 서버 계정을 적으면 그 부원이 보는 기록을 읽는다. 운영자의 계정이면 모든 기록이다 |
+| `ax_find_records`, `ax_read_record` | `p_asker` | 서버 계정을 적으면 그 부원이 보는 기록을 읽는다. 운영자의 계정이면 모든 기록이다. Slack ID를 적으면 모두가 보는 기록만 나오고 대화는 빠진다 |
 | `ax_open_source`, `ax_drop_source` | `p_linux_account` | admin의 계정을 적으면 `import` 묶음을 넣고 통째로 뺀다 |
 
 예약을 만들거나 바꾸는 `ax_` 함수는 없다.

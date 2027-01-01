@@ -30,7 +30,18 @@ as $$
   select number from ssc.generations where started_on <= p_date order by started_on desc limit 1
 $$;
 
--- What p_me sees, with the generation that its team says, or its source, or its date.
+-- The kinds that the list of the site leaves out, and that the bot in Slack never gets. An owner or above gets one in the
+-- list by asking for it, to take a line out of it, and learns that it is there. Who may read such a record still finds it
+-- with the search of the AI tools on the PC, and web_record opens it.
+create or replace function ssc._kinds_left_out()
+returns text[]
+language sql immutable
+as $$
+  select array['chat']
+$$;
+
+-- What p_me sees, with the generation that its team says, or its source, or its date. Without p_me it is what the bot in
+-- Slack may tell: what every member sees, and no talk.
 create or replace function ssc._readable_records(p_me ssc.members)
 returns table (record ssc.records, generation int)
 language sql stable
@@ -40,7 +51,7 @@ as $$
     left join ssc.teams t on t.name = s.team
     join ssc.records r on r.source = s.name
     left join lateral ssc._generation_on(r.happened_on) by_date on true
-   where ssc._can_read(p_me, s.team)
+   where ssc._can_read(p_me, s.team) and (p_me.id is not null or r.kind <> all(ssc._kinds_left_out()))
 $$;
 
 -- ---------------------------------------------------------------- one record
@@ -100,16 +111,6 @@ as $$
   select p_words is null or strpos(r.words, lower(btrim(p_words))) > 0
 $$;
 
--- The kinds that the list of the site leaves out. An owner or above gets one by asking for it, to take a line out of it,
--- and learns that it is there. Who may read such a record still finds it with the search of the AI tools, and web_record
--- opens it.
-create or replace function ssc._kinds_left_out()
-returns text[]
-language sql immutable
-as $$
-  select array['chat']
-$$;
-
 create or replace function ssc._page(p_me ssc.members, p_generation int, p_kind text, p_words text, p_page int)
 returns jsonb
 language sql stable
@@ -158,7 +159,7 @@ end $$;
 -- ---------------------------------------------------------------- the AI of a member
 
 -- Whether an active member asks, from the account on the PC ('pc') or from Slack ('slack'), and as whom to read.
--- Everybody in a channel reads what the bot answers there, so there it reads as null: only what every member sees.
+-- Everybody in a channel reads what the bot answers there, so there it reads as null: what every member sees, and no talk.
 create or replace function ssc._asker(p_asker text, p_place text, out is_member boolean, out reads_as ssc.members)
 language plpgsql stable
 as $$
