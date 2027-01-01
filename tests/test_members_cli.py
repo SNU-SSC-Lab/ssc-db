@@ -11,7 +11,7 @@ from psycopg.conninfo import make_conninfo
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "deploy"))
 
 import members_lib  # noqa: E402
-from stack import TcadTest  # noqa: E402
+from stack import TcadTest, digest  # noqa: E402
 
 TOP = "U0TOP01\ttop@example.com\tTop\tssc01\tsuperadmin\n"
 
@@ -159,8 +159,27 @@ class CommandTest(TcadTest):
                          ["U0M02: unchanged: role=admin, account=ssc07, active=yes"])
         self.members("set", "U0M02", "--account", "ssc01", refused="U0M02: linux_account belongs to another member")
         self.members("set", "U0M02", "--account", "root", refused="invalid linux_account")
-        self.members("set", "U0M02", refused="name at least one of --account, --role and --active")
+        self.members("set", "U0M02", refused="name at least one of --account, --role, --active and --unlink-google")
         self.members("set", "U0M77", "--active", "no", refused="U0M77 is not a member")
+
+    def test_a_member_with_a_new_google_account_comes_in_again(self):
+        self.member(1, role="superadmin")
+        self.member(2)
+        held = self.reserve(2, 1, 2)
+
+        def login(google_sub: str) -> str:
+            return self.call("web_login", p_email="m02@example.com", p_google_sub=google_sub,
+                             p_token_hash=digest(google_sub), p_ttl="7 days")
+        self.assertEqual((login("the-old-one"), login("the-new-one")), ("ok", "account_mismatch"))
+        self.assertEqual(self.members("set", "U0M02", "--unlink-google"),
+                         ["U0M02: updated (google_sub): role=member, account=ssc02, active=yes"])
+        self.assertEqual(self.call("web_session", p_token_hash=digest("the-old-one")), [])
+        self.assertEqual((login("the-new-one"), login("the-old-one")), ("ok", "account_mismatch"))
+        self.assertEqual([r["id"] for r in self.mine(2)], [held])
+        self.assertEqual(self.owner.execute("select actor, action, detail -> 'fields' from ssc.member_events order by id").fetchall(), [
+            ("web:login", "google_linked", None), ("cli:tester", "updated", ["google_sub"]), ("web:login", "google_linked", None)])
+        self.assertEqual(self.members("set", "U0M01", "--unlink-google"),
+                         ["U0M01: unchanged: role=superadmin, account=ssc01, active=yes"])
 
     def test_list_shows_emails_and_slack_ids_only_with_full(self):
         self.members("import", roster=TOP + "U0M02\tm02@example.com\tTwo\t\t\tDigital\t1\n")

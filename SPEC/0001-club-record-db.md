@@ -62,7 +62,7 @@
 - **`ax_register_member`와 `ax_set_active`의 `p_actor`는 단추를 누른 사람의 Slack ID다.** 활성인 운영자가 아니면 `42501`이다. DB는 봇이 적은 ID가 맞는지 모른다. 그래서 **누구의 ID든 `owner`의 권한까지만 쳐 준다.** 봇은 `member`만 바꾼다. `owner` 이상은 사이트나 `deploy/members.sh`로 바꾸고, 그 이메일은 `deploy/members.sh`로만 바뀐다.
 - `deploy/members.sh`는 DB 기계의 root가 돌린다. superadmin이 할 수 있는 일을 모두 할 수 있고, 활성인 superadmin이 남아야 하는 것도 같다. 그래서 빈 DB에 처음 넣는 명단에는 superadmin이 있어야 한다.
 - 이메일과 서버 계정은 한 사람의 것이다. 한 명단 안에서 두 사람이 서로 맞바꾸는 것은 된다. 한 명단에 같은 사람은 한 번만 나온다.
-- 비활성이 되면 세션이 지워진다. 비활성이 되거나 서버 계정을 잃으면 예약도 끝난다. 비활성이 되면 아직 받지 않은 FPGA 보드의 예약도 취소된다. 이메일이 바뀌어도 세션이 지워지고, 다음 로그인에서 Google 계정을 다시 연결한다.
+- 비활성이 되면 세션이 지워진다. 비활성이 되거나 서버 계정을 잃으면 예약도 끝난다. 비활성이 되면 아직 받지 않은 FPGA 보드의 예약도 취소된다. 이메일이 바뀌어도 세션이 지워지고, 다음 로그인에서 Google 계정을 다시 연결한다. 이메일은 그대로인데 Google 계정만 새로 만든 부원에게는 `deploy/members.sh set <Slack_ID> --unlink-google`이 같은 일을 한다. 사이트와 봇은 이 연결을 풀 수 없다.
 - 변경은 한 번에 하나씩 된다. 모두 `machines`의 행을 먼저 잠근다. 바꾸는 사람의 단계는 잠근 뒤에 다시 읽는다.
 - 분과(`division`, 50자까지)와 기수(`generation`, 1부터 99)는 비어 있어도 된다.
 - 바뀔 때마다 `member_events`에 한 줄이 남는다. `action`은 `registered`, `updated`, `activated`, `deactivated`이고 `detail.fields`가 바뀐 열의 이름이다. `detail.old_role`과 `detail.role`은 바뀌기 전과 뒤의 단계다. 새 부원이면 `old_role`이 `null`이고, 2026-12-31보다 오래된 줄에는 `old_role`이 없다. 이메일과 이름의 값은 적지 않는다. 첫 로그인은 `google_linked`로 남는다.
@@ -114,7 +114,7 @@ DB 구조.
 
 ## 수락 기준
 
-01~16은 HTTP(PostgREST)로 확인한다. 증거는 `tests/test_contract.py`의 테스트 이름이다. 2026-12-25에 일회용 PostgreSQL 16에서 통과했다. 17~20은 소유자의 SQL 연결로 확인한다. 2026-12-26에 같은 환경에서 통과했다. 15, 16과 21~28은 `tests/test_members.py`와 `tests/test_members_cli.py`에도 있고 2026-12-29에 통과했다. 29부터는 2026-12-31에 통과했다. 운영 DB에서 확인한 것은 아니다.
+01~16은 HTTP(PostgREST)로 확인한다. 증거는 `tests/test_contract.py`의 테스트 이름이다. 2026-12-25에 일회용 PostgreSQL 16에서 통과했다. 17~20은 소유자의 SQL 연결로 확인한다. 2026-12-26에 같은 환경에서 통과했다. 15, 16과 21~28은 `tests/test_members.py`와 `tests/test_members_cli.py`에도 있고 2026-12-29에 통과했다. 29~34는 2026-12-31에, 35는 2027-01-01에 통과했다. 운영 DB에서 확인한 것은 아니다.
 
 | ID | Given / When | Then | 검증 증거 |
 | --- | --- | --- | --- |
@@ -152,6 +152,7 @@ DB 구조.
 | 32 | 앞 커밋의 함수가 남은 DB에 실행기를 돌린다. `op_update_member`를 옛 인자로도 새 인자로도 부른다 | 옛 함수가 없어지고 두 가지 모두 같은 함수에 닿는다 | `test_the_functions_of_earlier_commits_go_and_the_callers_of_then_still_work` |
 | 33 | 여러 단계의 사람이 바뀐 뒤 `ax_member_events`를 처음부터, 한 줄씩 읽는다. `operator`가 적힌 옛 줄도 있다 | 운영자의 권한에 닿은 일만 빠짐없이 온다 | `test_the_bot_hears_of_every_change_to_the_rights_of_an_owner_or_above`, `test_events_from_before_do_not_stop_the_feed` |
 | 34 | 운영자, 부원, 모르는 세션이 `op_history`를 부른다 | 운영자에게만 새 줄부터 온다. 나머지는 `42501` | `test_owners_and_above_read_the_last_changes_of_members_and_records` |
+| 35 | 다른 Google 계정으로 로그인하면 `account_mismatch`인 부원에게 `members.sh set --unlink-google`을 돌린다 | 전 세션이 끝난다. 새 계정의 로그인은 `ok`이고 그 뒤로 전 계정이 `account_mismatch`다. 예약은 남는다 | `test_a_member_with_a_new_google_account_comes_in_again` |
 
 ## rollout·rollback·관측
 
