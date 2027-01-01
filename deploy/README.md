@@ -164,7 +164,7 @@ sudo -u postgres bash /opt/ssc-db/deploy/restore-check.sh /var/backups/ssc-db/lo
 새 기계에서는 먼저 `deploy/install.sh`로 PostgreSQL, PostgREST, 역할(`ssc_web`, `ssc_ax`, `ssc_tcad`, `ssc_control`, `web_anon`, `ssc_rest`)을 세운 뒤 `deploy/restore.sh`를 실행한다(`restore.sh`는 역할을 새로 정의하지 않고 없으면 `install.sh`를 먼저 실행하라고 알린 뒤 멈춘다).
 
 1. 운영 DB `ssc`를 먼저 지우지 않는다. 새 스테이징 DB `ssc_restore_<시각>_<pid>` (`UTF8`, `C.UTF-8`, `template0`)에 `pg_restore --exit-on-error --single-transaction`으로 복구한다. 덤프 손상이나 오류 시 운영 `ssc`와 `ssc-postgrest`는 그대로 남고 임시 스테이징 DB만 삭제된다.
-2. 스테이징 DB에서 체크아웃의 `migrations/`와 스키마 버전을 대조한다. 체크아웃에 없는 **더 새 migration**이 든 덤프는 교체 전에 거절한다. 형제 `.sha256`과 `.counts`가 있으면 덤프 파일의 해시·행 수·migration·`DEPLOYED_COMMIT`을 확인한다(체크아웃과 `DEPLOYED_COMMIT`이 다르더라도 migration이 호환되면 안내만 출력하고 진행한다. 형제 파일이 없으면 생략 사실을 출력한다). 더 오래된 덤프면 스테이징 DB에 밀린 migration을 먼저 적용한다. 함수는 덤프의 것을 쓰지 않고 체크아웃의 `functions/`를 언제나 다시 넣는다. 체크아웃에 없는 함수가 덤프에 있으면 교체 전에 멈춘다. 그다음 전체 권한 불변식을 검사한 뒤 **교체 전에 스테이징 DB에서 `TRUNCATE TABLE ssc.sessions`**로 과거 세션을 비운다.
+2. 스테이징 DB에서 체크아웃의 `migrations/`와 스키마 버전을 대조한다. 체크아웃에 없는 **더 새 migration**이 든 덤프는 교체 전에 거절한다. 형제 `.sha256`과 `.counts`가 있으면 덤프 파일의 해시·행 수·migration·`DEPLOYED_COMMIT`을 확인한다(체크아웃과 `DEPLOYED_COMMIT`이 다르더라도 migration이 호환되면 안내만 출력하고 진행한다. 형제 파일이 없으면 생략 사실을 출력한다). 더 오래된 덤프면 스테이징 DB에 밀린 migration을 먼저 적용한다. 함수는 덤프의 것을 쓰지 않고 체크아웃의 `functions/`를 언제나 다시 넣는다. 체크아웃에 없는 함수가 덤프에 있으면 교체 전에 멈춘다. 그다음 전체 권한 불변식을 검사한 뒤 **교체 전에 스테이징 DB에서 `TRUNCATE TABLE ssc.sessions`**로 과거 세션을 비운다. 이어서 `after-restoration.sql`이 고장, 예약, 보드, 부원의 일의 번호를 지금 시각의 초로 올린다. 봇은 자기가 마지막으로 읽은 번호보다 큰 것만 알리므로, 덤프의 번호로 이어 가면 새 일이 조용히 지나간다. 기계의 마지막 보고 시각도 지금으로 옮겨서, 살아 있는 기계를 '응답 없음'으로 알리지 않는다.
 3. 검증을 통과한 뒤에만 `ssc-postgrest`를 멈춘다. 그다음 지금의 `ssc`로 `files.py run --only-withdrawn`을 돌려, owner가 방금 내린 파일까지 디스크에서 지우고 `removed`에 적는다. 지금의 `ssc`가 쓰지 않는 파일은 덤프가 쓸 수 있으므로 남긴다. 적지 못하면 DB를 바꾸지 않고 멈춘다. 지금의 `ssc`가 고칠 수 없게 망가졌으면 `--live-is-broken`을 준다. 이때는 마지막으로 `files.py`가 돈 뒤에 내린 파일이 돌아올 수 있으므로 사이트에서 다시 내린다. 그다음 단일 트랜잭션으로 기존 `ssc`를 `ssc_old_<시각>`으로 보존하면서 스테이징 DB를 `ssc`로 교체한다(`--replace` 없이 기존 `ssc`가 있으면 거절, 동시 실행은 `flock -n`으로 즉시 거절). 교체 직후 옛 DB 이름과 끝날 때 남아 있는 모든 `ssc_old_*` 목록을 출력하고 `deploy/install.sh`로 PostgREST 재시작과 `deploy/verify.py`를 마무리한다.
 4. 덤프에는 JWT 비밀키(`/etc/ssc-db/jwt.jwks`)와 사이트의 키(`/etc/ssc-db/nginx-site-key.map`)가 들어 있지 않으므로 새 기계에서 `install.sh`가 새로 만든 비밀키를 시크릿 저장소와 사이트에 맞춘다. 덤프 시점 이후의 부원 비활성화·역할 변경은 운영진이 다시 적용하고, 확인이 끝나면 보존된 `ssc_old_<시각>`을 수동으로 `DROP DATABASE`한다.
 
@@ -182,8 +182,9 @@ openssl cms -decrypt -binary -inform DER -recip backup-recipient.crt -inkey back
   && ssh <ssh host> "sudo bash /opt/ssc-db/deploy/restore.sh - --sha256 $sha --replace" < plain.dump
 rm -f plain.dump
 
-# 교체 뒤 보존된 ssc_old_<시각>으로 되돌리기 (예: ssc_old_20261227t030000z)
+# 교체 뒤 보존된 ssc_old_<시각>으로 되돌리기 (예: ssc_old_20261227t030000z). 두 번째 줄이 없으면 봇이 새 일을 알리지 않는다
 sudo systemctl stop ssc-postgrest
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d ssc_old_20261227t030000z -f /opt/ssc-db/deploy/after-restoration.sql
 sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d postgres <<'SQL'
 alter database ssc with allow_connections false;
 select pg_terminate_backend(pid, 5000) from pg_stat_activity where datname = 'ssc' and pid <> pg_backend_pid();
@@ -239,7 +240,7 @@ bash deploy/test.sh                                    # Rocky 10
 bash deploy/test.sh rockylinux/rockylinux:9-ubi-init   # Rocky 9
 ```
 
-systemd가 도는 컨테이너에서 설치, 두 번째 실행, `selftest.sh`, 재시작 전에 끊긴 설치, `push.sh`(설치 스크립트가 없는 커밋, 끊긴 전송, 정상 전송), 재부팅, 다른 기계에서의 포트 확인을 차례로 한다. 활동 기록의 파일은 `deploy/test-files.py`가 컨테이너 안에서 시험한다. 컨테이너 안에서는 SELinux가 꺼져 있다. 그래서 실제 기계에서는 위의 두 확인을 따로 돌린다.
+systemd가 도는 컨테이너에서 설치, 두 번째 실행, `selftest.sh`, 재시작 전에 끊긴 설치, `push.sh`(설치 스크립트가 없는 커밋, 끊긴 전송, 정상 전송), 재부팅, 다른 기계에서의 포트 확인을 차례로 한다. 활동 기록의 파일은 `deploy/test-files.py`가, 복구한 뒤의 봇의 알림은 `deploy/test-restoration.py`가 컨테이너 안에서 시험한다. 컨테이너 안에서는 SELinux가 꺼져 있다. 그래서 실제 기계에서는 위의 두 확인을 따로 돌린다.
 
 ### 컨트롤 모듈 전용 접속
 

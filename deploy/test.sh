@@ -869,12 +869,12 @@ in_box runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d ssc \
 # after the swap causes this test to fail deterministically.
 docker exec -i "$BOX" bash -c 'mkdir -p /tmp/fail-swap && cat > /tmp/fail-swap/runuser && chmod 0755 /tmp/fail-swap/runuser' <<'EOF'
 #!/bin/sh
-# Intercept the stdin-driven rename transaction (psql call with no -c flag); pass all other calls through.
+# Intercept the stdin-driven rename transaction (psql call with no -c or -f flag); pass all other calls through.
 is_psql=0
 has_c=0
 for arg in "$@"; do
   [ "$arg" = "psql" ] && is_psql=1
-  [ "$arg" = "-c" ] && has_c=1
+  [ "$arg" = "-c" ] || [ "$arg" = "-f" ] && has_c=1
 done
 if [ "$is_psql" = 1 ] && [ "$has_c" = 0 ]; then
   stage_db=$(/usr/sbin/runuser -u postgres -- /usr/bin/psql -X -q -At -d postgres \
@@ -1337,6 +1337,9 @@ verify >/dev/null || fail "verify.py failed after streaming restore"
 step "files of the records: the disk, the signed addresses, the backup and a restoration (deploy/test-files.py)"
 in_box "$SRC/.venv/bin/python" "$SRC/deploy/test-files.py" /tmp/cms-keys/backup.key /tmp/cms-keys/backup.crt \
   || fail "deploy/test-files.py failed"
+
+step "a restoration does not silence the bot (deploy/test-restoration.py)"
+in_box "$SRC/.venv/bin/python" "$SRC/deploy/test-restoration.py" || fail "deploy/test-restoration.py failed"
 
 # Clean up test keys, sshd, and ssc_old_* before push.sh/reboot steps.
 in_box bash -c '
