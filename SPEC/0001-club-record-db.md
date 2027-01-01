@@ -39,7 +39,7 @@
 | `web_logout` | `ssc_web` | 세션을 지운다 |
 | `op_members` | `ssc_web` | 운영자의 세션이면 부원 목록 |
 | `op_update_member` | `ssc_web` | 운영자의 세션이면 단계, 서버 계정, 활성 여부, 분과, 기수를 바꾼다. 다섯 값을 모두 보내고, 빈 값은 그 칸을 비운다. 마지막 인자 `p_updated_at`은 보내지 않아도 된다. 화면을 만들 때 `op_members`가 준 `updated_at`을 글자 그대로 보내면, 그 뒤에 바뀐 부원은 바꾸지 않고 `changed`라고 답한다. 결과는 `updated`, `unchanged`, `not_found`, `changed`, `account_taken`, `last_operator` |
-| `op_history` | `ssc_web` | 운영자의 세션이면 최근에 바뀐 일. 아래의 [바뀐 일을 읽기](#바뀐-일을-읽기). `deploy/nginx-ssc-db.conf`가 아직 이 이름을 열지 않아서 사이트는 부를 수 없다 |
+| `op_history` | `ssc_web` | 운영자의 세션이면 최근에 바뀐 일. 아래의 [바뀐 일을 읽기](#바뀐-일을-읽기) |
 
 ### 부원의 단계
 

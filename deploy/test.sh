@@ -331,7 +331,7 @@ fi
 in_box mv /tmp/good-nginx-ssc-db.conf "$SRC/deploy/nginx-ssc-db.conf"
 in_box nginx -t >/dev/null || fail "nginx -t failed after rollback"
 
-# 3. nginx boundary checks: allowlisted RPCs reachable, 32 KiB 413, valid burst 429,
+# 3. nginx boundary checks: allowlisted RPCs reachable, 300 KiB 413, valid burst 429,
 #    400 r/s invalid-site-key fake-token flood does NOT starve 30 valid site requests,
 #    /healthz 502 when PostgREST stopped, access log leaks 0 secrets, and 200-call perf + RSS.
 # Confirm nginx strips X-SSC-Site-Key before proxying to PostgREST.
@@ -372,14 +372,14 @@ r_hm = conn.getresponse()
 r_hm.read()
 assert r_hm.status == 405, f"POST /healthz returned {r_hm.status}"
 
-# 32 KiB body -> 413.
-big_body = json.dumps({"p_token_hash": "\\x" + tok_seed, "pad": "A" * 32768}).encode()
+# 300 KiB body -> 413.
+big_body = json.dumps({"p_token_hash": "\\x" + tok_seed, "pad": "A" * 300 * 1024}).encode()
 conn.request("POST", "/rpc/web_session", body=big_body, headers={
     "Content-Type": "application/json", "Authorization": f"Bearer {web}", "X-SSC-Site-Key": site_key,
 })
 r_big = conn.getresponse()
 r_big.read()
-assert r_big.status == 413, f"32 KiB body expected 413, got {r_big.status}"
+assert r_big.status == 413, f"300 KiB body expected 413, got {r_big.status}"
 conn.close()
 
 # Valid site-key 80-POST burst -> triggers 429 (some 200, some 429).
