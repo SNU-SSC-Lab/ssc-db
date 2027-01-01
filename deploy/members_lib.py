@@ -119,8 +119,10 @@ def set_member(conn: psycopg.Connection, args: argparse.Namespace) -> None:
         change["role"] = args.role
     if args.active:
         change["active"] = args.active == "yes"
+    if args.unlink_google:
+        change["google_sub"] = None
     if not change:
-        raise ValueError("name at least one of --account, --role and --active")
+        raise ValueError("name at least one of --account, --role, --active and --unlink-google")
     if not conn.execute("select from ssc.members where slack_user_id = %s", (args.slack_user_id,)).rowcount:
         raise ValueError(f"{args.slack_user_id} is not a member")
     change_members(conn, args.user, {args.slack_user_id: {"slack_user_id": args.slack_user_id, **change}})
@@ -142,6 +144,8 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     command.add_argument("--account", type=str.lower, metavar="sscNN|none")
     command.add_argument("--role", type=str.lower, choices=ROLES)
     command.add_argument("--active", type=str.lower, choices=("yes", "no"))
+    command.add_argument("--unlink-google", action="store_true",
+                         help="forget the Google account and end the sessions; the next login links the account that comes")
     command.set_defaults(run=set_member)
     return parser.parse_args(argv)
 

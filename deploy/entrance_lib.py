@@ -18,6 +18,16 @@ ALLOWED_LOGIN_ROLES: dict[str, str] = {
     "ssc_control_worker": "ssc_control",
 }
 
+# How long a caller may keep the others waiting. A machine that freezes keeps its connection, and with it every lock.
+# The bot commits after the answer of a function has reached it: that pause is limited. The site gets one limit for each
+# function, below the 10 seconds after which nginx gives a call up and the function would go on alone. It counts from the
+# start of the function, and before that a call may wait 5 seconds for a connection. PostgREST gives every call of the
+# site the settings of ssc_web. deploy/README.md has what the longest call took.
+TIME_LIMITS = {
+    "ssc_ax_app": ("idle_in_transaction_session_timeout", "30s"),
+    "ssc_web": ("statement_timeout", "8s"),
+}
+
 
 def validate_ipv4(value: str, label: str = "ip") -> str:
     """Validate a concrete unicast non-loopback IPv4 host address (no CIDR or whitespace)."""
@@ -178,6 +188,22 @@ def render_nonlocal_bind_sysctl() -> str:
     )
 
 
+def missing_time_limits(conn) -> list[tuple[str, str, str]]:
+    """The role, the setting and the value of each of TIME_LIMITS that does not hold. The bot has no login at first."""
+    settings = dict(conn.execute("select rolname::text, coalesce(rolconfig, '{}') from pg_roles where rolname = any(%s)",
+                                 (list(TIME_LIMITS),)))
+    return [(role, name, value) for role, (name, value) in TIME_LIMITS.items()
+            if role in settings and f"{name}={value}" not in settings[role]]
+
+
+def set_time_limits(conn) -> None:
+    from psycopg import sql
+
+    for role, name, value in missing_time_limits(conn):
+        conn.execute(sql.SQL("alter role {} set {} = {}").format(
+            sql.Identifier(role), sql.Identifier(name), sql.Literal(value)))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="entrance_lib.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -205,6 +231,9 @@ def main(argv: list[str] | None = None) -> int:
     p_role.add_argument("--group-role", required=True)
     p_role.add_argument("--set-password-stdin", action="store_true")
 
+    p_limits = sub.add_parser("time-limits")
+    p_limits.add_argument("--check", action="store_true", help="say which one is missing, and set none")
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "render-pg-access":
@@ -229,6 +258,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "check-local-ips":
             check_local_ips(args.ips)
             return 0
+
+        if args.cmd == "time-limits":
+            import psycopg
+
+            with psycopg.connect("postgresql:///postgres?host=/run/postgresql") as conn:
+                if not args.check:
+                    set_time_limits(conn)
+                missing = missing_time_limits(conn)
+            for role, name, value in missing:
+                print(f"entrance_lib: {role} has no {name} of {value}", file=sys.stderr)
+            return 1 if missing else 0
 
         if args.cmd == "ensure-login-role":
             import psycopg
@@ -265,6 +305,7 @@ def main(argv: list[str] | None = None) -> int:
                     conn.execute(
                         sql.SQL("grant {} to {}").format(sql.Identifier(group_role), sql.Identifier(login_role))
                     )
+                    set_time_limits(conn)
                     conn.commit()
             except psycopg.Error as exc:
                 raise ValueError(f"database error: {exc}") from exc

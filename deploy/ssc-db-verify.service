@@ -1,0 +1,15 @@
+[Unit]
+Description=Check that the machine of the SSC club record database gives the answers that it should
+Documentation=https://github.com/SNU-SSC-Lab/ssc-db
+After=postgresql.service ssc-postgrest.service nginx.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1h
+# An installation, a restoration or a boot can be under way. So only what is still wrong half an hour later counts.
+ExecStart=/usr/bin/bash -c 'for pause in 10m 20m 0; do /opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy/verify.py --daily && exit; sleep $$pause; done; exit 1'
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes

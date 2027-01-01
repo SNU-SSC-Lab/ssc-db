@@ -60,7 +60,8 @@ as $$
 $$;
 
 -- Writes a member, and what follows: without the right to reserve no reservation stays. Without activity no session
--- stays, nor with a new email, which may belong to a different Google account: that one is linked at the next login.
+-- stays, nor with a new email, which may belong to a different Google account, nor when deploy/members.sh takes the
+-- link to the Google account away. The next login links the account that comes then.
 create or replace function ssc._write_member(m ssc.members, p_fields text[], p_actor text)
 returns void
 language plpgsql volatile
@@ -68,11 +69,12 @@ as $$
 declare
   v_id bigint;
   v_old_role ssc.member_role := (select role from ssc.members where id = m.id);
+  v_forgets_google boolean := p_fields && array['email', 'google_sub'];
 begin
   update ssc.members
      set email = m.email, display_name = m.display_name, role = m.role, linux_account = m.linux_account,
          active = m.active, division = m.division, generation = m.generation,
-         google_sub = case when email = m.email then google_sub end,
+         google_sub = case when not v_forgets_google then google_sub end,
          updated_at = now(), updated_by = p_actor
    where id = m.id returning id into v_id;
   if not found then
@@ -82,7 +84,7 @@ begin
             p_actor)
     returning id into v_id;
   end if;
-  if not m.active or 'email' = any(p_fields) then
+  if not m.active or v_forgets_google then
     delete from ssc.sessions where member_id = v_id;
   end if;
   if not ssc._may_reserve(v_id) then
