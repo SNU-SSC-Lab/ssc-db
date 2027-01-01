@@ -57,13 +57,14 @@ verify() { in_box "$SRC/.venv/bin/python" "$SRC/deploy/verify.py"; }
 fingerprint() {
   in_box bash -c "
     systemctl show -p ActiveEnterTimestampMonotonic postgresql ssc-postgrest nginx ssc-db-backup.timer \
-      ssc-db-files.timer dnf-automatic.timer
+      ssc-db-files.timer ssc-db-verify.timer dnf-automatic.timer
     sha256sum /etc/ssc-db/postgrest.env /etc/ssc-db/jwt.jwks /etc/ssc-db/nginx-site-key.map \
       /etc/ssc-db/nginx-files-key.map \
       /etc/systemd/system/ssc-postgrest.service \
       /etc/nginx/nginx.conf /etc/nginx/conf.d/ssc-db.conf \
       /etc/systemd/system/ssc-db-backup.service /etc/systemd/system/ssc-db-backup.timer \
       /etc/systemd/system/ssc-db-files.service /etc/systemd/system/ssc-db-files.timer \
+      /etc/systemd/system/ssc-db-verify.service /etc/systemd/system/ssc-db-verify.timer \
       /etc/ssh/sshd_config.d/50-ssc-backup.conf \
       /etc/dnf/automatic.conf \
       /usr/local/bin/postgrest /usr/local/bin/uv
@@ -113,10 +114,10 @@ step "first install"
 in_box bash "$SRC/deploy/install.sh"
 
 step "all services and timers run now and are enabled for the next boot"
-units="postgresql ssc-postgrest nginx ssc-db-backup.timer ssc-db-files.timer"
+units="postgresql ssc-postgrest nginx ssc-db-backup.timer ssc-db-files.timer ssc-db-verify.timer"
 [ "$(in_box systemctl is-active $units | sort -u)" = active ] || fail "a service or timer is not active"
 [ "$(in_box systemctl is-enabled $units | sort -u)" = enabled ] || fail "a service or timer is not enabled"
-verify_out=$(in_box bash -c 'systemd-analyze verify /etc/systemd/system/ssc-db-{backup,files}.{service,timer}' 2>&1) || fail "systemd-analyze verify failed: $verify_out"
+verify_out=$(in_box bash -c 'systemd-analyze verify /etc/systemd/system/ssc-db-{backup,files,verify}.{service,timer}' 2>&1) || fail "systemd-analyze verify failed: $verify_out"
 [ -z "$verify_out" ] || fail "systemd-analyze verify warned: $verify_out"
 
 step "security updates install themselves, and nothing reboots the machine"
@@ -143,6 +144,36 @@ in_box bash -c '
   systemctl start ssc-db-files.timer
 '
 verify >/dev/null || fail "verify.py failed with ssc-db-files.timer on"
+
+step "the daily check gives a disturbance time to pass, fails when it stays, and leaves nothing behind"
+in_box bash -c 'sed -i "s/in 10m 20m 0;/in 3 3 0;/" /etc/systemd/system/ssc-db-verify.service && systemctl daemon-reload'
+in_box grep -q 'in 3 3 0;' /etc/systemd/system/ssc-db-verify.service || fail "the pauses of the daily check were not shortened"
+traces() { in_box bash -c "find /etc/ssc-db /run/ssc-db /tmp 2>/dev/null; runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.sessions'"; }
+before=$(traces)
+in_box systemctl start ssc-db-verify.service || fail "the daily check failed on a machine that is well: $(in_box journalctl -u ssc-db-verify -n 60 --no-pager)"
+[ "$before" = "$(traces)" ] || fail "the daily check left something behind"
+in_box systemctl stop ssc-db-files.timer
+in_box systemctl start --no-block ssc-db-verify.service
+wait_for 30 in_box bash -c 'journalctl -u ssc-db-verify | grep -q "FAIL  ssc-db-files.timer is off"'
+in_box systemctl start ssc-db-files.timer
+wait_for 30 in_box bash -c '[ "$(systemctl show -P ActiveState ssc-db-verify)" = inactive ]' || fail "the daily check does not end"
+[ "$(in_box systemctl show -P Result ssc-db-verify)" = success ] || fail "a disturbance that passed made the daily check fail"
+in_box systemctl stop ssc-db-files.timer
+! in_box systemctl start ssc-db-verify.service 2>/dev/null || fail "the daily check passed although a fault stayed"
+in_box systemctl is-failed -q ssc-db-verify || fail "the control module would not see that the daily check failed"
+in_box systemctl start ssc-db-files.timer
+# The control module reports a failed backup by itself.
+in_box bash -c '
+  mkdir /etc/systemd/system/ssc-db-backup.service.d
+  printf "[Service]\nExecStart=\nExecStart=/bin/false\n" > /etc/systemd/system/ssc-db-backup.service.d/test.conf
+  systemctl daemon-reload
+  ! systemctl start ssc-db-backup.service 2>/dev/null
+'
+! verify >/dev/null || fail "verify.py passed although the last backup failed"
+in_box systemctl start ssc-db-verify.service || fail "the daily check reports the failed backup a second time"
+in_box bash -c 'rm -r /etc/systemd/system/ssc-db-backup.service.d && systemctl daemon-reload && systemctl reset-failed ssc-db-backup'
+in_box bash "$SRC/deploy/install.sh" >/dev/null
+in_box cmp "$SRC/deploy/ssc-db-verify.service" /etc/systemd/system/ssc-db-verify.service || fail "install.sh kept a changed daily check"
 
 step "the database is UTF8 although this image sets no locale"
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'show server_encoding')" = UTF8 ] || fail "the database is not UTF8"
@@ -479,6 +510,14 @@ in_box systemctl stop ssc-postgrest
   || fail "/healthz did not return 502 while PostgREST was stopped"
 in_box systemctl start ssc-postgrest
 wait_for 30 verify
+
+step "somebody who asks for /healthz all the time does not make a check or an installation fail"
+docker exec -d "$BOX" curl -s -o /dev/null 'http://127.0.0.1:8080/healthz?[1-100000000]'
+sleep 1
+[ "$(in_box curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/healthz)" = 429 ] || fail "the flood does not use up the limit of /healthz"
+verify >/dev/null || fail "verify.py failed because somebody asks for /healthz all the time"
+in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "install.sh failed because somebody asks for /healthz all the time"
+in_box pkill curl
 
 run_backup_service() {
   if ! in_box systemctl start ssc-db-backup.service; then
@@ -1217,6 +1256,7 @@ fi
 in_box rm -f /etc/ssh/sshd_config.d/00-shadow-test.conf
 in_box bash "$SRC/deploy/install.sh" >/dev/null || fail "install.sh failed after restoring sshd Include"
 verify >/dev/null || fail "verify.py failed after restoring sshd Include"
+in_box timeout 60 systemctl start ssc-db-verify.service || fail "the daily check failed where sshd runs"
 
 # Live sshd SFTP chroot test (positive /export get + 8 negative checks using explicit if-then-exit assertions).
 docker exec -i "$BOX" bash -s -- "$(basename "$latest_cms")" "$(basename "$latest_local")" <<'EOF'

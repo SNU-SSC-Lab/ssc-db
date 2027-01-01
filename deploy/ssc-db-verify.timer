@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the machine of the SSC club record database every morning
+Documentation=https://github.com/SNU-SSC-Lab/ssc-db
+
+[Timer]
+# After the backup of the night and the security updates of the morning.
+OnCalendar=*-*-* 08:00:00 Asia/Seoul
+Persistent=true
+
+[Install]
+WantedBy=timers.target

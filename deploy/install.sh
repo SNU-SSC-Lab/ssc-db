@@ -42,6 +42,8 @@ BACKUP_TIMER=ssc-db-backup.timer
 FILES=/srv/ssc/files
 FILES_SERVICE=ssc-db-files.service
 FILES_TIMER=ssc-db-files.timer
+VERIFY_SERVICE=ssc-db-verify.service
+VERIFY_TIMER=ssc-db-verify.timer
 PYTHON=/usr/bin/python3.12
 UV=/usr/local/bin/uv
 POSTGREST=/usr/local/bin/postgrest
@@ -249,7 +251,7 @@ elif [ -e "$NGINX_RELOAD_PENDING" ]; then
 fi
 rm -f "$NGINX_RELOAD_PENDING"
 
-step "backup and files of the records"
+step "backup, files of the records and the daily check"
 id -u "$BACKUP_USER" >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin "$BACKUP_USER"
 install -d -m 0755 -o root -g root "$BACKUP_ROOT"
 install -d -m 0700 -o postgres -g postgres "$BACKUP_LOCAL" "$BACKUP_LOCAL/failed"
@@ -321,14 +323,14 @@ if command -v sshd >/dev/null 2>&1; then
   fi
 fi
 backup_reload=0
-for unit in "$BACKUP_SERVICE" "$BACKUP_TIMER" "$FILES_SERVICE" "$FILES_TIMER"; do
+for unit in "$BACKUP_SERVICE" "$BACKUP_TIMER" "$FILES_SERVICE" "$FILES_TIMER" "$VERIFY_SERVICE" "$VERIFY_TIMER"; do
   if ! same_content "deploy/$unit" "/etc/systemd/system/$unit"; then
     install -m 0644 "deploy/$unit" "/etc/systemd/system/$unit"
     backup_reload=1
   fi
 done
 [ "$backup_reload" = 0 ] || systemctl daemon-reload
-for timer in "$BACKUP_TIMER" "$FILES_TIMER"; do
+for timer in "$BACKUP_TIMER" "$FILES_TIMER" "$VERIFY_TIMER"; do
   if ! systemctl is-enabled -q "$timer" 2>/dev/null; then
     systemctl enable -q "$timer"
   fi

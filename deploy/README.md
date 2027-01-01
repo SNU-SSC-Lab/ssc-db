@@ -32,6 +32,10 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 
 `selftest.sh`는 임시 DB `ssc_test`와 포트 3999의 두 번째 PostgREST를 쓰고, 끝나면 지운다. 동아리 DB는 읽거나 쓰지 않는다.
 
+`verify.py`는 읽기만 하고 세션을 만들지 않는다. `ssc-db-verify.timer`가 매일 아침 8시(KST)에 한 번 돌린다. 설치나 복구가 도는 중일 수 있으므로 10분 뒤와 30분 뒤에 다시 보고, 그때도 틀리면 `ssc-db-verify.service`가 실패로 끝난다. 컨트롤 모듈은 이 실패를 고장으로 알린다. 백업과 파일 정리의 실패는 컨트롤 모듈이 따로 알리므로 여기서는 적기만 한다. 까닭은 `journalctl -u ssc-db-verify`에 있다. 고친 뒤 `systemctl start ssc-db-verify.service`로 다시 돌리면 고장이 닫힌다.
+
+이 확인은 기계 안에서 기계의 열쇠로 묻는다. 밖에서 들어오는 길이 막힌 것과 사이트에 적힌 열쇠가 틀린 것은 보지 못한다.
+
 ## 설치 뒤의 상태
 
 | 무엇 | 어디에 어떻게 |
@@ -46,6 +50,7 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 | 활동 기록의 파일 | `/srv/ssc/files` (`2750 postgres:nginx`). 부원에게 여는 파일은 `0640`, 사진의 원본은 `0600`이라 nginx도 읽지 못한다. `ssc-db-files.timer`가 10분마다 `deploy/files.py run`을 돌린다 |
 | 파일 주소의 서명 열쇠 | `/etc/ssc-db/nginx-files-key.map` (`0640 root:nginx`). 사이트가 같은 열쇠를 갖는다 |
 | 자동 보안 업데이트 | `/etc/dnf/automatic.conf`와 `dnf-automatic.timer`. 매일 아침 6시와 7시 사이에 보안 업데이트를 넣는다. PostgreSQL도 포함한다. 기계를 재부팅하지는 않는다 |
+| 매일 하는 확인 | `ssc-db-verify.timer`. 매일 아침 8시(KST)에 `deploy/verify.py --daily`를 돌린다 |
 | 로컬 백업 | `/var/backups/ssc-db/local` (`0700 postgres:postgres`). 매일 03:00 KST(`ssc-db-backup.timer`)에 덤프·행 수·권한 복구 대조 후 최근 14개 유지 |
 | 암호화 반출 | `/var/backups/ssc-db/export` (`2750 postgres:ssc-backup` setgid, 파일 `0640`). `/etc/ssc-db/backup-recipient.crt`가 있으면 인증 암호문(`.dump.cms`)과 `.sha256`을 14개 유지. 활동 기록의 파일은 `export/files/`에 암호문 하나씩(`<해시>.cms`, `<해시>.cms.sha256`)과 나간 파일의 목록 `removed` |
 | 반출 전용 계정 | 시스템 사용자 `ssc-backup` (`/sbin/nologin`)과 `/etc/ssh/sshd_config.d/50-ssc-backup.conf` (`ChrootDirectory /var/backups/ssc-db`, `ForceCommand internal-sftp -R`, 공개키 `/etc/ssh/authorized_keys/ssc-backup`) |
