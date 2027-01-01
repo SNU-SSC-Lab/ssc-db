@@ -61,7 +61,7 @@ end $$;
 
 -- The three withdrawals answer 'withdrawn' | 'already' | 'not_found'.
 
--- The files go with the record, except what another record shows.
+-- The files go with the record, except what another record, a paper or a page of the site shows.
 create or replace function ssc._withdraw_record(r ssc.records)
 returns text
 language plpgsql volatile
@@ -73,7 +73,8 @@ begin
   delete from ssc.records where id = r.id;
   perform ssc._withdraw_files(array(
     select given from unnest(v_files) given
-     where not exists (select from ssc._same_picture(given) same join ssc.record_files f on f.sha256 = same)));
+     where not exists (select from ssc._same_picture(given) same
+                        where same in (select sha256 from ssc.record_files) or same in (select ssc._paper_files_used()))));
   return 'withdrawn';
 end $$;
 

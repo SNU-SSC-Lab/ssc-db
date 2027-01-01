@@ -1,8 +1,10 @@
 [Unit]
 Description=Move the files of the SSC club records to the disk and into the backup
 Documentation=https://github.com/SNU-SSC-Lab/ssc-db
-# No Requires here: this runs every ten minutes, and it must not start a PostgreSQL that somebody stopped.
+# No Requires here: this runs every minute, and it must not start a PostgreSQL that somebody stopped.
 After=postgresql.service
+# deploy/papers.sh starts it too, and somebody may bring many pictures one after the other.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

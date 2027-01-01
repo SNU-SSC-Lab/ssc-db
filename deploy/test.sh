@@ -358,11 +358,14 @@ hdr = {"X-SSC-Site-Key": site_key}
 tok_seed = secrets.token_hex(32)
 arg = {"p_token_hash": "\\x" + tok_seed}
 
-# Every web_*/op_* RPC path of the contract reaches PostgREST (empty args -> JSON PGRST202 from PostgREST);
-# ax_*/tcad_*/_* paths are rejected by nginx itself (404 HTML, never JSON from PostgREST).
+# Every web_*/op_* RPC path of the contract reaches PostgREST (empty args -> JSON PGRST202 from PostgREST, or the answer
+# of a function that needs none); ax_*/tcad_*/_* paths are rejected by nginx itself (404 HTML, never JSON from PostgREST).
 for fn in CONTRACT["ssc_web"]:
     st, body = rpc(front, fn, web, {}, headers=hdr)
-    assert isinstance(body, dict) and body.get("code") == "PGRST202", f"allowlisted RPC {fn} did not reach PostgREST: {(st, body)}"
+    reached = "ok" if fn in ("web_papers", "web_site_pictures") else None
+    assert isinstance(body, dict) and (body.get("code") == "PGRST202" or reached and body.get("result") == reached), \
+        f"allowlisted RPC {fn} did not reach PostgREST: {(st, body)}"
+    time.sleep(0.05)                       # as fast as the bucket of nginx fills: the contract is longer than its burst
 for blocked in ("ax_members", "ax_reserve", "ax_equipment_events", "tcad_sync", "tcad_machines", "_session_member"):
     st, body = rpc(front, blocked, web, {}, headers=hdr)
     assert st == 404 and not isinstance(body, dict), f"non-allowlisted RPC {blocked} was not blocked by nginx: {(st, body)}"
@@ -384,19 +387,28 @@ r_big.read()
 assert r_big.status == 413, f"300 KiB body expected 413, got {r_big.status}"
 conn.close()
 
-# Valid site-key 80-POST burst -> triggers 429 (some 200, some 429).
+# Valid site-key 200-POST burst -> triggers 429 (some 200, some 429).
 time.sleep(2.5)
 burst_codes = []
 c_burst = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
 payload = json.dumps(arg).encode()
 req_hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {web}", "X-SSC-Site-Key": site_key}
-for _ in range(80):
+for _ in range(200):
     c_burst.request("POST", "/rpc/web_session", body=payload, headers=req_hdrs)
     resp = c_burst.getresponse()
     resp.read()
     burst_codes.append(resp.status)
 c_burst.close()
-assert burst_codes.count(200) >= 20 and burst_codes.count(429) >= 10, f"unexpected burst distribution: 200={burst_codes.count(200)} 429={burst_codes.count(429)}"
+assert burst_codes.count(200) >= 120 and burst_codes.count(429) >= 10, f"unexpected burst distribution: 200={burst_codes.count(200)} 429={burst_codes.count(429)}"
+
+# The site asks about thirty files at once, and about many on the next page. That takes nothing from the other functions.
+time.sleep(2.5)
+def question(_):
+    return rpc(front, "web_file", web, {"p_sha256": "0" * 64}, headers=hdr)
+with concurrent.futures.ThreadPoolExecutor(10) as pool:
+    answers = list(pool.map(question, range(200)))
+assert [st for st, _ in answers] == [200] * 200, f"web_file is limited too early: {[st for st, _ in answers]}"
+assert [rpc(front, "web_session", web, arg, headers=hdr)[0] for _ in range(30)] == [200] * 30, "web_file used up the limit of web_session"
 
 # Wait for ssc_global bucket to drain, then run a >=400 r/s invalid-site-key fake-token flood while sending
 # 30 valid site-key requests: ALL 30 valid site requests must succeed with 200.
@@ -1450,6 +1462,13 @@ step "a transfer that is cut short does not replace the tree"
 ! CUT_AT=2048 push >/dev/null 2>&1 || fail "push.sh reported success for a transfer that was cut short"
 [ "$tree_before" = "$(tree_on_the_machine)" ] || fail "the cut transfer changed the tree on the machine"
 
+step "push.sh refuses a commit that is older than the database"
+in_box runuser -u postgres -- psql -X -q -d ssc -c "insert into ssc.schema_migrations (name) values ('9999_newer.sql')"
+! older=$(push 2>&1) || fail "push.sh sent a commit that is older than the database"
+[[ "$older" == *9999_newer.sql* ]] || fail "push.sh stopped for another reason: $older"
+[ "$tree_before" = "$(tree_on_the_machine)" ] || fail "the refused push changed the tree on the machine"
+in_box runuser -u postgres -- psql -X -q -d ssc -c "delete from ssc.schema_migrations where name = '9999_newer.sql'"
+
 step "push.sh replaces the tree with one commit, keeps the virtual environment and records the commit"
 in_box touch "$SRC/left-by-an-older-commit"
 venv_before=$(in_box stat -c %i "$SRC/.venv/pyvenv.cfg")
@@ -1878,6 +1897,104 @@ PY
 if in_box bash -c 'grep -rqs synthetic-locker-code /var/log/nginx /var/lib/pgsql/data/log || journalctl --no-pager | grep -q synthetic-locker-code'; then
   fail "the code of the locker is in a log"
 fi
+
+# A paper goes in parts through nginx to the disk, and its address opens. So does what deploy/papers.sh brings (SPEC-0007).
+docker exec -i "$BOX" "$SRC/.venv/bin/python" - <<'PY' || fail "a paper did not come through"
+import base64, hashlib, http.client, json, os, re, subprocess, sys, time, uuid
+from pathlib import Path
+
+sys.path[:0] = ["/opt/ssc-db", "/opt/ssc-db/deploy", "/opt/ssc-db/tests"]
+import jwt_lib, verify
+from papers import FIELDS, PART, pdf, webp
+from ssc_db.file_link import signed_path
+from ssc_db.rest import token
+
+kid, secret = jwt_lib.primary_signing_key(jwt_lib.parse_jwks_text(Path("/etc/ssc-db/jwt.jwks").read_text(encoding="utf-8")))
+headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token('ssc_web', secret, kid=kid)}",
+           "X-SSC-Site-Key": jwt_lib.parse_site_keys(Path("/etc/ssc-db/nginx-site-key.map").read_text(encoding="utf-8"))[0]}
+member = "\\x" + hashlib.sha256(b"mem-one-session-1").hexdigest()
+
+
+def ask(method, path, body=None, headers={}):
+    front = http.client.HTTPConnection("127.0.0.1", 8080, timeout=40)
+    front.request(method, path, body=body, headers=headers)
+    answer = front.getresponse()
+    return answer.status, answer.read()
+
+
+def call(name, who=member, **arguments):
+    status, body = ask("POST", f"/rpc/{name}", json.dumps({"p_token_hash": who, **arguments}), headers)
+    assert status == 200, (name, status, body[:200])
+    return json.loads(body)
+
+
+def opened(content, who=None):
+    """The file as a browser gets it from the address that the site signs."""
+    given = call("web_file", who, p_sha256=hashlib.sha256(content).hexdigest())
+    assert given["result"] == "ok", given
+    status, body = ask("GET", signed_path(verify.load_files_key(), hashlib.sha256(content).hexdigest(), name=given["name"],
+                                          media_type=given["media_type"], expires=int(time.time()) + 60))
+    return status == 200 and body == content and given["public"]
+
+
+# Before the size is looked at, nobody without the key of the site gets in. More than a part does not either.
+part, size = "/rpc/web_paper_upload_part", 3 * 1024 * 1024
+assert ask("POST", part, b"{}", {**headers, "X-SSC-Site-Key": "0" * 64})[0] == 401
+assert ask("GET", part, None, headers)[0] == 405
+assert ask("POST", part, b" " * (size + 1), headers)[0] == 413
+assert ask("POST", "/rpc/web_paper_upload", b" " * (300 * 1024), headers)[0] == 413
+
+paper = call("web_paper_create", p_request=str(uuid.uuid4()), p_fields=FIELDS)["id"]
+largest = b"%PDF-" + os.urandom(20 * 1024 * 1024 - 5)
+for slot, content in (("pdf", largest), ("page", webp())):
+    sha256 = hashlib.sha256(content).hexdigest()
+    begun = call("web_paper_upload", p_paper=paper, p_slot=slot, p_name=f"{slot} 1", p_sha256=sha256, p_bytes=len(content))
+    for number in range(1, begun["parts"] + 1):
+        began = time.monotonic()
+        last = call("web_paper_upload_part", p_paper=paper, p_slot=slot, p_sha256=sha256, p_part=number,
+                    p_content=base64.b64encode(content[PART * (number - 1):PART * number]).decode())
+    assert last["result"] == "saved", last
+    print(f"{slot}: {begun['parts']} parts, the last one in {time.monotonic() - began:.1f} s")
+assert call("web_paper_set_state", p_paper=paper, p_state="public")["result"] == "updated"
+subprocess.run(["systemctl", "start", "ssc-db-files.service"], check=True)
+assert opened(largest) and opened(webp())
+
+folder = Path("/root/papers")
+folder.mkdir(mode=0o700)
+for name, content in (("a.pdf", pdf("by command")), ("a.webp", webp("by command")), ("paper.json", json.dumps(FIELDS).encode())):
+    (folder / name).write_bytes(content)
+    (folder / name).chmod(0o600)
+
+
+def command(*arguments):
+    done = subprocess.run(["bash", "/opt/ssc-db/deploy/papers.sh", *arguments], cwd=folder, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return set(re.findall(r": (\w+)$", done.stdout, re.M))
+
+
+add = ("add", "first", "--owner", "U0MEM01", "--fields", "paper.json", "--pdf", "a.pdf", "--page", "a.webp", "--state", "public")
+picture = ("picture", "program-study", "a.webp", "--alt-ko", "글", "--alt-en", "text")
+for given in (add, picture):
+    planned = command(*given, "--plan")
+    assert command(*given) == planned, planned
+    assert command(*given) == {"unchanged"}
+assert opened(pdf("by command")) and opened(webp("by command"))
+
+# A run that has looked at the database already is under way: one that only sleeps, and brings nothing to the disk.
+drop_in = Path("/run/systemd/system/ssc-db-files.service.d/slow.conf")
+drop_in.parent.mkdir(parents=True)
+drop_in.write_text("[Service]\nExecStart=\nExecStart=/bin/sleep 5\n")
+subprocess.run(["systemctl", "stop", "ssc-db-files.timer"], check=True)
+subprocess.run(["systemctl", "daemon-reload"], check=True)
+subprocess.run(["systemctl", "start", "--no-block", "ssc-db-files.service"], check=True)
+time.sleep(1)
+drop_in.unlink()
+subprocess.run(["systemctl", "daemon-reload"], check=True)
+(folder / "a.webp").write_bytes(webp("during a run"))
+assert command(*picture) == {"updated"}
+assert opened(webp("during a run")), "papers.sh was done before the file was on the disk"
+subprocess.run(["systemctl", "start", "ssc-db-files.timer"], check=True)
+PY
 
 # Deactivating U0MEM01 via members.sh set must delete their active session and clear account cleanly with --account none.
 in_box env SUDO_USER=ssc-admin bash "$SRC/deploy/members.sh" set U0MEM01 --active no --account none >/dev/null \

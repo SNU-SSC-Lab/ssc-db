@@ -18,11 +18,20 @@ git cat-file -e "$COMMIT:deploy/install.sh" 2>/dev/null ||
 # is replaced, so a file that a later commit removed does not stay behind. Only the virtual
 # environment moves over. The archive carries the bytes Git stores, whatever this computer's line
 # endings.
+# Before that the new tree looks at the database, and nothing changes if it does not know a migration that is applied
+# there. The timer runs the files.py of the tree, and an older one deletes the files that it does not know a use for.
 git -c core.autocrlf=false archive --format=tar.gz "$COMMIT" | ssh "$HOST" "sudo sh -c '
   set -e
   rm -rf $TARGET.new
   mkdir -p $TARGET.new
   tar -xz --no-same-owner -C $TARGET.new
+  if [ -d $TARGET/.venv ]; then
+    cd $TARGET.new
+    runuser -u postgres -- env \"DATABASE_URL=postgresql:///ssc?host=/run/postgresql\" \
+      $TARGET/.venv/bin/python -m ssc_db.migrate --plan >/dev/null ||
+      { rm -rf $TARGET.new; echo \"push: this commit does not fit the database, so nothing was changed\" >&2; exit 1; }
+    cd /
+  fi
   if [ -d $TARGET/.venv ]; then mv $TARGET/.venv $TARGET.new/.venv; fi
   rm -rf $TARGET
   mv $TARGET.new $TARGET'"

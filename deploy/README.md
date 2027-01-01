@@ -13,7 +13,7 @@ bash deploy/push.sh <ssh host>            # HEAD를 보낸다
 bash deploy/push.sh <ssh host> <commit>   # 다른 커밋을 보낸다
 ```
 
-`push.sh`는 그 커밋의 파일을 기계에 다 받은 뒤에 `/opt/ssc-db`와 바꾼다. 전송이 끊기면 예전 파일이 그대로 남는다. 그다음 기계에서 `sudo bash /opt/ssc-db/deploy/install.sh`를 실행한다. 설치와 확인이 끝나면 커밋 ID를 `/opt/ssc-db/DEPLOYED_COMMIT`에 적는다. 기계에는 git이 없어도 된다.
+`push.sh`는 그 커밋의 파일을 기계에 다 받은 뒤에 `/opt/ssc-db`와 바꾼다. 전송이 끊기면 예전 파일이 그대로 남는다. 바꾸기 전에 그 커밋의 실행기로 `--plan`을 돌린다. DB에 적용한 migration을 모르는 옛 커밋이거나 DB가 답하지 않으면 아무것도 바꾸지 않고 멈춘다. 까닭은 [SPEC-0007](../SPEC/0007-papers.md)의 rollback에 있다. 그다음 기계에서 `sudo bash /opt/ssc-db/deploy/install.sh`를 실행한다. 설치와 확인이 끝나면 커밋 ID를 `/opt/ssc-db/DEPLOYED_COMMIT`에 적는다. 기계에는 git이 없어도 된다.
 
 끝에 확인마다 한 줄(`ok` 또는 오래된 백업 시 `WARN`)이 찍히고 `installed:`로 시작하는 줄이 나온다.
 
@@ -47,9 +47,9 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 | PostgREST | `/usr/local/bin/postgrest`, 서비스 `ssc-postgrest`, `127.0.0.1:3000` (`PGRST_OPENAPI_MODE=disabled`, 관리 포트 `127.0.0.1:3001/ready`, `MAX_ROWS=500`) |
 | 로그인 역할 `ssc_rest` | 같은 이름의 시스템 사용자가 Unix 소켓으로 접속한다. `ssc_web`과 `web_anon`만 될 수 있다 (`ssc_ax`, `ssc_tcad`, `ssc_control` 불가) |
 | JWT 대칭 JWKS | `/etc/ssc-db/jwt.jwks` (`0640 root:ssc_rest`), `/etc/ssc-db/postgrest.env` (`0600 root:root`, `PGRST_JWT_SECRET=@/etc/ssc-db/jwt.jwks`). 기존 평문 비밀키가 있으면 `k1`으로 무손실 변환한다. `deploy/rotate-jwt.sh`로 `SIGUSR2` 무중단 교체한다 |
-| `nginx` 리버스 프록시 | `/etc/nginx/nginx.conf`(기본 80번 포트 블록 없음, `worker_processes 2`), `/etc/nginx/conf.d/ssc-db.conf`(`127.0.0.1:8080`). `ssc_db/contract.py`에 있는 `ssc_web`의 함수만 허용(`POST` 전용), `limit_req` 앞의 `X-SSC-Site-Key` 선검사(`/etc/ssc-db/nginx-site-key.map` `0640 root:nginx`), `Bearer` 형식 검사, 요청의 크기는 함수를 부를 때 256 KiB까지이고 나머지는 16 KiB까지, RPC·`/healthz` 분리 `limit_req`, 비밀 미기록 접근 로그 |
+| `nginx` 리버스 프록시 | `/etc/nginx/nginx.conf`(기본 80번 포트 블록 없음, `worker_processes 2`), `/etc/nginx/conf.d/ssc-db.conf`(`127.0.0.1:8080`). `ssc_db/contract.py`에 있는 `ssc_web`의 함수만 허용(`POST` 전용), `limit_req` 앞의 `X-SSC-Site-Key` 선검사(`/etc/ssc-db/nginx-site-key.map` `0640 root:nginx`), `Bearer` 형식 검사, 요청의 크기는 함수를 부를 때 256 KiB까지(파일의 조각을 받는 `web_paper_upload_part`만 3 MiB)이고 나머지는 16 KiB까지, RPC·`/healthz` 분리 `limit_req`, 비밀 미기록 접근 로그 |
 | uv | `/usr/local/bin/uv`. 가상환경 `.venv`는 체크아웃 안에 생긴다 |
-| 활동 기록의 파일 | `/srv/ssc/files` (`2750 postgres:nginx`). 부원에게 여는 파일은 `0640`, 사진의 원본은 `0600`이라 nginx도 읽지 못한다. `ssc-db-files.timer`가 10분마다 `deploy/files.py run`을 돌린다 |
+| 활동 기록과 Paper의 파일 | `/srv/ssc/files` (`2750 postgres:nginx`). 부원에게 여는 파일은 `0640`, 사진의 원본은 `0600`이라 nginx도 읽지 못한다. `ssc-db-files.timer`가 1분마다 `deploy/files.py run`을 돌린다 |
 | 파일 주소의 서명 열쇠 | `/etc/ssc-db/nginx-files-key.map` (`0640 root:nginx`). 사이트가 같은 열쇠를 갖는다 |
 | 자동 보안 업데이트 | `/etc/dnf/automatic.conf`와 `dnf-automatic.timer`. 매일 아침 6시와 7시 사이에 보안 업데이트를 넣는다. PostgreSQL도 포함한다. 기계를 재부팅하지는 않는다 |
 | 매일 하는 확인 | `ssc-db-verify.timer`. 매일 아침 8시(KST)에 `deploy/verify.py --daily`를 돌린다 |
@@ -123,7 +123,7 @@ sudo -u postgres psql -d ssc -c "update ssc.generations set started_on = '2027-0
 파일이 디스크에 놓이고 지워지는 규칙, 주소에 서명하는 방법, `removed`의 모양은 [SPEC-0004](../SPEC/0004-records.md)에 있다. 사람이 할 일은 아래뿐이다.
 
 ```bash
-# 10분을 기다리지 않고 지금 돌린다. 실패하면 이유를 본다
+# 다음 1분을 기다리지 않고 지금 돌린다. 실패하면 이유를 본다
 sudo systemctl start ssc-db-files.service
 sudo journalctl -u ssc-db-files.service -n 20
 ```
@@ -139,11 +139,25 @@ sudo journalctl -u ssc-db-files.service -n 20
 - **SELinux가 켜져 있으면** `install.sh`가 `/srv/ssc/files`에 `httpd_sys_content_t` 라벨을 붙인다. 라벨이 없으면 nginx가 `/srv` 아래를 읽지 못한다. 라벨을 적는 명령 `semanage`가 없으면 패키지 `policycoreutils-python-utils`를 설치한다.
 - 백업의 인증서를 바꿔도 이미 만든 암호문은 그대로다. 옛 개인키를 함께 보관한다. 새 인증서로 모두 다시 만들려면 먼저 `files.py run --compare`가 0으로 끝나는지 본다. 상한 파일은 지금의 암호문이 하나뿐인 성한 사본이다. 그다음 `export/files/`의 `.cms`와 `.cms.sha256`을 지운다.
 
+## 포스터와 사이트의 사진을 넣는다
+
+규칙과 `paper.json`의 모양은 [SPEC-0007](../SPEC/0007-papers.md)에 있다. 파일은 root만 읽을 수 있는 곳에 두어도 된다. 원본과 사진은 Git에 넣지 않는다.
+
+```bash
+# 먼저 --plan으로 본다. 아무것도 바뀌지 않는다
+sudo bash /opt/ssc-db/deploy/papers.sh add first-poster --owner U0MEM01 --fields paper.json \
+  --pdf poster.pdf --page page.webp --thumbnail thumbnail.webp --state public --plan
+sudo bash /opt/ssc-db/deploy/papers.sh picture program-study study.webp --alt-ko "세미나실의 부원들" --alt-en "Members in a seminar room" --plan
+```
+
+- `--plan`을 빼면 넣고, `ssc-db-files.service`를 돌려 바로 열리게 한다. 같은 명령을 다시 돌리면 모두 `unchanged`다. `add` 뒤의 이름이 같으면 같은 Paper를 고친다.
+- `has_metadata`는 그림에 촬영 정보가 있다는 뜻이다. `webpmux -strip exif a.webp -o b.webp`로 빼고, `xmp`도 같은 방법으로 뺀다.
+
 ## 백업과 복구 대조
 
 `ssc-db-backup.timer` (`Persistent=true`)가 매일 03:00 KST(+ 최대 10분 무작위 지연)에 `ssc-db-backup.service` (`TimeoutStartSec=30min`)를 실행한다. 서비스는 `postgres` 사용자로 `deploy/backup.sh`를 돌린다. 먼저 `deploy/files.py run --compare`가 활동 기록의 파일을 정리하고 모두 다시 읽어 DB의 목록과 견준다. 20분이 지나면 멈춘다. 이것이 실패해도 덤프는 만들고, 서비스는 실패로 끝난다. 그다음 `pg_export_snapshot()`과 `pg_dump --format=custom --lock-wait-timeout=10s --snapshot=...`으로 한 시점의 `.dump`, 표별 행 수·migration·`DEPLOYED_COMMIT` 목록(`.counts`), 체크섬(`.sha256`)을 숨겨진 스테이징 디렉터리에 기록한다. 이어서 `deploy/restore-check.sh`가 `flock`으로 직렬화한 임시 DB에 복구해 행 수·migration·스키마 권한·표 권한 0건·RLS(정책 0건)·함수 권한·`ALTER DEFAULT PRIVILEGES`를 대조한 뒤에만 `/var/backups/ssc-db/local/`로 옮긴다.
 
-- 덤프에는 디스크를 기다리는 파일의 조각(`ssc.file_parts`)이 없다. `.counts`에는 0행으로 적는다.
+- 덤프에는 디스크를 기다리는 파일의 조각(`ssc.file_parts`, `ssc.paper_upload_parts`)이 없다. `.counts`에는 0행으로 적는다.
 - 다른 DB(`SSC_DB_NAME`)를 백업하거나 `files` 폴더가 없는 곳(`SSC_DB_BACKUP_EXPORT_DIR`)으로 반출하면 활동 기록의 파일은 건드리지 않는다.
 - 내용·체크섬·행 수·migration 검사 실패 또는 복구 중단(종료 코드 1) 시 미검증 덤프 묶음을 `/var/backups/ssc-db/local/failed/`로 격리하고 이전 정상 덤프를 건드리지 않는다(`failed/`는 손상뿐 아니라 중간에 끊긴 검사 결과도 포함한다).
 - 내용 검사는 통과했으나 권한 불변식만 실패하면(종료 코드 20) 데이터 보존을 위해 덤프를 `local/`에 남기고 이전 덤프 정리를 건너뛴 채 실패로 끝난다.

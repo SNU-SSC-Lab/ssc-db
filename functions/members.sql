@@ -69,10 +69,11 @@ begin
 end $$;
 
 create or replace function ssc.web_session(p_token_hash bytea)
-returns table (member_id bigint, display_name text, email text, role ssc.member_role, linux_account text)
+returns table (member_id bigint, display_name text, email text, role ssc.member_role, linux_account text,
+               division text, generation int)
 language sql stable security definer set search_path = ssc, pg_temp set TimeZone = 'UTC'
 as $$
-  select m.id, m.display_name, m.email, m.role, m.linux_account
+  select m.id, m.display_name, m.email, m.role, m.linux_account, m.division, m.generation
     from ssc._session_member(p_token_hash) m where m.id is not null
 $$;
 

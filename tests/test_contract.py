@@ -113,6 +113,8 @@ class ContractTest(unittest.TestCase):
             "withdrawals", "record_events",
             "equipment_lockers", "equipment_items", "equipment_reservations", "equipment_events",
             "cockpit_machines", "incidents", "cockpit_requests", "cockpit_applies",
+            "papers", "paper_files", "paper_uploads", "paper_upload_parts", "paper_comments", "site_pictures",
+            "paper_events",
         )
         for table in tables:
             for bearer in (self.web, self.ax, self.tcad, self.control):
@@ -225,4 +227,5 @@ class SiteProxyTest(unittest.TestCase):
     def test_the_site_reaches_exactly_the_functions_of_its_role(self):
         proxy = (ROOT / "deploy" / "nginx-ssc-db.conf").read_text(encoding="utf-8")
         (names,) = re.findall(r"location ~ \^/rpc/\((.+)\)\$", proxy)
-        self.assertEqual(sorted(names.split("|")), sorted(CONTRACT["ssc_web"]))
+        parts = re.findall(r"location = /rpc/(\w+) \{", proxy)
+        self.assertEqual(sorted(names.split("|") + parts), sorted(CONTRACT["ssc_web"]))

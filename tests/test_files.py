@@ -18,6 +18,7 @@ from pathlib import Path
 import psycopg
 from psycopg.types.json import Jsonb
 
+from papers import VISITOR, PapersTest, hash_of, pdf as pdf_of, webp
 from records import MEMBER, OWNER, RecordsTest, pdf, photo, record, sha
 from stack import digest, wait_for_lock
 
@@ -669,6 +670,98 @@ class RaceTest(FilesTest):
         while not happened():
             self.assertLess(time.monotonic(), deadline, "it did not happen")
             time.sleep(0.01)
+
+
+class PaperFilesTest(PapersTest, FilesTest):
+    """The files of the papers and the pictures of the site in the same store (SPEC-0007). The numbers are of its rows."""
+
+    def disk(self) -> set[str]:
+        """The hash of each file on the disk. All of them are for nginx, and their ciphertexts are in the backup."""
+        paths = [path for path in self.files.glob("??/*")]
+        self.assertLessEqual({path.stat().st_mode & 0o7777 for path in paths}, {0o640})
+        names = {path.name for path in paths}
+        self.assertEqual({path.name.split(".")[0] for path in self.export.glob("*.cms")}, names)
+        return names
+
+    def picture(self, content: bytes) -> None:
+        self.one("select ssc._set_site_picture(jsonb_populate_record(null::ssc.site_pictures, %s), %s)", Jsonb({
+            "name": "program-study", "alt_ko": "글", "alt_en": "text", "width": 640, "height": 480,
+            "sha256": hash_of(content), "updated_by": "cli:test"}), content)
+
+    def attached(self, content: bytes, media_type: str) -> dict:
+        return file("x", sha256=hash_of(content), bytes=len(content), media_type=media_type)
+
+    def test_the_files_of_a_paper_come_change_and_go(self):                                    # 20 of SPEC-0007
+        paper, first, second = self.create(), pdf_of("first"), pdf_of("second")
+        self.upload(paper, "pdf", first)
+        self.upload(paper, "page", webp("page"))
+        self.run_files()
+        self.assertEqual(self.disk(), {hash_of(first), hash_of(webp("page"))})
+        self.assertEqual(self.result("web_paper_set_state", p_paper=paper, p_state="public"), "updated")
+        self.upload(paper, "pdf", second)
+        self.assertEqual(self.result("web_file", VISITOR, p_sha256=hash_of(first)), "ok")
+        self.run_files("run", "--only-withdrawn")
+        self.assertIn(hash_of(first), self.disk())
+        self.run_files()
+        self.assertEqual(self.disk(), {hash_of(second), hash_of(webp("page"))})
+        self.assertEqual(self.result("web_file", VISITOR, p_sha256=hash_of(second)), "ok")
+        self.assertEqual(self.removed(), {hash_of(first): "unused"})
+        for state in ("draft", None):
+            if state:
+                self.ask("web_paper_set_state", p_paper=paper, p_state=state)
+            else:
+                self.ask("web_paper_delete", p_paper=paper)
+        self.run_files("run", "--compare")
+        self.assertEqual((self.disk(), self.known()), (set(), {}))
+
+    def test_a_file_stays_until_nothing_uses_it(self):                                         # 21 of SPEC-0007
+        content = webp("shared")
+        papers = [self.create(), self.create()]
+        for paper in papers:
+            self.upload(paper, "page", content)
+        self.picture(content)
+        # The records keep an image without a view closed. The paper that shows it opens it.
+        given = record("s", files=[self.attached(content, "image/webp")])
+        page = self.assert_saved("sessions", given)
+        self.run_files()
+        self.assertEqual(self.disk(), {hash_of(content)})
+        self.withdraw(page)
+        for step in (lambda: None, lambda: self.ask("web_paper_delete", p_paper=papers[0]),
+                     lambda: self.ask("web_paper_delete", p_paper=papers[1])):
+            step()
+            self.run_files()
+            self.assertEqual(self.disk(), {hash_of(content)})
+        self.picture(webp("another"))
+        self.run_files()
+        self.assertEqual(self.disk(), {hash_of(webp("another"))})
+        self.assertEqual(self.removed(), {hash_of(content): "unused"})
+
+    def test_an_image_of_a_record_keeps_its_view_while_a_paper_uses_it(self):                  # 21 of SPEC-0007
+        whole, view, papers = webp("whole"), webp("view"), [self.create(), self.create()]
+        for paper, content in zip(papers, (whole, view)):
+            self.upload(paper, "page", content)
+        self.owner.execute("update ssc.files set view_sha256 = %s where sha256 = %s", (hash_of(view), hash_of(whole)))
+        self.ask("web_paper_delete", p_paper=papers[1])
+        self.run_files()
+        self.assertEqual(self.disk(), {hash_of(whole), hash_of(view)})
+        self.ask("web_paper_delete", p_paper=papers[0])
+        self.run_files()
+        self.assertEqual((self.disk(), self.known()), (set(), {}))
+
+    def test_what_an_owner_withdrew_leaves_the_papers_too(self):                               # 22 of SPEC-0007
+        paper, content = self.create(), pdf_of("bad")
+        self.upload(paper, "pdf", content)
+        page = self.assert_saved("sessions", record("s", files=[self.attached(content, "application/pdf")]))
+        self.run_files()
+        self.assertEqual(self.withdraw(page, sha256=hash_of(content))["result"], "withdrawn")
+        self.assertEqual(self.result("web_file", p_sha256=hash_of(content)), "not_found")
+        self.assertIsNone(self.paper(paper)["files"]["pdf"])
+        self.run_files()
+        self.assertEqual(self.disk(), set())
+        self.assertEqual(self.begin(paper, "pdf", content), {"result": "withdrawn"})
+        self.upload(paper, "pdf", pdf_of("good"))
+        self.run_files()
+        self.assertEqual(self.disk(), {hash_of(pdf_of("good"))})
 
 
 if __name__ == "__main__":

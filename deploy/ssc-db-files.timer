@@ -1,9 +1,9 @@
 [Unit]
-Description=Move the files of the SSC club records every ten minutes
+Description=Move the files of the SSC club records every minute
 Documentation=https://github.com/SNU-SSC-Lab/ssc-db
 
 [Timer]
-OnCalendar=*:0/10
+OnCalendar=*:*:30
 AccuracySec=1s
 
 [Install]

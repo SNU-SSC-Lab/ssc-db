@@ -1,7 +1,8 @@
-"""The files of the records (SPEC-0004) on the disk of the DB machine. /srv/ssc/files has each file under the hash of
-its content, and /var/backups/ssc-db/export/files has its ciphertext for the backup.
+"""The files of the records (SPEC-0004), of the papers and the pages of the site (SPEC-0007) on the disk of the DB
+machine. /srv/ssc/files has each file under the hash of its content, and /var/backups/ssc-db/export/files has its
+ciphertext for the backup.
 
-    files.py run              every ten minutes (ssc-db-files.timer)
+    files.py run              every minute (ssc-db-files.timer)
     files.py run --compare    before the daily dump (backup.sh)
     files.py run --only-withdrawn    before another database takes the place of the live one (restore.sh)
     files.py restore FOLDER   after restore.sh, with the decrypted files of a backup
@@ -34,16 +35,21 @@ KEEP_FREE_GB = float(os.environ.get("SSC_DB_FILES_KEEP_FREE_GB", "20"))
 KEEP_UNKNOWN = timedelta(days=30)                   # as long as the backups keep what left
 CHUNK = 1024 * 1024
 
-# The files of the records and their views.
+# The files of the records and their views, and those of the papers and the pictures of the site.
 USED = """
     select sha256 from ssc.record_files where sha256 is not null
     union
     select f.view_sha256 from ssc.record_files join ssc.files f using (sha256) where f.view_sha256 is not null
+    union
+    select ssc._paper_files_used()
+    union -- an image that a record brought keeps its view, also when only a paper still uses it: ssc.files refers to it
+    select f.view_sha256 from ssc.files f where f.view_sha256 is not null and f.sha256 in (select ssc._paper_files_used())
 """
 # Whether the site may open a file f, as ssc._files_json says it. A file with a view is shown as its view, and an image
-# without one is not shown.
+# without one is not shown. What a paper or a page of the site uses is shown as it is: ssc._content_problem looked at it.
 MAY_OPEN = """
     (f.view_sha256 is null and not starts_with(f.media_type, 'image/')
+     or f.sha256 in (select ssc._paper_files_used())
      or exists (select from ssc.files whole where whole.view_sha256 = f.sha256))
 """
 
