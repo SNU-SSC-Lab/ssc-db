@@ -1,7 +1,7 @@
 """1,500 random requests, with time that passes and use that comes and goes (SPEC-0002).
 
 Every answer is compared with Rules, a slow and simple copy of the rules. After every step the database must keep
-six promises, which are checked on its rows and not with that copy.
+seven promises, which are checked on its rows and not with that copy.
 """
 import random
 import uuid
@@ -16,6 +16,7 @@ from stack import ALL, EDIT, TcadTest, utc
 HOUR = timedelta(hours=1)
 IDLE = 3 * HOUR
 GRACE = timedelta(minutes=10)
+LONGEST = timedelta(days=3, minutes=5)          # the minutes are for clocks that are ahead
 CAPACITY = {"swb": 1, "sdevice": 1, "sprocess": 1, "svisual": 1, "sparallel": 1, "sde": 3, "ram_gib": 36}
 MEMBERS = range(1, 9)
 
@@ -91,9 +92,13 @@ class Rules:
         meeting = sorted(o for o in own if o[0] < ends and o[1] > starts and o[1] > self.now)
         return answer("overlaps", id=str(meeting[0][2])) if meeting else None
 
+    @staticmethod
+    def too_long(starts: datetime, ends: datetime) -> dict | None:
+        return answer("too_long", max_days=3) if ends - starts > LONGEST else None
+
     def reserve(self, member: int, new: uuid.UUID, starts: datetime, ends: datetime, amounts: dict) -> dict:
         future = [r for r in self.reservations if r.member == member and r.booked and r.starts > self.now]
-        refusal = (starts > self.now and len(future) >= 2 and answer("too_many")
+        refusal = (self.too_long(starts, ends) or starts > self.now and len(future) >= 2 and answer("too_many")
                    or self.overlaps(member, starts, ends) or self.short(starts, ends, amounts))
         if refusal:
             return refusal
@@ -118,7 +123,7 @@ class Rules:
         if ends <= r.starts:
             return answer("bad_time")
         if ends > r.ends:
-            refusal = self.overlaps(r.member, r.ends, ends, r) or self.short(r.ends, ends, r.amounts, r)
+            refusal = self.too_long(r.starts, ends) or self.overlaps(r.member, r.ends, ends, r) or self.short(r.ends, ends, r.amounts, r)
             if refusal:
                 return refusal
         r.ends = ends
@@ -217,11 +222,11 @@ class RandomSequenceTest(TcadTest):
         if kind == "reserve" or not live:
             kind = "reserve"
             starts = rules.now + rng.choice((0, 0, 1, 5, 30, 60)) * HOUR
-            arguments = member, new, starts, starts + rng.choice((0.1, 1, 4, 24, 100)) * HOUR, amounts
+            arguments = member, new, starts, starts + rng.choice((0.1, 1, 4, 24, 72, 100)) * HOUR, amounts
             given = self.ask("tcad_reserve", account, new, "pc", *arguments[2:])
         elif kind == "take_over":
             target = rng.choice(rng.choice([some for some in (idle, idle, running, live) if some]))
-            arguments = member, target, new, rules.now + rng.choice((0.1, 1, 6, 40)) * HOUR, amounts
+            arguments = member, target, new, rules.now + rng.choice((0.1, 1, 6, 40, 100)) * HOUR, amounts
             given = self.ask("tcad_take_over", account, target.id, *arguments[2:])
         else:
             r = rng.choice(live)
@@ -261,7 +266,7 @@ class RandomSequenceTest(TcadTest):
         self.rules.deactivate(member)
         self.check(allowed=theirs)
 
-    # ---------------------------------------------------------------- the six promises
+    # ---------------------------------------------------------------- the seven promises
 
     def check(self, allowed: set = frozenset()) -> None:
         """allowed holds the reservations whose own member, or an owner, changed them in this step."""
@@ -302,6 +307,8 @@ class RandomSequenceTest(TcadTest):
             own = sorted((row["starts"], row["ends"]) for row in live if row["member"] == member)
             for one, following in zip(own, own[1:]):
                 self.assertLessEqual(one[1], following[0])
+        for row in live:                                                         # 7: nothing lasts longer than allowed
+            self.assertLessEqual(row["ends"] - row["starts"], LONGEST)
 
     def test_1500_requests_get_the_answers_of_the_rules(self):
         self.sample()
@@ -320,6 +327,7 @@ class RandomSequenceTest(TcadTest):
                     self.sample()
         self.counts.update(("closed", state) for state, in self.owner.execute("select state from ssc.takeovers"))
         for case in (("reserve", "booked"), ("reserve", "short"), ("reserve", "overlaps"), ("reserve", "too_many"),
+                     ("reserve", "too_long"), ("take_over", "too_long"), ("change_end", "too_long"),
                      ("take_over", "asked"), ("take_over", "booked"), ("take_over", "already_asked"), ("take_over", "in_use"),
                      ("take_over", "short"), ("change_end", "changed"), ("change_end", "short"), ("change_end", "overlaps"),
                      ("cancel", "cancelled"), ("closed", "done"), ("closed", "withdrawn")):

@@ -7,7 +7,7 @@ from psycopg.types.json import Jsonb
 from stack import ALL, EDIT, TcadTest, digest, measure_db_call_ms, p95_ms, race, utc
 
 TEN_MINUTES = 1 / 6
-WEEKS = 21 * 24
+LONGEST = 3 * 24
 
 
 class DefectTest(TcadTest):
@@ -19,7 +19,7 @@ class DefectTest(TcadTest):
             self.member(number)
 
     def test_defect_1_an_idle_holder_kept_the_pc_for_three_weeks(self):
-        held = self.reserve(1, 0, WEEKS)
+        held = self.reserve(1, 0, LONGEST)
         self.pass_time(5)
         self.sync(("swb", 1, 4))
         self.assertEqual(self.take_over(2, held, 4)["result"], "asked")
@@ -30,7 +30,7 @@ class DefectTest(TcadTest):
         self.assertEqual(self.mine(1), [])
 
     def test_defect_2_a_holder_who_never_came_could_not_be_replaced(self):
-        held = self.reserve(1, 0, WEEKS)
+        held = self.reserve(1, 0, LONGEST)
         self.pass_time(3)
         self.sync()
         self.assertEqual(self.take_over(2, held, 4)["result"], "asked")
@@ -50,7 +50,7 @@ class DefectTest(TcadTest):
                 self.reserve(number, 0, 24)
                 self.reserve(number, 48, 72)
                 self.assertEqual(deactivate(), "updated")
-                self.reserve(3, 0, 100)
+                self.reserve(3, 0, LONGEST)
 
     def test_defect_4_the_page_offered_what_the_action_refused(self):
         for holder in (1, 2, 3):
@@ -185,7 +185,7 @@ class TakeoverTest(TcadTest):
         self.assertEqual(self.events()[-1], ("takeover_withdrawn", None))
         self.reserve(1, 48, 50)
         without_account(1)
-        self.reserve(3, 0, 100)
+        self.reserve(3, 0, LONGEST)
 
     def test_the_one_before_stays_when_the_new_one_no_longer_fits(self):
         self.addCleanup(self.owner.execute,
@@ -235,6 +235,12 @@ class TakeoverTest(TcadTest):
         self.pass_time(0.09)
         self.assertFalse(self.page(2)["reservations"][0]["can_take_over"])
         self.assertEqual(self.take_over(2, self.held, 6), {"result": "no_news"})
+
+    def test_a_takeover_lasts_three_days_at_most(self):
+        self.assertEqual(self.take_over(2, self.held, LONGEST + 0.1), {"result": "too_long", "max_days": 3})
+        new = self.ask(ends=LONGEST)
+        self.later()
+        self.assertEqual(self.ids(2), [new])
 
     def test_refusals_because_of_the_new_reservation(self):
         self.reserve(3, 5, 7, {**EDIT, "ram_gib": 20})
