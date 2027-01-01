@@ -1,6 +1,7 @@
 -- Reading the copies of what the club wrote (SPEC-0004).
 --
--- The site and the AI of a member read through _readable_records, and _can_read alone decides who sees what.
+-- The site, the AI of a member and the bot read through _readable_records. _can_read decides who sees what, and the bot
+-- gets no talk.
 
 -- ---------------------------------------------------------------- who sees what
 
