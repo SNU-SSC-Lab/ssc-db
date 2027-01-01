@@ -1,8 +1,10 @@
 # DB 기계에 설치하기
 
+**동아리의 DB 기계에는 이 폴더의 스크립트로 설치하지 않는다.** 설치는 `ssc-infra`의 `machines/db-vm/deploy.sh`, 접속을 여닫는 것은 `machines/db-vm/access.sh`다. `deploy.sh`는 적어 둔 커밋만 보내고, 다른 설치가 도는 동안에는 멈춘다. `push.sh`와 `set-pg-access.sh`를 직접 쓰는 것은 시험 기계에서뿐이다.
+
 `deploy/install.sh`는 DB 기계 한 대에 PostgreSQL 16, 강화된 PostgREST, `nginx` 리버스 프록시(`127.0.0.1:8080`)를 설치하고, 이 체크아웃의 migration과 함수를 적용한다. 활동 기록의 파일을 디스크에 두고 서명한 주소로 준다. Rocky Linux 9와 10에서 시험한다.
 
-## 설치한다
+## 시험 기계에 설치한다
 
 이 저장소의 클론에서 실행한다. `<ssh host>`는 DB 기계에 들어가는 SSH 이름이고, 그 계정은 암호 없이 sudo를 쓸 수 있어야 한다.
 
@@ -58,9 +60,9 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 
 PostgREST와 uv의 버전과 체크섬은 `install.sh` 맨 위에 있다. `tests/test_deploy_pins.py`가 개발 스택(`dev/run.sh`)과 같은 버전인지 확인한다.
 
-- DB 비밀번호가 없다. 접속은 모두 Unix 소켓의 peer 인증이다.
-- 80, 3000, 3001, 5432, 8080 모두 기계 밖에서 닿지 않는다.
-- PostgREST는 `ssc_ax`, `ssc_tcad`, `ssc_control`이 될 수 없다. ax-server, TCAD 에이전트, 조종석 기계 담당은 PostgreSQL 연결로 자기 함수를 부른다 ([ADR-0001](../ADR/0001-sql-functions-are-the-contract.md)).
+- 처음 설치한 직후에는 DB 비밀번호가 없다. 접속은 모두 Unix 소켓의 peer 인증이다. 80, 3000, 3001, 5432, 8080 모두 기계 밖에서 닿지 않는다.
+- `set-pg-access.sh`를 돌리면 정해 준 기계에만 5432가 열리고, 그 로그인에는 비밀번호가 생긴다. 나머지 포트는 그대로 닫혀 있다.
+- PostgREST는 `ssc_ax`, `ssc_tcad`, `ssc_control`이 될 수 없다. ax-server, TCAD 에이전트, 컨트롤 모듈의 기계 담당은 PostgreSQL 연결로 자기 함수를 부른다 ([ADR-0001](../ADR/0001-sql-functions-are-the-contract.md)).
 
 ## JWT 비밀키 무중단 교체 (`deploy/rotate-jwt.sh`)
 
