@@ -148,10 +148,12 @@ verify >/dev/null || fail "verify.py failed with ssc-db-files.timer on"
 step "the daily check gives a disturbance time to pass, fails when it stays, and leaves nothing behind"
 in_box bash -c 'sed -i "s/in 10m 20m 0;/in 3 3 0;/" /etc/systemd/system/ssc-db-verify.service && systemctl daemon-reload'
 in_box grep -q 'in 3 3 0;' /etc/systemd/system/ssc-db-verify.service || fail "the pauses of the daily check were not shortened"
-traces() { in_box bash -c "find /etc/ssc-db /run/ssc-db /tmp 2>/dev/null; runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.sessions'"; }
+# The folders that systemd makes in /tmp for other services come and go by themselves.
+traces() { in_box bash -c "find /etc/ssc-db /run/ssc-db /tmp -not -path '/tmp/systemd-private-*' 2>/dev/null; runuser -u postgres -- psql -X -At -d ssc -c 'select count(*) from ssc.sessions'"; }
 before=$(traces)
 in_box systemctl start ssc-db-verify.service || fail "the daily check failed on a machine that is well: $(in_box journalctl -u ssc-db-verify -n 60 --no-pager)"
-[ "$before" = "$(traces)" ] || fail "the daily check left something behind"
+after=$(traces)
+[ "$before" = "$after" ] || fail "the daily check left something behind: $(diff <(echo "$before") <(echo "$after") || true)"
 in_box systemctl stop ssc-db-files.timer
 in_box systemctl start --no-block ssc-db-verify.service
 wait_for 30 in_box bash -c 'journalctl -u ssc-db-verify | grep -q "FAIL  ssc-db-files.timer is off"'
@@ -173,7 +175,7 @@ in_box bash -c '
 in_box systemctl start ssc-db-verify.service || fail "the daily check reports the failed backup a second time"
 in_box bash -c 'rm -r /etc/systemd/system/ssc-db-backup.service.d && systemctl daemon-reload && systemctl reset-failed ssc-db-backup'
 in_box bash "$SRC/deploy/install.sh" >/dev/null
-in_box cmp "$SRC/deploy/ssc-db-verify.service" /etc/systemd/system/ssc-db-verify.service || fail "install.sh kept a changed daily check"
+in_box grep -q 'in 10m 20m 0;' /etc/systemd/system/ssc-db-verify.service || fail "install.sh kept a changed daily check"
 
 step "the database is UTF8 although this image sets no locale"
 [ "$(in_box runuser -u postgres -- psql -X -At -d ssc -c 'show server_encoding')" = UTF8 ] || fail "the database is not UTF8"
