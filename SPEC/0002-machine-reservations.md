@@ -25,6 +25,7 @@
 7. **새 예약을 넣지 못하면 앞 예약이 이어진다.** 그사이 운영자가 한도를 낮췄거나, 새 예약의 끝이 이미 지났을 때다. 이어받기는 `done`이 되고 이유는 `takeover_refused` 기록에 남는다.
 8. **예약은 활성이고 PC 계정이 있는 부원만 갖는다.** 부원이 비활성이 되거나 계정을 잃으면 진행 중인 예약은 지금 끝나고, 앞으로의 예약은 취소되고, 그 부원이 연 이어받기는 `withdrawn`이 된다. 부원을 바꾸는 함수가 한다([SPEC-0001](0001-club-record-db.md)).
 9. **이름은 본인과 운영자에게만 보인다.** 자리를 쥔 사람의 이름도 같다. 부원 명단에 없는 계정은 운영자에게 계정 이름으로 보인다.
+10. **길이는 시작부터 끝까지 센다.** 예약하거나 늘리거나 이어받을 때 본다. 지금부터 하는 예약은 DB의 시각부터 센다. 사이트와 `ssc-tcad`는 DB가 준 시각에 길이를 더해 끝을 보낸다. 그사이 브라우저의 시계가 앞으로 고쳐지면 "지금부터 3일"이 3일을 조금 넘을 수 있어서, 5분까지는 받는다. 줄이거나 끝내는 것은 길이를 보지 않는다. 그래서 이 규칙이 생기기 전에 더 길게 잡은 예약도 줄일 수 있다. 늘릴 수는 없다.
 
 규칙의 숫자는 한 곳에만 있다.
 
@@ -33,6 +34,7 @@
 | 자원의 용량과 예약 한 건의 최대 | 표 `resources`. 운영자가 `op_set_resource`로 바꾼다 |
 | 묶음과 기본 메모리 | 표 `bundles`. 바꾸는 함수는 없다. 새 migration으로 바꾼다 |
 | 시작 전 예약의 수 | 함수 `_waiting` |
+| 예약 한 건의 최대 길이 | 함수 `_max_days`. 시계의 차이로 봐주는 5분은 함수 `_too_long` |
 | 이어받기까지의 시간 | 함수 `_in_use` |
 | 앞사람이 돌아올 시간 | 함수 `_take_over`, `_begin_the_ten_minutes`, `_takeover_refusal` |
 | 표본이 끊겼다고 보는 시간(5분) | 함수 `_no_news` |
@@ -70,15 +72,16 @@
 
 | 함수 | 인자 | `result` |
 | --- | --- | --- |
-| `*_machines` | `p_from`, `p_to` | `ok`(`now`, `my_waiting`, `my_waiting_max`, `my_reservations`, `machines`), `bad_time`, `no_account` |
-| `*_reserve` | `p_id uuid`, `p_machine`, `p_starts_at`, `p_ends_at`, `p_amounts jsonb` | `booked`, `unchanged`, `id_taken`, `not_found`, `no_account`, `closed`(`reason`), `bad_time`, `out_of_range`(`resource`), `too_many`, `overlaps`(`id`), `short`(`resource`, `at`, `missing`) |
-| `*_change_end` | `p_id`, `p_ends_at` | `changed`, `unchanged`, `not_found`, `no_account`, `finished`, `bad_time`, `closed`(`reason`), `overlaps`(`id`), `short`(`resource`, `at`, `missing`) |
+| `*_machines` | `p_from`, `p_to` | `ok`(`now`, `my_waiting`, `my_waiting_max`, `max_days`, `my_reservations`, `machines`), `bad_time`, `no_account` |
+| `*_reserve` | `p_id uuid`, `p_machine`, `p_starts_at`, `p_ends_at`, `p_amounts jsonb` | `booked`, `unchanged`, `id_taken`, `not_found`, `no_account`, `closed`(`reason`), `bad_time`, `too_long`(`max_days`), `out_of_range`(`resource`), `too_many`, `overlaps`(`id`), `short`(`resource`, `at`, `missing`) |
+| `*_change_end` | `p_id`, `p_ends_at` | `changed`, `unchanged`, `not_found`, `no_account`, `finished`, `bad_time`, `closed`(`reason`), `too_long`(`max_days`), `overlaps`(`id`), `short`(`resource`, `at`, `missing`) |
 | `*_cancel` | `p_id` | `cancelled`, `unchanged`, `not_found`, `no_account`, `started`, `finished` |
 | `*_take_over` | `p_target uuid`, `p_id uuid`, `p_ends_at`, `p_amounts jsonb` | `asked`(`closes_at`), `already_asked`(`closes_at`), `booked`, `in_use`(`last_used_at`), `mine`, `not_running`, `no_news`, 그리고 `*_reserve`의 다른 결과 |
 
 - 예약의 ID는 부르는 쪽이 만든다. 같은 내용을 다시 보내면 `unchanged`이고, 다른 내용이 쓴 ID면 `id_taken`이다.
 - 남의 예약은 `not_found`다. 진행 중인 예약에 지난 시각을 보내면 지금 끝난다. 예약을 받지 않는 기계에서도 줄이거나 취소할 수 있다.
 - `out_of_range`의 `resource`는 양이 틀린 자원이다. 자리가 묶음과 다르면 `null`이다.
+- `too_long`의 `max_days`는 예약 한 건의 최대 길이(일)다. `*_machines`의 답에도 같은 값이 있어서, 화면은 더 긴 길이를 고르지 못하게 할 수 있다.
 - `short`는 처음으로 들어가지 않는 자원, 때, 모자란 양을 준다.
 - `*_take_over`는 새 예약이 그대로 들어가면 `booked`이고 앞 예약을 건드리지 않는다. 들어가지 않을 때만 이어받기를 연다. 새 예약의 끝이 `closes_at`보다 늦지 않으면 `bad_time`이다.
 - 예약 하나는 `id`, `starts_at`, `ends_at`, `bundle`, `amounts`다. `my_reservations`에는 `machine`이 더 있다. `machines[].reservations`에는 `mine`, `name`, `can_take_over`, `takeover_closes_at`이 더 있다. `can_take_over`는 `*_take_over`가 묻는 것과 같은 함수의 답이다.
@@ -149,7 +152,7 @@
 
 | ID | Given / When | Then | 검증 증거 |
 | --- | --- | --- | --- |
-| 01 | 부원 여덟 명의 무작위 요청 1,500건. 시간이 흐르고 쓰는 사람이 바뀐다 | 모든 답이 느린 기준 구현과 같다. 요청마다 표의 행이 아래의 여섯 가지를 지킨다 | `test_1500_requests_get_the_answers_of_the_rules` |
+| 01 | 부원 여덟 명의 무작위 요청 1,500건. 시간이 흐르고 쓰는 사람이 바뀐다 | 모든 답이 느린 기준 구현과 같다. 요청마다 표의 행이 아래의 일곱 가지를 지킨다 | `test_1500_requests_get_the_answers_of_the_rules` |
 | 02 | 3시간 넘게 쓰지 않은 예약을 이어받는다. 한 번도 쓰지 않은 예약도 같다 | `asked`. PC가 알고 10분 뒤의 표본에서 앞 예약이 끝나고 새 예약이 시작한다. PC의 시계가 앞서도 10분은 줄지 않는다 | `test_defect_1_an_idle_holder_kept_the_pc_for_three_weeks`, `test_defect_2_a_holder_who_never_came_could_not_be_replaced`, `test_the_one_before_is_told_and_has_ten_minutes`, `test_the_ten_minutes_begin_when_the_pc_hears_of_it`, `test_a_pc_whose_clock_is_ahead_ends_nothing_early` |
 | 03 | 그 10분 안에 앞사람이 다시 쓴다. 또는 늘리기만 한다 | 쓰면 `withdrawn`이고 앞 예약이 이어진다. 늘리기만 하면 이어받기가 그대로 간다 | `test_who_uses_tcad_again_keeps_the_reservation`, `test_extending_is_no_use` |
 | 04 | 이어받기가 열린 동안 다른 부원이 그 시간을 예약한다 | `short`. 앞 예약과 새 예약이 모두 쓰지 않는 양은 예약된다 | `test_nobody_else_gets_the_time_while_it_is_open`, `test_what_neither_of_the_two_needs_stays_free` |
@@ -165,8 +168,9 @@
 | 14 | 역할이 자기 것이 아닌 함수를 부르거나 표를 읽는다. 설치한 PostgREST에 `ssc_tcad`의 토큰을 보낸다 | 모두 403이다 | `tests/test_contract.py`, `deploy/verify.py` |
 | 15 | `0002`까지만 적용한 DB의 덤프를 `restore.sh`로 복구한다. 이어서 실행기를 다시 돌린다 | 부원이 남고 새 표와 함수가 생긴다. 다시 돌린 뒤의 덤프는 똑같다. 함수 파일의 한 줄을 고치고 돌리면 덤프에서 그 줄만 다르다 | `deploy/test.sh` |
 | 16 | 곧 시작하는 예약, 곧 끝나는 예약, 먼 예약, 취소한 예약이 있을 때 앞으로의 예약을 묻는다 | 시작이나 끝이 그 시간 안에 있는 것만 시작 순으로 나온다. 분이 1부터 1,440이 아니면 `22023`이다 | `test_what_begins_or_ends_soon` |
+| 17 | 3일을 넘게 예약하거나, 늘리거나, 이어받는다. 브라우저의 시계가 4분 앞선다. 규칙보다 긴 옛 예약을 줄인다 | 넘으면 `too_long`과 `max_days` 3이다. 꼭 3일, 4분 앞선 시계의 "지금부터 3일", 끝나는 시각에 이어서 하는 예약은 된다. 줄이기와 끝내기는 언제나 된다 | `test_a_reservation_lasts_three_days_at_most`, `test_an_extension_counts_from_the_start`, `test_three_days_by_a_clock_that_is_ahead`, `test_a_longer_one_from_before_the_rule_can_only_get_shorter`, `test_a_takeover_lasts_three_days_at_most` |
 
-01이 언제나 확인하는 여섯 가지.
+01이 언제나 확인하는 일곱 가지.
 
 - 겹치는 예약의 합이 용량을 넘지 않는다.
 - 3시간 안에 쓴 예약은 남의 요청으로 끝나지 않는다.
@@ -174,6 +178,7 @@
 - 이어받기가 `done`이면 요청한 부원의 예약이 시작했거나, 넣지 못한 이유가 기록에 있다.
 - 이어받기가 열린 동안 다른 부원의 예약과 연장은 잡아 둔 시간에 들어가지 못한다.
 - 한 부원의 예약은 한 번에 하나만 진행된다.
+- 예약 한 건은 시작부터 끝까지 3일 5분을 넘지 않는다.
 
 ## rollout·rollback·관측
 

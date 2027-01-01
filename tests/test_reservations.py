@@ -13,7 +13,10 @@ from stack import (ALL, EDIT, TcadTest, digest, measure_db_call_ms, overlap, p95
 
 RESERVE = ("select ssc.tcad_reserve(%s, gen_random_uuid(), 'pc', now() + interval '1 day', now() + interval '2 days', %s)"
            " ->> 'result'")
-EXTEND = "select ssc.tcad_change_end(%s, %s, now() + interval '9 days') ->> 'result'"
+EXTEND = "select ssc.tcad_change_end(%s, %s, now() + interval '3 days') ->> 'result'"
+DAYS = 24
+MINUTES = 1 / 60
+TOO_LONG = {"result": "too_long", "max_days": 3}
 
 
 def ram(amount) -> dict:
@@ -55,8 +58,24 @@ class ReservationsTest(TcadTest):
         self.reserve(1, 60 * 24, 62 * 24)
         self.assertEqual(self.try_to_reserve(1, 70 * 24, 71 * 24), {"result": "too_many"})
         page = self.call("web_machines", p_token_hash=digest("1"), p_from=self.at(-1), p_to=self.at(100))
-        self.assertEqual((page["my_waiting"], page["my_waiting_max"]), (2, 2))
+        self.assertEqual((page["my_waiting"], page["my_waiting_max"], page["max_days"]), (2, 2, 3))
         self.assertEqual((len(page["my_reservations"]), len(page["machines"][0]["reservations"])), (3, 2))
+
+    def test_a_reservation_lasts_three_days_at_most(self):
+        starts = self.at(9 * DAYS)
+        exactly = {"p_starts_at": starts, "p_ends_at": starts + timedelta(days=3)}
+        self.assertEqual(self.try_to_reserve(1, 0, 0, **{**exactly, "p_ends_at": starts + timedelta(days=4)}), TOO_LONG)
+        self.assertEqual(self.try_to_reserve(1, 0, 0, **exactly), {"result": "booked"})
+        self.reserve(2, 0, 3 * DAYS)
+        following = {"p_starts_at": self.mine(2)[0]["ends_at"]}
+        self.assertEqual(self.try_to_reserve(2, 0, 7 * DAYS, **following), TOO_LONG)
+        self.assertEqual(self.try_to_reserve(2, 0, 6 * DAYS, **following), {"result": "booked"})
+
+    def test_three_days_by_a_clock_that_is_ahead(self):
+        past = self.at(-9 * DAYS)                                  # what the site sends for "now"
+        self.assertEqual(self.try_to_reserve(1, 0, 3 * DAYS + 6 * MINUTES, EDIT, p_starts_at=past), TOO_LONG)
+        self.assertEqual(self.try_to_reserve(1, 0, 3 * DAYS + 4 * MINUTES, EDIT, p_starts_at=past), {"result": "booked"})
+        self.assertEqual(self.try_to_reserve(2, 4 * MINUTES, 3 * DAYS + 4 * MINUTES, EDIT), {"result": "booked"})
 
     def test_the_reservations_of_one_member_never_overlap(self):
         first = self.reserve(1, 2, 4, EDIT)
@@ -138,6 +157,22 @@ class ReservationsTest(TcadTest):
         self.assertEqual(self.change_end(1, held, 1), {"result": "finished"})
         self.assertEqual(self.cancel(1, held), {"result": "finished"})
         self.reserve(3, 0, 3)
+
+    def test_an_extension_counts_from_the_start(self):
+        running, waiting = self.reserve(1, 0, 24, EDIT), self.reserve(2, 24, 48, EDIT)
+        self.pass_time(20)
+        self.assertEqual(self.change_end(1, running, 3 * DAYS), TOO_LONG)
+        self.assertEqual(self.change_end(1, running, 3 * DAYS - 20), {"result": "changed"})
+        self.assertEqual(self.change_end(1, running, 3 * DAYS - 19), TOO_LONG)
+        self.assertEqual(self.change_end(2, waiting, 3 * DAYS + 5), TOO_LONG)
+        self.assertEqual(self.change_end(2, waiting, 3 * DAYS + 4), {"result": "changed"})
+
+    def test_a_longer_one_from_before_the_rule_can_only_get_shorter(self):
+        held = self.reserve(1, 0, 2)
+        self.owner.execute("update ssc.reservations set ends_at = starts_at + interval '21 days'")
+        self.assertEqual([self.change_end(1, held, ends) for ends in (22 * DAYS, 10 * DAYS, 11 * DAYS, -1)],
+                         [TOO_LONG, {"result": "changed"}, TOO_LONG, {"result": "changed"}])
+        self.assertEqual(self.mine(1), [])
 
     def test_cancel_one_that_has_not_begun(self):
         held = self.reserve(1, 1, 2)
@@ -319,6 +354,6 @@ class ReservationsTest(TcadTest):
         for _ in range(55):
             with self.owner.transaction(force_rollback=True):
                 times.append(measure_db_call_ms(
-                    self.owner, "ssc.tcad_reserve('ssc01', gen_random_uuid(), 'pc', now(), now() + interval '60 days', %s)",
+                    self.owner, "ssc.tcad_reserve('ssc01', gen_random_uuid(), 'pc', now(), now() + interval '3 days', %s)",
                     (Jsonb(ALL),), expected_result="booked"))
         self.assertLessEqual(p95_ms(times[5:]), 20.0)

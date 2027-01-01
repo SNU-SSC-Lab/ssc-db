@@ -68,7 +68,7 @@ as $$
     when p_me.id is null then ssc._answer('no_account')
     when not (ssc._is_time(p_from) and ssc._is_time(p_to) and p_from < p_to) then ssc._answer('bad_time')
     else ssc._answer('ok', to_jsonb(ssc._waiting(p_me.id)) || jsonb_build_object(
-           'now', now(), 'my_reservations', ssc._own_reservations(p_me.id),
+           'now', now(), 'max_days', ssc._max_days(), 'my_reservations', ssc._own_reservations(p_me.id),
            'machines', to_jsonb(array(
              select ssc._machine_json(p_me, m, p_from, p_to) from ssc.machines m order by m.id)))) end
 $$;

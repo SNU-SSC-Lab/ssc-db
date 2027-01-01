@@ -85,6 +85,24 @@ as $$
    where member_id = p_member_id and state = 'booked' and starts_at > now() and ends_at > now()  -- ends_at has the index
 $$;
 
+-- How many days a reservation may last, from its start to its end.
+create or replace function ssc._max_days()
+returns int
+language sql immutable
+as $$
+  select 3
+$$;
+
+-- 'too_long' with that number, or null. Who asks for three days from now sends the end by another clock, which may be
+-- five minutes ahead.
+create or replace function ssc._too_long(p_from timestamptz, p_to timestamptz)
+returns jsonb
+language sql stable
+as $$
+  select ssc._answer('too_long', jsonb_build_object('max_days', ssc._max_days()))
+   where p_to > p_from + make_interval(days => ssc._max_days(), mins => 5)
+$$;
+
 -- The bundle with exactly these seats, if the memory is a whole number. Compared as text, because jsonb
 -- takes 1.0 for 1.
 create or replace function ssc._bundle(p_machine text, p_amounts jsonb)
@@ -254,6 +272,7 @@ begin
     ssc._closed(p_machine),
     case when not (ssc._is_time(p_starts_at) and ssc._is_time(p_ends_at) and v_start < p_ends_at)
       then ssc._answer('bad_time') end,
+    ssc._too_long(v_start, p_ends_at),
     ssc._out_of_range(p_machine, p_amounts),
     case when v_start > now() and (select my_waiting >= my_waiting_max from ssc._waiting(p_me.id))
       then ssc._answer('too_many') end,
@@ -303,6 +322,7 @@ declare
     when v_end = r.ends_at then ssc._answer('unchanged')
     when v_end > r.ends_at then coalesce(
       ssc._closed(r.machine_id),
+      ssc._too_long(r.starts_at, v_end),
       ssc._overlaps(r.member_id, r.machine_id, r.ends_at, v_end),
       ssc._short(r.machine_id, r.ends_at, v_end, r.amounts, r.id)) end;
 begin
