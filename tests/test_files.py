@@ -736,6 +736,18 @@ class PaperFilesTest(PapersTest, FilesTest):
         self.assertEqual(self.disk(), {hash_of(webp("another"))})
         self.assertEqual(self.removed(), {hash_of(content): "unused"})
 
+    def test_an_image_of_a_record_keeps_its_view_while_a_paper_uses_it(self):                  # 21 of SPEC-0007
+        whole, view, papers = webp("whole"), webp("view"), [self.create(), self.create()]
+        for paper, content in zip(papers, (whole, view)):
+            self.upload(paper, "page", content)
+        self.owner.execute("update ssc.files set view_sha256 = %s where sha256 = %s", (hash_of(view), hash_of(whole)))
+        self.ask("web_paper_delete", p_paper=papers[1])
+        self.run_files()
+        self.assertEqual(self.disk(), {hash_of(whole), hash_of(view)})
+        self.ask("web_paper_delete", p_paper=papers[0])
+        self.run_files()
+        self.assertEqual((self.disk(), self.known()), (set(), {}))
+
     def test_what_an_owner_withdrew_leaves_the_papers_too(self):                               # 22 of SPEC-0007
         paper, content = self.create(), pdf_of("bad")
         self.upload(paper, "pdf", content)

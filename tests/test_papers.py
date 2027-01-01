@@ -485,6 +485,14 @@ class SiteFileTest(PapersTest):
         self.assertEqual(self.paper(paper, VISITOR)["files"]["pdf"]["sha256"], hash_of(pdf("third")))
         self.assertEqual(self.result("web_file", VISITOR, p_sha256=hash_of(pdf())), "not_found")
 
+    def test_a_withdrawn_file_does_not_bring_back_the_one_it_replaced(self):                   # 22
+        paper, draft = self.publish(), self.create()
+        self.upload(draft, "pdf", pdf())                                     # so the first file stays in the store
+        self.upload(paper, "pdf", pdf("bad"))
+        self.store()
+        self.owner.execute("update ssc.files set withdrawn_at = now(), stored_at = null where sha256 = %s", (hash_of(pdf("bad")),))
+        self.assertIsNone(self.paper(paper, VISITOR)["files"]["pdf"])
+        self.assertEqual(self.result("web_file", VISITOR, p_sha256=hash_of(pdf())), "not_found")
 
     def test_a_file_replaced_before_others_saw_it_is_not_for_them(self):                       # 20
         for state, wider in (("draft", "members"), ("draft", "public"), ("members", "public")):

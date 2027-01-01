@@ -47,7 +47,8 @@ $$;
 
 -- ---------------------------------------------------------------- the store
 
--- The files of a paper as others get them. While a new one is not on the disk yet, it is the one before.
+-- The files of a paper as others get them. While a new one is not on the disk yet, it is the one before. A new one that an
+-- owner withdrew leaves the disk too, but does not bring back what it replaced.
 create or replace function ssc._paper_files_shown(p_paper bigint)
 returns table (slot text, name text, media_type text, sha256 text, bytes bigint, ready boolean)
 language sql stable
@@ -56,7 +57,8 @@ as $$
     from ssc.paper_files a
     join ssc.files given on given.sha256 = a.sha256
     left join ssc.files earlier on earlier.sha256 = a.before_sha256 and earlier.stored_at is not null
-    join ssc.files f on f.sha256 = case when given.stored_at is null then coalesce(earlier.sha256, given.sha256)
+    join ssc.files f on f.sha256 = case when given.stored_at is null and given.withdrawn_at is null
+                                        then coalesce(earlier.sha256, given.sha256)
                                         else given.sha256 end
    where a.paper_id = p_paper and f.withdrawn_at is null
 $$;
@@ -70,7 +72,7 @@ as $$
   select sha256 from ssc.paper_files
   union
   select a.before_sha256 from ssc.paper_files a join ssc.files f using (sha256)
-   where a.before_sha256 is not null and f.stored_at is null
+   where a.before_sha256 is not null and f.stored_at is null and f.withdrawn_at is null
   union
   select sha256 from ssc.site_pictures
 $$;

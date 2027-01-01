@@ -42,6 +42,8 @@ USED = """
     select f.view_sha256 from ssc.record_files join ssc.files f using (sha256) where f.view_sha256 is not null
     union
     select ssc._paper_files_used()
+    union -- an image that a record brought keeps its view, also when only a paper still uses it: ssc.files refers to it
+    select f.view_sha256 from ssc.files f where f.view_sha256 is not null and f.sha256 in (select ssc._paper_files_used())
 """
 # Whether the site may open a file f, as ssc._files_json says it. A file with a view is shown as its view, and an image
 # without one is not shown. What a paper or a page of the site uses is shown as it is: ssc._content_problem looked at it.
