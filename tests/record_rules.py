@@ -178,10 +178,11 @@ class Rules:
         return source.team and self.teams[source.team].generation or source.generation or by_date
 
     def readable(self, reader: int | None) -> dict[str, dict]:
-        """Every record that a member sees, or that everybody sees if there is no reader."""
+        """Every record that a member sees, or without a reader what the bot may tell in Slack: what everybody sees, and no talk."""
         def may(source: Source) -> bool:
             team = source.team and self.teams[source.team]
             return not team or bool(team.ended_on) or reader in (OWNER, ADMIN) or reader in team.people
         return {name: {"title": given["title"], "body": self.body(given), "files": self.files(given),
                        "generation": self.generation(given), "gone": name in self.gone}
-                for name, given in self.records.items() if may(self.sources[given["source"]])}
+                for name, given in self.records.items()
+                if may(self.sources[given["source"]]) and (reader is not None or given["kind"] != "chat")}
