@@ -11,7 +11,7 @@ bash deploy/push.sh <ssh host>            # HEAD를 보낸다
 bash deploy/push.sh <ssh host> <commit>   # 다른 커밋을 보낸다
 ```
 
-`push.sh`는 그 커밋의 파일을 기계에 다 받은 뒤에 `/opt/ssc-db`와 바꾼다. 전송이 끊기면 예전 파일이 그대로 남는다. 그다음 기계에서 `sudo bash /opt/ssc-db/deploy/install.sh`를 실행한다. 설치와 확인이 끝나면 커밋 ID를 `/opt/ssc-db/DEPLOYED_COMMIT`에 적는다. 기계에는 git이 없어도 된다.
+`push.sh`는 그 커밋의 파일을 기계에 다 받은 뒤에 `/opt/ssc-db`와 바꾼다. 전송이 끊기면 예전 파일이 그대로 남는다. 바꾸기 전에 그 커밋의 실행기로 `--plan`을 돌린다. DB에 적용한 migration을 모르는 옛 커밋이거나 DB가 답하지 않으면 아무것도 바꾸지 않고 멈춘다. 까닭은 [SPEC-0007](../SPEC/0007-papers.md)의 rollback에 있다. 그다음 기계에서 `sudo bash /opt/ssc-db/deploy/install.sh`를 실행한다. 설치와 확인이 끝나면 커밋 ID를 `/opt/ssc-db/DEPLOYED_COMMIT`에 적는다. 기계에는 git이 없어도 된다.
 
 끝에 확인마다 한 줄(`ok` 또는 오래된 백업 시 `WARN`)이 찍히고 `installed:`로 시작하는 줄이 나온다.
 
@@ -43,7 +43,7 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 | JWT 대칭 JWKS | `/etc/ssc-db/jwt.jwks` (`0640 root:ssc_rest`), `/etc/ssc-db/postgrest.env` (`0600 root:root`, `PGRST_JWT_SECRET=@/etc/ssc-db/jwt.jwks`). 기존 평문 비밀키가 있으면 `k1`으로 무손실 변환한다. `deploy/rotate-jwt.sh`로 `SIGUSR2` 무중단 교체한다 |
 | `nginx` 리버스 프록시 | `/etc/nginx/nginx.conf`(기본 80번 포트 블록 없음, `worker_processes 2`), `/etc/nginx/conf.d/ssc-db.conf`(`127.0.0.1:8080`). `ssc_db/contract.py`에 있는 `ssc_web`의 함수만 허용(`POST` 전용), `limit_req` 앞의 `X-SSC-Site-Key` 선검사(`/etc/ssc-db/nginx-site-key.map` `0640 root:nginx`), `Bearer` 형식 검사, 16 KiB 상한(파일의 조각을 받는 `web_paper_upload_part`만 3 MiB), RPC·`/healthz` 분리 `limit_req`, 비밀 미기록 접근 로그 |
 | uv | `/usr/local/bin/uv`. 가상환경 `.venv`는 체크아웃 안에 생긴다 |
-| 활동 기록과 Paper의 파일 | `/srv/ssc/files` (`2750 postgres:nginx`). 부원에게 여는 파일은 `0640`, 사진의 원본은 `0600`이라 nginx도 읽지 못한다. `ssc-db-files.timer`가 10분마다 `deploy/files.py run`을 돌린다 |
+| 활동 기록과 Paper의 파일 | `/srv/ssc/files` (`2750 postgres:nginx`). 부원에게 여는 파일은 `0640`, 사진의 원본은 `0600`이라 nginx도 읽지 못한다. `ssc-db-files.timer`가 1분마다 `deploy/files.py run`을 돌린다 |
 | 파일 주소의 서명 열쇠 | `/etc/ssc-db/nginx-files-key.map` (`0640 root:nginx`). 사이트가 같은 열쇠를 갖는다 |
 | 자동 보안 업데이트 | `/etc/dnf/automatic.conf`와 `dnf-automatic.timer`. 매일 아침 6시와 7시 사이에 보안 업데이트를 넣는다. PostgreSQL도 포함한다. 기계를 재부팅하지는 않는다 |
 | 로컬 백업 | `/var/backups/ssc-db/local` (`0700 postgres:postgres`). 매일 03:00 KST(`ssc-db-backup.timer`)에 덤프·행 수·권한 복구 대조 후 최근 14개 유지 |
@@ -113,7 +113,7 @@ sudo -u postgres psql -d ssc -c "update ssc.generations set started_on = '2027-0
 파일이 디스크에 놓이고 지워지는 규칙, 주소에 서명하는 방법, `removed`의 모양은 [SPEC-0004](../SPEC/0004-records.md)에 있다. 사람이 할 일은 아래뿐이다.
 
 ```bash
-# 10분을 기다리지 않고 지금 돌린다. 실패하면 이유를 본다
+# 다음 1분을 기다리지 않고 지금 돌린다. 실패하면 이유를 본다
 sudo systemctl start ssc-db-files.service
 sudo journalctl -u ssc-db-files.service -n 20
 ```

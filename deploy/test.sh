@@ -368,6 +368,15 @@ for _ in range(80):
 c_burst.close()
 assert burst_codes.count(200) >= 20 and burst_codes.count(429) >= 10, f"unexpected burst distribution: 200={burst_codes.count(200)} 429={burst_codes.count(429)}"
 
+# The site asks about thirty files at once, and about many on the next page. That takes nothing from the other functions.
+time.sleep(2.5)
+def question(_):
+    return rpc(front, "web_file", web, {"p_sha256": "0" * 64}, headers=hdr)
+with concurrent.futures.ThreadPoolExecutor(10) as pool:
+    answers = list(pool.map(question, range(200)))
+assert [st for st, _ in answers] == [200] * 200, f"web_file is limited too early: {[st for st, _ in answers]}"
+assert [rpc(front, "web_session", web, arg, headers=hdr)[0] for _ in range(30)] == [200] * 30, "web_file used up the limit of web_session"
+
 # Wait for ssc_global bucket to drain, then run a >=400 r/s invalid-site-key fake-token flood while sending
 # 30 valid site-key requests: ALL 30 valid site requests must succeed with 200.
 time.sleep(2.5)
@@ -1366,6 +1375,13 @@ step "a transfer that is cut short does not replace the tree"
 ! CUT_AT=2048 push >/dev/null 2>&1 || fail "push.sh reported success for a transfer that was cut short"
 [ "$tree_before" = "$(tree_on_the_machine)" ] || fail "the cut transfer changed the tree on the machine"
 
+step "push.sh refuses a commit that is older than the database"
+in_box runuser -u postgres -- psql -X -q -d ssc -c "insert into ssc.schema_migrations (name) values ('9999_newer.sql')"
+! older=$(push 2>&1) || fail "push.sh sent a commit that is older than the database"
+[[ "$older" == *9999_newer.sql* ]] || fail "push.sh stopped for another reason: $older"
+[ "$tree_before" = "$(tree_on_the_machine)" ] || fail "the refused push changed the tree on the machine"
+in_box runuser -u postgres -- psql -X -q -d ssc -c "delete from ssc.schema_migrations where name = '9999_newer.sql'"
+
 step "push.sh replaces the tree with one commit, keeps the virtual environment and records the commit"
 in_box touch "$SRC/left-by-an-older-commit"
 venv_before=$(in_box stat -c %i "$SRC/.venv/pyvenv.cfg")
@@ -1841,6 +1857,21 @@ for given in (add, picture):
     assert command(*given) == planned, planned
     assert command(*given) == {"unchanged"}
 assert opened(pdf("by command")) and opened(webp("by command"))
+
+# A run that has looked at the database already is under way: one that only sleeps, and brings nothing to the disk.
+drop_in = Path("/run/systemd/system/ssc-db-files.service.d/slow.conf")
+drop_in.parent.mkdir(parents=True)
+drop_in.write_text("[Service]\nExecStart=\nExecStart=/bin/sleep 5\n")
+subprocess.run(["systemctl", "stop", "ssc-db-files.timer"], check=True)
+subprocess.run(["systemctl", "daemon-reload"], check=True)
+subprocess.run(["systemctl", "start", "--no-block", "ssc-db-files.service"], check=True)
+time.sleep(1)
+drop_in.unlink()
+subprocess.run(["systemctl", "daemon-reload"], check=True)
+(folder / "a.webp").write_bytes(webp("during a run"))
+assert command(*picture) == {"updated"}
+assert opened(webp("during a run")), "papers.sh was done before the file was on the disk"
+subprocess.run(["systemctl", "start", "ssc-db-files.timer"], check=True)
 PY
 
 # Deactivating U0MEM01 via members.sh set must delete their active session and clear account cleanly with --account none.

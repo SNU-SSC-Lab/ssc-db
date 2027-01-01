@@ -24,6 +24,14 @@ as $$
   select 200 * 1024 * 1024::bigint
 $$;
 
+-- What may wait for deploy/files.py at a time, from everybody: it lies in the database, whoever deleted its paper since.
+create or replace function ssc._most_waiting_bytes()
+returns bigint
+language sql immutable
+as $$
+  select 1024 * 1024 * 1024::bigint
+$$;
+
 -- What the files of a member take, with those on their way. Not counted is what lies in one place, which gets another file.
 create or replace function ssc._paper_bytes(p_member_id bigint, p_but_paper bigint default null, p_but_slot text default null)
 returns bigint
@@ -205,6 +213,9 @@ begin
     select paper_id, slot from ssc.paper_uploads where started_at < now() - interval '1 day' for update skip locked);
   if ssc._paper_bytes(me.id, p.id, p_slot) + p_bytes > ssc._paper_storage_limit() then
     return ssc._answer('storage_full', jsonb_build_object('limit', ssc._paper_storage_limit()));
+  end if;
+  if (select coalesce(sum(octet_length(content)), 0) from ssc.file_parts) + p_bytes > ssc._most_waiting_bytes() then
+    return ssc._answer('storage_full', jsonb_build_object('limit', ssc._most_waiting_bytes()));
   end if;
   insert into ssc.paper_uploads (paper_id, slot, name, sha256, bytes) values (p.id, p_slot, v_name, p_sha256, p_bytes)
   on conflict (paper_id, slot) do update set name = excluded.name, started_at = now();

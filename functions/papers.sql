@@ -357,6 +357,8 @@ begin
     return ssc._answer('incomplete', jsonb_build_object('missing', v_missing));
   end if;
   update ssc.papers set state = p_state, updated_at = now() where id = p.id;
+  -- A file that was replaced before others saw the paper is not for them, also while the new one is not on the disk.
+  update ssc.paper_files set before_sha256 = null where paper_id = p.id and p_state <> 'draft';
   perform ssc._log_paper_event(p_actor, 'state_changed', p.id, jsonb_build_object('old_state', p.state, 'state', p_state));
   return ssc._answer('updated');
 end $$;

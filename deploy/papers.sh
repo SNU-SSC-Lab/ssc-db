@@ -19,5 +19,7 @@ die() { printf 'papers: %s\n' "$*" >&2; exit 1; }
 for argument in "$@"; do
   [ "$argument" != --plan ] || exit 0
 done
+# A start during a run waits for that run only, and it may have looked at the database before the new files came.
+systemctl start ssc-db-files.service || true
 systemctl start ssc-db-files.service \
   || die "it is in the database, but the files are not on the disk yet: journalctl -u ssc-db-files.service"

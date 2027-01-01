@@ -2,7 +2,7 @@
 machine. /srv/ssc/files has each file under the hash of its content, and /var/backups/ssc-db/export/files has its
 ciphertext for the backup.
 
-    files.py run              every ten minutes (ssc-db-files.timer)
+    files.py run              every minute (ssc-db-files.timer)
     files.py run --compare    before the daily dump (backup.sh)
     files.py run --only-withdrawn    before another database takes the place of the live one (restore.sh)
     files.py restore FOLDER   after restore.sh, with the decrypted files of a backup

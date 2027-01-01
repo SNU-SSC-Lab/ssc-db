@@ -408,6 +408,21 @@ class UploadTest(PapersTest):
         self.assertEqual((page["stored_bytes"], page["stored_limit"]), (200 * 1024 * 1024,) * 2)
         self.assertEqual(self.begin(self.create(MEMBER), "pdf", b"x", MEMBER, p_bytes=largest)["result"], "ok")
 
+    def test_what_waits_for_the_disk_has_a_limit(self):                                        # 17
+        self.assertEqual(self.one("select ssc._most_waiting_bytes()"), 1024**3)
+        limit = "create or replace function ssc._most_waiting_bytes() returns bigint language sql immutable as 'select {}::bigint'"
+        self.addCleanup(self.owner.execute, limit.format(1024**3))
+        self.owner.execute(limit.format(100))
+        for seed in ("a", "b"):                                  # each has 40 bytes, and a deleted paper leaves them waiting
+            paper = self.create()
+            self.assertEqual(self.upload(paper, "pdf", pdf(seed)), "saved")
+            self.ask("web_paper_delete", p_paper=paper)
+        paper = self.create()
+        self.assertEqual(self.ask("web_my_papers")["stored_bytes"], 0)
+        self.assertEqual(self.begin(paper, "pdf", pdf("c")), {"result": "storage_full", "limit": 100})
+        self.store()
+        self.assertEqual(self.upload(paper, "pdf", pdf("c")), "saved")
+
     def test_parts_that_nobody_finished_go(self):                                              # 18
         paper, content = self.create(), pdf("long", PART + 5)
         self.begin(paper, "pdf", content)
@@ -469,6 +484,22 @@ class SiteFileTest(PapersTest):
         self.store()
         self.assertEqual(self.paper(paper, VISITOR)["files"]["pdf"]["sha256"], hash_of(pdf("third")))
         self.assertEqual(self.result("web_file", VISITOR, p_sha256=hash_of(pdf())), "not_found")
+
+
+    def test_a_file_replaced_before_others_saw_it_is_not_for_them(self):                       # 20
+        for state, wider in (("draft", "members"), ("draft", "public"), ("members", "public")):
+            with self.subTest(state=state, wider=wider):
+                secret, clean = pdf(f"secret {state} {wider}"), pdf(f"clean {state} {wider}")
+                paper = self.publish(state, seed=f"{state} {wider}")
+                self.upload(paper, "pdf", secret)
+                self.store()
+                self.upload(paper, "pdf", clean)
+                self.assertEqual(self.paper(paper)["files"]["pdf"]["sha256"], hash_of(secret), "the member still sees it")
+                self.assertEqual(self.result("web_paper_set_state", p_paper=paper, p_state=wider), "updated")
+                for who in (VISITOR, MEMBER, AUTHOR):
+                    self.assertEqual(self.result("web_file", who, p_sha256=hash_of(secret)), "not_found")
+                shown = self.paper(paper, MEMBER)["files"]["pdf"]
+                self.assertEqual((shown["sha256"], shown["ready"]), (hash_of(clean), False))
 
 
 class LockTest(PapersTest):
