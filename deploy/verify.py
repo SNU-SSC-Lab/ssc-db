@@ -216,6 +216,12 @@ def updates_install_themselves() -> bool:
     )
 
 
+def time_limits_hold() -> bool:
+    return subprocess.run(
+        ["runuser", "-u", "postgres", "--", sys.executable, DEPLOY_DIR / "entrance_lib.py", "time-limits", "--check"],
+        cwd=DEPLOY_DIR, check=False).returncode == 0
+
+
 def failed_services() -> list[str]:
     """Those whose last run failed. The backup also fails when a file is missing or damaged."""
     services = ("ssc-db-files.service", "ssc-db-backup.service")
@@ -268,6 +274,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             failed += 1
             print(f"FAIL  {timer} is off; run deploy/install.sh")
+    if time_limits_hold():
+        print("ok    a caller that hangs loses its locks")
     else:
         failed += 1
         print("FAIL  a time limit is missing; run deploy/install.sh")

@@ -22,7 +22,7 @@ bash deploy/push.sh <ssh host> <commit>   # 다른 커밋을 보낸다
 ## 확인한다
 
 ```bash
-# 설치된 PostgREST와 nginx에 읽기 요청을 보내고 백업 신선도(48시간), sshd의 설정, 파일의 주소와 타이머를 확인한다
+# 설치된 PostgREST와 nginx에 읽기 요청을 보내고 백업 신선도(48시간), 시간 제한, sshd의 설정, 파일의 주소와 타이머를 확인한다
 # 파일이 하나라도 있으면 nginx가 그 파일을 읽는지도 본다. SELinux가 막으면 여기서 드러난다
 sudo /opt/ssc-db/.venv/bin/python /opt/ssc-db/deploy/verify.py
 
@@ -51,6 +51,7 @@ sudo bash /opt/ssc-db/deploy/selftest.sh
 | 파일 주소의 서명 열쇠 | `/etc/ssc-db/nginx-files-key.map` (`0640 root:nginx`). 사이트가 같은 열쇠를 갖는다 |
 | 자동 보안 업데이트 | `/etc/dnf/automatic.conf`와 `dnf-automatic.timer`. 매일 아침 6시와 7시 사이에 보안 업데이트를 넣는다. PostgreSQL도 포함한다. 기계를 재부팅하지는 않는다 |
 | 매일 하는 확인 | `ssc-db-verify.timer`. 매일 아침 8시(KST)에 `deploy/verify.py --daily`를 돌린다 |
+| 시간 제한 | 사이트의 함수 하나는 8초까지(`ssc_web`의 `statement_timeout`), 봇이 함수의 답을 받고 확정하지 않은 채로는 30초까지(`ssc_ax_app`의 `idle_in_transaction_session_timeout`). 값은 `deploy/entrance_lib.py`의 `TIME_LIMITS`에 있다. 멈춘 프로그램이 쥔 잠금을 다른 사람이 끝없이 기다리지 않게 한다. nginx는 10초에 포기하므로 그보다 먼저 끝난다. 시험 모음 전체에서 사이트의 함수 가운데 가장 오래 걸린 것은 4.2초였다 (2027-01-01, 디스크가 여러 번 멈춘 바쁜 컴퓨터에서 잼) |
 | 로컬 백업 | `/var/backups/ssc-db/local` (`0700 postgres:postgres`). 매일 03:00 KST(`ssc-db-backup.timer`)에 덤프·행 수·권한 복구 대조 후 최근 14개 유지 |
 | 암호화 반출 | `/var/backups/ssc-db/export` (`2750 postgres:ssc-backup` setgid, 파일 `0640`). `/etc/ssc-db/backup-recipient.crt`가 있으면 인증 암호문(`.dump.cms`)과 `.sha256`을 14개 유지. 활동 기록의 파일은 `export/files/`에 암호문 하나씩(`<해시>.cms`, `<해시>.cms.sha256`)과 나간 파일의 목록 `removed` |
 | 반출 전용 계정 | 시스템 사용자 `ssc-backup` (`/sbin/nologin`)과 `/etc/ssh/sshd_config.d/50-ssc-backup.conf` (`ChrootDirectory /var/backups/ssc-db`, `ForceCommand internal-sftp -R`, 공개키 `/etc/ssh/authorized_keys/ssc-backup`) |

@@ -544,6 +544,48 @@ in_box grep -q '^commit	deadbeef$' "${latest_stem}.counts" || fail "DEPLOYED_COM
 in_box "$SRC/.venv/bin/python" "$SRC/deploy/verify.py" --require-backup >/dev/null || fail "verify.py --require-backup failed"
 in_box rm -f "$SRC/DEPLOYED_COMMIT"
 
+step "calls of the site that wait for a frozen program end before nginx gives them up, and the site goes on"
+# A machine from before the time limits: the check notices, and install.sh repairs it without a restart of PostgREST.
+in_box runuser -u postgres -- psql -X -q -d ssc -c 'alter role ssc_web reset all'
+in_box systemctl restart ssc-postgrest
+wait_for 30 in_box curl -sf http://127.0.0.1:8080/healthz
+! verify >/dev/null 2>&1 || fail "verify.py passed although the site has no time limit"
+pid_before=$(in_box systemctl show -p MainPID --value ssc-postgrest.service)
+in_box bash "$SRC/deploy/install.sh" >/dev/null
+[ "$pid_before" = "$(in_box systemctl show -p MainPID --value ssc-postgrest.service)" ] || fail "a new time limit restarted PostgREST"
+docker exec -d "$BOX" runuser -u postgres -- psql -X -d ssc \
+  -c "begin; select from ssc.members where slack_user_id = 'U0SYNTH01' for update; select pg_sleep(60)"
+docker exec -i "$BOX" "$SRC/.venv/bin/python" - <<'PY'
+import collections, concurrent.futures, sys, time
+sys.path[:0] = ["/opt/ssc-db", "/opt/ssc-db/deploy"]
+import verify
+from ssc_db.rest import Rest, rpc, token
+
+kid, secret = verify.load_signing_key()
+front, web = Rest(verify.NGINX, secret), token("ssc_web", secret, kid=kid)
+site = {"X-SSC-Site-Key": verify.load_site_key()}
+login = {"p_email": "one@example.com", "p_google_sub": "sub-1", "p_token_hash": "\\x" + "33" * 32, "p_ttl": "7 days"}
+
+
+def call(function, arguments):
+    began = time.monotonic()
+    status, body = rpc(front, function, web, arguments, headers=site)
+    return status, body, time.monotonic() - began
+
+
+time.sleep(1)
+with concurrent.futures.ThreadPoolExecutor(12) as pool:           # more than the ten connections of PostgREST
+    answers = list(pool.map(lambda _: call("web_login", login), range(12)))
+codes = collections.Counter(body.get("code") if isinstance(body, dict) else body for _, body, _ in answers)
+assert codes["57014"] == 10 and codes["PGRST003"] == 2, answers    # the time limit, and no free connection
+longest = max(seconds for *_, seconds in answers)
+assert longest < 9.5, f"nginx gives up after 10 s, and this took {longest:.1f} s"
+status, body, seconds = call("web_session", {"p_token_hash": "\\x" + "11" * 32})
+assert status == 200 and len(body) == 1 and seconds < 1, (status, seconds)
+print(f"12 logins behind a frozen program: {dict(codes)}, the longest {longest:.1f} s, a session right after them {seconds * 1000:.0f} ms")
+PY
+in_box runuser -u postgres -- psql -X -q -At -d ssc -c "select pg_terminate_backend(pid) from pg_stat_activity where query like '%pg_sleep(60)%' and pid <> pg_backend_pid()" >/dev/null
+
 step "restore-check ignores checkout migration drift (compares against .counts only)"
 in_box bash -c "printf 'select 1;\n' > $SRC/migrations/9999_unapplied_test.sql"
 if ! in_box bash "$SRC/deploy/restore-check.sh" "$latest_dump" >/dev/null; then
@@ -1507,6 +1549,17 @@ in_box bash "$SRC/deploy/set-pg-access.sh" \
   || fail "idempotent second set-pg-access.sh failed"
 [ "$(in_box systemctl show -p MainPID --value postgresql)" = "$pg_pid_before" ] \
   || fail "second set-pg-access.sh restarted PostgreSQL"
+# The bot's login gets its time limit when it is made, and install.sh gives it to one from before.
+ax_limit() {
+  docker exec -e PGPASSWORD="$ax_pw" "$CLIENT" psql -X -q -At \
+    "host=db-test.example.invalid hostaddr=$address dbname=ssc user=ssc_ax_app sslmode=verify-full sslrootcert=/tmp/ca.crt" \
+    -c "show idle_in_transaction_session_timeout"
+}
+[ "$(ax_limit)" = 30s ] || fail "set-pg-access.sh gave the bot no time limit"
+in_box runuser -u postgres -- psql -X -q -d ssc -c 'alter role ssc_ax_app reset all'
+! verify >/dev/null 2>&1 || fail "verify.py passed although the bot has no time limit"
+in_box bash "$SRC/deploy/install.sh" >/dev/null
+[ "$(ax_limit)" = 30s ] || fail "install.sh gave the bot no time limit"
 
 # Password rotation updates ssc_ax_app without restarting PostgreSQL or rotating ssc_tcad_app.
 old_ax_pw=$ax_pw

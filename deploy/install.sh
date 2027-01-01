@@ -122,6 +122,7 @@ end \$\$;
 -- deploy/verify.py checks that it stays that way.
 grant ssc_web, web_anon to $REST_ROLE;
 SQL
+as_postgres .venv/bin/python deploy/entrance_lib.py time-limits
 
 step "PostgREST $POSTGREST_VERSION"
 install -d -m 0755 "$(dirname "$SECRET_FILE")"
@@ -162,8 +163,10 @@ if ! systemctl is-active -q "$UNIT"; then
 elif [ -e "$RESTART_PENDING" ]; then
   systemctl restart "$UNIT"
 else
-  # The runner above may have added functions. A reload makes PostgREST read the schema again.
+  # The steps above may have added functions and time limits. PostgREST reads the schema again on the first signal and
+  # the settings of the roles on the second one, and goes on answering.
   systemctl reload "$UNIT"
+  systemctl kill --signal=USR2 --kill-who=main "$UNIT"
 fi
 rm -f "$RESTART_PENDING"
 
