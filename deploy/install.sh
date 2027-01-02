@@ -257,13 +257,17 @@ rm -f "$NGINX_RELOAD_PENDING"
 step "backup, files of the records and the daily check"
 id -u "$BACKUP_USER" >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin "$BACKUP_USER"
 install -d -m 0755 -o root -g root "$BACKUP_ROOT"
-install -d -m 0700 -o postgres -g postgres "$BACKUP_LOCAL" "$BACKUP_LOCAL/failed"
+install -d -m 0700 -o postgres -g postgres "$BACKUP_LOCAL"
+# A name in a folder of postgres can be a link, and root would change the owner of what it points to. So postgres itself
+# makes the folders there.
+as_postgres install -d -m 0700 "$BACKUP_LOCAL/failed"
 # Chown before chmod 2750 so the setgid bit stays set (postgres is not in group ssc-backup).
 install -d -m 0750 -o postgres -g "$BACKUP_USER" "$BACKUP_EXPORT"
 chown "postgres:$BACKUP_USER" "$BACKUP_EXPORT"
 chmod 2750 "$BACKUP_EXPORT"
 # files.py may run at this moment, so these two never lose their setgid bit. It gives the files their group.
-install -d -m 2750 -o postgres -g "$BACKUP_USER" "$BACKUP_EXPORT/files"
+# Only a member of the group keeps that bit, and postgres is one for this command.
+runuser -u postgres -g postgres -G "$BACKUP_USER" -- install -d -m 2750 -g "$BACKUP_USER" "$BACKUP_EXPORT/files"
 install -d -m 0755 -o root -g root "$(dirname "$FILES")"
 install -d -m 2750 -o postgres -g nginx "$FILES"
 if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then

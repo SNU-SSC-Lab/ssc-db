@@ -202,7 +202,7 @@ fi
 [ "$(cat /proc/sys/net/ipv4/ip_nonlocal_bind 2>/dev/null || echo 0)" = 1 ] \
   || { rollback_pg_config; die "failed to enable net.ipv4.ip_nonlocal_bind = 1"; }
 
-install -d -m 0700 -o postgres -g postgres "$PGCONFD"
+as_postgres install -d -m 0700 "$PGCONFD" # as root this would change the owner of what a link points to
 if ! grep -Eq "^[[:space:]]*include_dir[[:space:]]*=[[:space:]]*'conf\.d'" "$PGCONF"; then
   printf "\ninclude_dir = 'conf.d'\n" >> "$PGCONF"
 fi

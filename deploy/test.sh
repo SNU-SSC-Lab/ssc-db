@@ -52,6 +52,17 @@ wait_for() { # wait_for <seconds> <command...>
 }
 booted() { case "$(in_box systemctl is-system-running)" in running|degraded) return 0 ;; esac; return 1; }
 verify() { in_box "$SRC/.venv/bin/python" "$SRC/deploy/verify.py"; }
+# a_link_gives_nothing_away <folder of postgres> <command...>: with a link there the command stops, and the folder that the
+# link points to stays as it is
+a_link_gives_nothing_away() {
+  local folder=$1 said
+  shift
+  in_box bash -c 'mkdir -m 0755 /srv/other && mv "$1" "$1.before" && ln -s /srv/other "$1"' _ "$folder"
+  ! said=$(in_box "$@" 2>&1) || fail "nothing stopped at the link $folder"
+  [[ $said == *"'$folder'"* || $said == *"‘$folder’"* ]] || fail "it stopped for another reason than the link $folder: $said"
+  [ "$(in_box stat -c '%a %U:%G' /srv/other)" = "755 root:root" ] || fail "the link $folder changed the folder that it points to"
+  in_box bash -c 'rm "$1" && mv "$1.before" "$1" && rmdir /srv/other' _ "$folder"
+}
 # What a second install must leave alone: when each service last started, the files the installer
 # writes, and the list of applied migrations.
 fingerprint() {
@@ -203,6 +214,11 @@ in_box bash "$SRC/deploy/install.sh" >/dev/null
 [ "$(in_box stat -c '%a %U:%G' /etc/ssc-db/nginx-files-key.map)" = "640 root:nginx" ] || fail "bad mode/owner on nginx-files-key.map"
 [ "$(in_box stat -c '%a %U:%G' /srv/ssc/files)" = "2750 postgres:nginx" ] || fail "bad mode/owner on /srv/ssc/files"
 [ "$(in_box stat -c '%a %U:%G' /var/backups/ssc-db/export/files)" = "2750 postgres:ssc-backup" ] || fail "bad mode/owner on export/files"
+
+step "the installer changes nothing behind a link in a folder of postgres"
+for folder in local/failed export/files; do
+  a_link_gives_nothing_away "/var/backups/ssc-db/$folder" bash "$SRC/deploy/install.sh"
+done
 
 step "where SELinux is on, the folder of the files gets the label that nginx may read"
 # SELinux is off in a container, so these stand-ins only show what the installer asks for, and that it asks once.
@@ -1588,6 +1604,11 @@ in_box bash "$SRC/deploy/set-pg-access.sh" \
   || fail "idempotent second set-pg-access.sh failed"
 [ "$(in_box systemctl show -p MainPID --value postgresql)" = "$pg_pid_before" ] \
   || fail "second set-pg-access.sh restarted PostgreSQL"
+
+a_link_gives_nothing_away /var/lib/pgsql/data/conf.d bash "$SRC/deploy/set-pg-access.sh" \
+  --ax-listen-ip "$address" --ax-client-ip "$client_ip" \
+  --control-listen-ip "$address" --control-pc-ip "$client_ip" --control-laptop-ip 192.0.2.33 \
+  --tcad-listen-ip "$address" --tcad-client-ip "$client_ip"
 
 # A run that dies before PostgreSQL has read the new files is made up for by the next one (issue #32).
 control_pc_comes_in() {
