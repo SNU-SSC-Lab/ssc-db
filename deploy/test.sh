@@ -401,6 +401,24 @@ for _ in range(200):
 c_burst.close()
 assert burst_codes.count(200) >= 120 and burst_codes.count(429) >= 10, f"unexpected burst distribution: 200={burst_codes.count(200)} 429={burst_codes.count(429)}"
 
+# One visitor who asks without end is stopped alone: what it is refused takes nothing from the limit that all share.
+time.sleep(6.5)                            # until ssc_global is empty again
+def ask_as(client, times):
+    answers, c = [], http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
+    for _ in range(times):
+        c.request("POST", "/rpc/web_session", body=payload, headers={**req_hdrs, **({"X-SSC-Client": client} if client else {})})
+        r = c.getresponse()
+        r.read()
+        answers.append(r.status)
+    c.close()
+    return answers
+greedy = ask_as("a" * 32, 400)
+assert 100 <= greedy.count(200) <= 250 and set(greedy) == {200, 429}, f"one visitor got {greedy.count(200)} of 400 answers"
+others = ask_as("b" * 32, 10) + ask_as(None, 5)
+assert others == [200] * 15, f"one visitor used up the limit of the others: {others}"
+time.sleep(6.5)
+assert ask_as("not-a-hash", 110)[:110].count(200) == 110, "a header that is no hash is counted as a visitor"
+
 # The site asks about thirty files at once, and about many on the next page. That takes nothing from the other functions.
 time.sleep(2.5)
 def question(_):
